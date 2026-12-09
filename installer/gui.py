@@ -565,7 +565,7 @@ def selftest(layout, shots=None):
             tag = lang
             app.vars['dest'].set('Z:/selftest/XC3')
             app.vars['base'].set('Z:/selftest/xc3.nsp')
-            app.vars['update'].set('Z:/selftest/xc3-2.2.1.nsp')
+            app.vars['update'].set('Z:/selftest/xc3-3.0.0.nsp')
             app.vars['keys'].set('Z:/selftest/prod.keys')
             app.show('form')
             app.start()   # missing files: shows the problems

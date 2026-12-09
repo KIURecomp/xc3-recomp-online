@@ -42,7 +42,7 @@ int res_scene_whole(void);
 int vk_sl_ready(void);
 double frame_step_limit_hz(void);
 extern const int rt_game_version;
-extern const char rt_game_name[];   // the game version shown, "2.0.0" (tools/build_game.py)
+extern const char rt_game_name[];   // the game version shown, "3.0.0" (tools/build_game.py)
 extern const char rt_port_version[];
 }
 

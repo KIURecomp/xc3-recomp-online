@@ -9,7 +9,7 @@ holds only the game; the installer and its tools stay outside it.
 1. Downloads `XC3-Setup-<version>-windows.zip` from GitHub Releases (none is published yet), unpacks it anywhere and
    starts `XC3-Setup.exe`.
 2. Picks:
-   - the base game (XCI or NSP), the 2.2.1 update (NSP) and any of the four add-on content NSPs;
+   - the base game (XCI or NSP), the 3.0.0 update (NSP) and any of the four add-on content NSPs;
    - their `prod.keys`;
    - the game language and the install folder.
 3. Waits for the setup, one time. The window shows each step and its progress.
@@ -43,7 +43,7 @@ builds the translator again with other bytes, so the bytes do not decide (`steps
 
 ## Setup steps
 
-1. **Check** before writing anything: the files open with the keys, the update is 2.2.1 (by hash, as
+1. **Check** before writing anything: the files open with the keys, the update is 3.0.0 (by hash, as
    `tools/extract.py`), the keys are new enough for the update, enough space is free on the target disk (about 32 GiB with the add-on content at the peak
    of a first install, 25 GiB after it), the CPU has
    SSE4.2 at least (the game compiles for `-march=x86-64-v3` with AVX2, else for `x86-64-v2` against `libxc3rt-v2.a`,
@@ -178,7 +178,7 @@ For a proved release:
    creates a draft release with both packages and generated notes.
 3. Prove the packages locally. `--prove` reads `generated/upd`, `build/extracted/upd` and `build/upd/shaders`, which are
    game-derived, so it never runs on a runner. Its shader probes need a census: make one once, from the shaders a local
-   2.0.0 build met in play (`build/upd/shader-programs.bin`). Download both packages from the draft, then:
+   3.0.0 build met in play (`build/upd/shader-programs.bin`). Download both packages from the draft, then:
 
    ```sh
    .venv-py314\Scripts\python tools\shader_census.py --version upd --played

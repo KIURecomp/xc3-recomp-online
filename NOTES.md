@@ -7,13 +7,13 @@ Fork of XCX Recomp (`xcx` remote, master 1025eac). Game data stays out of the re
 | File | Title id | Notes |
 |---|---|---|
 | base | `010074F013262000` | 14.8 GB |
-| update 2.2.1 (v720896) | `010074F013262800` | 600 MB; RomFS through BKTR, only `main` differs from the base |
+| update 3.0.0 (v786432) | `010074F013262800` | 573 MB; RomFS through BKTR (the same image as 2.2.1), only `main` differs from the base |
 | add-on content 1-4 | `010074F013263001`-`4` | index 4 is Future Redeemed; mounted from `build/extracted/upd/aoc/<index>` |
 
 ## Survey
 
 - NintendoSDK 12.3.9. Modules `main`, `sdk`, `subsdk0`, `rtld`. Init arrays: main 838, subsdk0 45, sdk 112.
-- First `nvnBootstrapLoader` returns to main+0xe9906c.
+- First `nvnBootstrapLoader` returns to main+0xe99cac.
 - Lifted: 135,411 functions, 485 MB of C, 0 unsupported instructions, 33 s.
 - NACP languages (SupportedLanguageFlag 0x70de, NACP bit order): en-GB, ja, fr, de, es, it, ko, zh-Hant, zh-Hans. There is no
   en-US data; `ov_system.c game_language` makes the console's fallback.
@@ -21,8 +21,8 @@ Fork of XCX Recomp (`xcx` remote, master 1025eac). Game data stays out of the re
 ## Build and run
 
 ```powershell
-.venv-py314\Scripts\python tools\extract_xc3.py --base game\base.nsp --update game\update-2.2.1.nsp --keys <prod.keys> --dlc game\dlc1.nsp game\dlc2.nsp game\dlc3.nsp game\dlc4.nsp --hactool <hactool.exe>
-.venv\Scripts\python recomp\gen.py --exefs build\extracted\upd\exefs --out generated\upd
+.venv-py314\Scripts\python tools\extract_xc3.py --base game\base.nsp --update game\update-3.0.0.nsp --keys <prod.keys> --dlc game\dlc1.nsp game\dlc2.nsp game\dlc3.nsp game\dlc4.nsp --hactool <hactool.exe>
+.venv\Scripts\python recomp\gen.py --exefs build\extracted\upd\exefs --out generated\upd --patches recomp\patches-upd.txt
 tools\build_xc3.ps1
 build\upd\xc3.exe
 ```
@@ -39,7 +39,4 @@ battle comes sooner by the movies' length, not at once.
 ## Known gaps
 
 - Transform feedback is not replayed (`nvn_api_cmd.c xfb_skipped`): it needs `VK_EXT_transform_feedback` and translator support.
-- No patch table: the game runs at its own frame rate (about 30 fps) and resolution. `recomp/patches-*.txt` were XCX's and were
-  removed. Comments that say XC3 in `frame_rate.c`, `resolution.c` and the `UI_*` sites of `nvn_api_cmd.c` describe XCX addresses;
-  those paths are inert until the sites are found in XC3's `main`.
-- `docs/` and `tests/` still describe XCX behaviour under the renamed names.
+- `docs/` and `tests/` still carry some XCX/TotK references in older sections.

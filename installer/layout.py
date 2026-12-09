@@ -37,7 +37,7 @@ from pathlib import Path
 WIN = os.name == 'nt'
 EXE = '.exe' if WIN else ''
 UCRT = Path(r'C:\msys64\ucrt64\bin')
-SUPPORTED = ('2.2.1',)   # updates the installer builds; the check identifies the player's by hash
+SUPPORTED = ('3.0.0',)   # updates the installer builds; the check identifies the player's by hash
 BASE = '1.0.0'           # the base game's version, checked by hash too
 GAME_EXE = 'xc3' + EXE   # the game's name in the install folder
 APP_ID = 0x010074F013262000   # XC3; its add-on content has title ids APP_ID + 0x1000 + index
@@ -45,7 +45,7 @@ TOOLS_FALLBACK = Path(__file__).resolve().parent.parent.parent.parent / 'totk-pc
 
 
 def version_tag(version):
-    """'2.2.1' -> 'upd': the version name of build_game.py (its generated/ and build/ folders)."""
+    """'3.0.0' -> 'upd': the version name of build_game.py (its generated/ and build/ folders)."""
     return 'upd'
 
 

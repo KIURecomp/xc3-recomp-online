@@ -6,8 +6,8 @@ in shader-answers.bin, next to its pipeline cache (runtime/vk_pipeline.c "pipeli
 id, a variant record a shader's code hash and bind-state answers. Merged from map-jump tours (docs/controls.md) and
 played installs, they become
 
-    tools/data/pipeline-keys-xc3-2.2.1.bin.gz     the pipelines, built at first start by the boot prewarm
-    tools/data/shader-variants-xc3-2.2.1.bin.gz   the variants, translated at install by tools/prepare_shaders.py
+    tools/data/pipeline-keys-xc3-3.0.0.bin.gz     the pipelines, built at first start by the boot prewarm
+    tools/data/shader-variants-xc3-3.0.0.bin.gz   the variants, translated at install by tools/prepare_shaders.py
 
 so a new install meets the first visit of a region with its shaders translated and its pipelines built. Both are
 gzip-compressed (a fifth of their size: the records are mostly zero bytes).
@@ -28,8 +28,8 @@ import sys
 from pathlib import Path
 
 DATA = Path(__file__).resolve().parent / 'data'
-KEYS = DATA / 'pipeline-keys-xc3-2.2.1.bin.gz'
-VARIANTS = DATA / 'shader-variants-xc3-2.2.1.bin.gz'
+KEYS = DATA / 'pipeline-keys-xc3-3.0.0.bin.gz'
+VARIANTS = DATA / 'shader-variants-xc3-3.0.0.bin.gz'
 KEYS_MAGIC, KEYS_VERSION, KEY_REC = b'XC3PKEY\0', 3, 432        # vk_pipeline.c KeysHeader, KEYS_VERSION, KeyRec
 ANS_MAGIC, ANS_VERSION, ANS_REC = b'XC3SANS\0', 1, 4 + 32 + 32 + 147 + 1   # gfx_shader.c RecHeader, ANS_VERSION, ANS_REC
 

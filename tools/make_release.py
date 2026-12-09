@@ -114,8 +114,8 @@ TOOLS_DIRS = ['vendor/macnativegames', 'data']   # data/: expected hashes
 RUNTIME_LAYOUT = ROOT / 'tools' / 'runtime-layout'   # build_game.py --gen of libxc3rt.a
 RUNTIME_SUFFIXES = {'.h', '.inc', '.ico', '.rc', '.manifest'}   # .ico: the installer window icon; xc3.rc builds per install
 
-VERSION_TAG = 'upd'   # installer/layout.py version_tag: the generated/ and build/extracted/ name of 2.2.1
-EXPECTED = 'expected-xc3-2.2.1.json'
+VERSION_TAG = 'upd'   # installer/layout.py version_tag: the generated/ and build/extracted/ name of 3.0.0
+EXPECTED = 'expected-xc3-3.0.0.json'
 PROBES = ['--probe-kernel', '--probe-vkexec', '--probe-nvn-tex', '--probe-shader']
 
 

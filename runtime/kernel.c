@@ -1740,7 +1740,7 @@ int kern_svc(Cpu *c, uint32_t imm) {
         }
         // Yield: hand the core to a waiting thread of equal or better priority. With no thread waiting for a core (a
         // racy look: one missed now is seen at the next yield) the kernel lock is skipped and the thread pauses
-        // YIELD_PAUSE_NS, about what the SVC costs on the Switch. XC3's job wait (main+0x1280e74) yields on every pass
+        // YIELD_PAUSE_NS, about what the SVC costs on the Switch. XC3's job wait (main+0x1281ac4) yields on every pass
         // of a poll that takes the job queue's lock; returning at once made it poll ~10 million times a second and
         // hand that lock's cache line away from the workers it waits for.
         if (!__atomic_load_n(&g_core_wait, __ATOMIC_RELAXED)) {

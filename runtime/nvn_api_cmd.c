@@ -708,17 +708,17 @@ NVN_API(nvnCommandBufferBindVertexBuffer) {
 }
 // The game lays its interface out on a 16:9 canvas whatever the frame's shape, and on a wider frame that stretches the
 // interface. Each element's first uniform block holds its clip-space transform as a 2x4 matrix (row 0 x, row 1 y) when
-// the interface renderer binds it (2.2.1: the bind wrapper main+0xea5ddc, whose NVN call returns to main+0xea5e90, called
-// from main+0x1038b88), so a frame wider than 16:9 narrows row 0 here, around the centre of the frame. Only binds to the
+// the interface renderer binds it (3.0.0: the bind wrapper main+0xea6a1c, whose NVN call returns to main+0xea6ad0, called
+// from main+0x10397d8), so a frame wider than 16:9 narrows row 0 here, around the centre of the frame. Only binds to the
 // output-sized target count: the game also draws interface pieces into textures, and those keep their own shape. An
 // element as wide as the canvas (fades, dim layers) stays as it is, so that it still covers the frame.
 // A pane that clips its children (the minimap) sets a viewport and scissor of its own rectangle in frame pixels
-// (main+0x1038600, through main+0xea8c6c, which returns to main+0x10386f0); ui_rect narrows those like the elements. The
+// (main+0x1039250, through main+0xea98ac, which returns to main+0x1039340); ui_rect narrows those like the elements. The
 // elements drawn inside such a viewport are placed in its clip space, which is narrow already, so ui_fit leaves them.
-// Full-frame viewports and scissors (the scene composite, main+0xea8cb4 from main+0xe9be58) stay as they are.
-#define UI_BIND_RET (MOD_MAIN_BASE + 0xea5e90)   // x30 in the NVN bind call
-#define UI_BIND_LR (MOD_MAIN_BASE + 0x1038b8c)   // the wrapper's return address, saved in its frame
-#define UI_CLIP_LR (MOD_MAIN_BASE + 0x10386f0)   // the clip rectangle setter's return address, saved in its frame
+// Full-frame viewports and scissors (the scene composite, main+0xea98f4 from main+0xe9ca98) stay as they are.
+#define UI_BIND_RET (MOD_MAIN_BASE + 0xea6ad0)   // x30 in the NVN bind call
+#define UI_BIND_LR (MOD_MAIN_BASE + 0x10397dc)   // the wrapper's return address, saved in its frame
+#define UI_CLIP_LR (MOD_MAIN_BASE + 0x1039340)   // the clip rectangle setter's return address, saved in its frame
 #define UI_FULL_WIDTH 1.9f
 static _Thread_local int ui_on_output, ui_in_rect;
 // The interface renderer also binds a camera, uniform block 1 of the vertex stage, before each run of elements: the
@@ -749,12 +749,12 @@ static uint64_t ui_frame_lr(uint64_t fp) {
     return *(uint64_t *)(uintptr_t)(fp + 8);
 }
 
-// The interface is a list of layouts drawn one after another (the loop at main+0x103487c calls each one's draw, which
-// returns to main+0x10348a0), and each piece of the HUD or a menu belongs to one of them. The draw (main+0x102cb44, its
+// The interface is a list of layouts drawn one after another (the loop at main+0x10354cc calls each one's draw, which
+// returns to main+0x10354f0), and each piece of the HUD or a menu belongs to one of them. The draw (main+0x102d794, its
 // children drawn by the same function) saves the loop's x19, the layout's list entry, at fp + 0x58 of its frame, which
 // tells the layouts apart. A layout that stays on one side of the screen moves to that edge once narrowed; one that spans
 // the centre, as menus and the world labels do, stays.
-#define UI_ROOT_LR (MOD_MAIN_BASE + 0x10348a0)
+#define UI_ROOT_LR (MOD_MAIN_BASE + 0x10354f0)
 #define UI_EDGE_SIDE 0.33f
 static uint64_t ui_node(const Cpu *c) {
     uint64_t fp = c->x[29];

@@ -22,7 +22,7 @@ the .NET 10 SDK and Python 3.12+ with Pillow (.venv). The folder holds:
     AppRun, xc3-setup.desktop, xc3-setup.png   the AppImage entry: python/bin/python3 -m installer.gui
 
 --appimage packs the folder with appimagetool and the static type-2 runtime (no libfuse2 on the host). --prove compiles
-generated/upd (2.0.0) and links build/release-linux-check/xc3 with the folder's tools only, then runs the probes beside it;
+generated/upd (3.0.0) and links build/release-linux-check/xc3 with the folder's tools only, then runs the probes beside it;
 it reads game-derived files, so it is a local step, never CI's. Everything else needs no game files
 (.github/workflows/release.yml): libxc3rt.a takes the module layout from tools/runtime-layout.
 
@@ -427,7 +427,7 @@ exec "$HERE/python/bin/python3" -m installer.gui "$@"
 DESKTOP = '''[Desktop Entry]
 Type=Application
 Name=XC3 Recomp Setup
-Comment=Builds Tears of the Kingdom for this PC from your own game files
+Comment=Builds Xenoblade Chronicles 3 for this PC from your own game files
 Exec=AppRun
 Icon=xc3-setup
 Categories=Game;
@@ -517,7 +517,7 @@ def check_bundle(out):
 
 
 def prove(out):
-    """Compile generated/upd (2.0.0) and link xc3 with the folder's tools only, then run the probes beside it."""
+    """Compile generated/upd (3.0.0) and link xc3 with the folder's tools only, then run the probes beside it."""
     out = out.resolve()
     gen = MAIN_ROOT / 'generated' / mr.VERSION_TAG
     ext = MAIN_ROOT / 'build' / 'extracted' / mr.VERSION_TAG

@@ -9,7 +9,7 @@
 // need them). arh1 layout (tools/tour_list.py documents the same): after the magic, u32 string table length, node
 // count, string table offset and padded length, node table offset and length, file table offset, file count, key. The
 // string and node tables are XORed u32 by u32 with key ^ 0xF3F35353. The node table is a double-array trie of
-// (next, prev) i32 pairs, as the game walks it in ml::DevFileArchiver::getFileInfo (main+0x1257798): from node i the
+// (next, prev) i32 pairs, as the game walks it in ml::DevFileArchiver::getFileInfo (main+0x12583e8): from node i the
 // child for byte c is next ^ c when its prev is i; next < 0 is a leaf whose rest of the path is a NUL-terminated
 // string at string offset -next, followed by the u32 file index. File entries (0x18 bytes): offset u64, stored size,
 // uncompressed size, flags (2: an xbc1 block), id.

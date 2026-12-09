@@ -98,7 +98,7 @@ From the repository root, in PowerShell. Every step that depends on the game ver
    ```
 
    Without this step the first launch compiles shaders and pipelines during play and stutters until the caches fill.
-   The step also appends the shipped pipeline list (`tools/data/pipeline-keys-xc3-2.2.1.bin.gz`, recorded by map-jump
+   The step also appends the shipped pipeline list (`tools/data/pipeline-keys-xc3-3.0.0.bin.gz`, recorded by map-jump
    tours, [controls.md](controls.md)) to the build's `pipeline-keys.bin`, so the first start builds those pipelines
    at boot and first visits do not stop for them.
    The AMD driver keeps its pipeline cache per exe path and holds a limited amount: preparing another build folder can
@@ -124,7 +124,7 @@ folder. The folder holds code and data derived from your game: for your own mach
 
 The runtime builds and runs on x86-64 Linux with a window, input and menu on SDL3 (`*_sdl.c`) in place of the Win32
 files (`*_win.c`); `runtime/platform/linux.c` implements `platform.h`. Status: the Linux release
-(`tools/make_release_linux.py`, built in WSL Ubuntu 24.04) installs 2.2.1 with all four add-on packs, and the game boots
+(`tools/make_release_linux.py`, built in WSL Ubuntu 24.04) installs 3.0.0 with all four add-on packs, and the game boots
 past the title screen on Mesa's llvmpipe in WSL. Not yet run on a Linux GPU or on the Steam Deck itself.
 
 Requirements:
@@ -190,3 +190,7 @@ to `build\<ver>\shaders\` and runs it through the translator and `spirv-val`; fa
 
 - Ghidra 12.1.2 with Adubbz's Ghidra-Switch-Loader in `toolchain\ghidra\` (JDK 21) opens the game modules (NSO).
 - `tools\fetch_refs.sh` clones the upstream projects this port builds on into `refs\`, read-only.
+- `tools\port_sites.py` moves addresses to a new game update. Given the old and new `main`, it finds where a code
+  offset went by the instructions around it (branch targets and page offsets blanked) and where data went with its
+  segment, and `--patches recomp\patches-upd.txt` prints the patch table moved to the new build. 3.0.0's table and the
+  runtime's addresses came from 2.2.1's this way.

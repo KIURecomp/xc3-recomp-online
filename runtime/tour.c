@@ -36,10 +36,10 @@
 #define TOUR_HOOK 0xf00         // patch page offset of tour_tick (patches-upd.txt, @call:f00)
 #define TOUR_WORLD 0x7f8        // patch page: the world pointer main+0xe89538 reads
 #define TOUR_REQ 0x800          // patch page: the jump request, 0x180 bytes
-#define FN_JUMP 0xd65f00ull     // main offsets
-#define FN_STATE 0xe89538ull
-#define WORLD_SHOWN 0x1ba61fcull
-#define PLAY_REPORT 0x1b4d688ull
+#define FN_JUMP 0xd66b40ull     // main offsets
+#define FN_STATE 0xe8a178ull
+#define WORLD_SHOWN 0x1ba71fcull
+#define PLAY_REPORT 0x1b4e688ull
 #define TOUR_MAX 2048
 #define TURN_NS 8000000000ull
 #define LOAD_MAX_NS 180000000000ull

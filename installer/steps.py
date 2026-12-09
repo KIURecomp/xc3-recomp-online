@@ -37,7 +37,7 @@ DEST_EXTRA = 4 * GiB      # beside the RomFS: shader and pipeline caches (about 
 TEMP_NEED = 3 * GiB       # generated C (about 0.9 GB) and objects
 HOSTCHECK = Path(__file__).resolve().parent / 'hostcheck.c'
 STAMP = '.install-key'
-PATCHES = 'patches-upd.txt'   # recomp/: code patch sets of 2.2.1 (recomp/patches.py)
+PATCHES = 'patches-upd.txt'   # recomp/: code patch sets of 3.0.0 (recomp/patches.py)
 XLATE = 'xc3_xlate' + EXE   # the translator's name beside xc3.exe; runtime/gfx_shader.c starts it by this name
 
 
@@ -766,8 +766,8 @@ class Prepare(Step):
         layout = ctx.layout
         return fingerprint('prepare-7', ctx.keys['compile'], ctx.keys['dlc'], layout.xlate,
                            layout.xlate.with_suffix('.id'), layout.tools / 'prepare_shaders.py',
-                           layout.tools / 'ard_shaders.py', layout.tools / 'data' / 'shader-variants-xc3-2.2.1.bin.gz',
-                           layout.tools / 'pipeline_list.py', layout.tools / 'data' / 'pipeline-keys-xc3-2.2.1.bin.gz',
+                           layout.tools / 'ard_shaders.py', layout.tools / 'data' / 'shader-variants-xc3-3.0.0.bin.gz',
+                           layout.tools / 'pipeline_list.py', layout.tools / 'data' / 'pipeline-keys-xc3-3.0.0.bin.gz',
                            layout.tools / 'pack_shader_cache.py')
 
     def current(self, ctx, record):

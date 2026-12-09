@@ -56,6 +56,7 @@ Standard library only.
 import argparse
 import ctypes
 import ctypes.wintypes as wt   # the job-object structures below; importing it works on every OS
+import filecmp
 import hashlib
 import json
 import os
@@ -76,7 +77,7 @@ ROOT = Path(__file__).resolve().parent.parent
 # In a git worktree (tools/worktree.py) build/ and generated/ are junctions into the main checkout, and resolve() follows
 # them. MAIN_ROOT is where they land, so resolved paths still print and compare relative to a root.
 MAIN_ROOT = (ROOT / 'build').resolve().parent
-UCRT = Path(r'C:\msys64\ucrt64\bin')
+UCRT = Path(os.environ.get('MSYS2_ROOT', r'C:\msys64')) / 'ucrt64' / 'bin'
 EXE = 'xc3.exe' if WIN else 'xc3'
 
 
@@ -156,8 +157,8 @@ TOOLCHAIN_BIN = None   # llvm-mingw bin directory, set by main() for --toolchain
 DEPS = None            # the deps directory of an llvm-mingw build
 # tools/data/expected-<display version>.json for each build version name.
 DISPLAY_VERSIONS = {'v0': '1.0.0', 'v112': '1.1.2', 'v121': '1.2.1', 'v143': '1.4.3'}
-# The game version the menu shows. XC3 2.2.1 (upd) keeps rt_game_version 0: the runtime's 121/143 branches are TotK's.
-GAME_NAMES = {**DISPLAY_VERSIONS, 'upd': '2.2.1'}
+# The game version the menu shows. XC3 3.0.0 (upd) keeps rt_game_version 0: the runtime's 121/143 branches are TotK's.
+GAME_NAMES = {**DISPLAY_VERSIONS, 'upd': '3.0.0'}
 
 GiB = 1 << 30
 # Peak commit of one compile, 1.2.1 at -O1 (2026-10-20): 120-180 MiB per ~3 MiB chunk, 568 MiB for main_table.c
@@ -765,9 +766,12 @@ def main():
                                                            else f'profile-{args.version}')).resolve()}
     expected = args.expected
     if not expected:
-        if args.version not in DISPLAY_VERSIONS:
+        if args.version == 'upd':
+            expected = ROOT / 'tools' / 'data' / f'expected-xc3-{GAME_NAMES["upd"]}.json'
+        elif args.version in DISPLAY_VERSIONS:
+            expected = ROOT / 'tools' / 'data' / f'expected-v{DISPLAY_VERSIONS[args.version]}.json'
+        else:
             sys.exit(f'no expected hashes known for {args.version}; pass --expected')
-        expected = ROOT / 'tools' / 'data' / f'expected-v{DISPLAY_VERSIONS[args.version]}.json'
     hashes = json.loads(Path(expected).read_text())['exefs_sha256']
     global CLANG, AR, WINDRES, NINJA, TOOLCHAIN_BIN, DEPS
     if args.ninja:
@@ -887,7 +891,9 @@ def main():
         print(f'{below_root(exe)}: {mib(exe.stat().st_size)}')
         return
     for dll in dlls:   # dynamic SDL3 (zlib) and its libiconv (LGPL, unmodified DLL), found next to xc3.exe
-        shutil.copy2(dll, exe.parent / dll.name)
+        dest = exe.parent / dll.name
+        if not dest.is_file() or not filecmp.cmp(dll, dest, shallow=False):
+            shutil.copy2(dll, dest)
     sections, image = pe_sections(exe) if WIN else elf_sections(exe)
     print(f'{below_root(exe)}: file {mib(exe.stat().st_size)}, '
           f'image {mib(image)}; ' + ', '.join(f'{k} {mib(v)}' for k, v in sections.items() if k.startswith('.') and v))

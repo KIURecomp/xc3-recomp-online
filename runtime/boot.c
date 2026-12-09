@@ -3,12 +3,8 @@
 // da35b83 (MIT, Copyright (c) 2026 Peiikai).
 // The boot driver: the guest main thread runs the game's own nn::init::Start
 // with three host callbacks, the second of which runs DT_INIT of main, subsdk0 and sdk; Start then calls nnMain.
-// --boot checks two checkpoints on the way and ends at the first nvnBootstrapLoader call:
-//   SetFocusHandlingMode   called from main+0xe7a954 (1.4.3: +0xbdb48c) in nnMain, every module's constructor flag
-//                          reads 2
-//   nvnBootstrapLoader     called from main+0xe7eb2c (1.4.3: +0xbe0360) in the graphics bring-up; logs the run
-//                          statistics, exits 0
-// With --seconds S the run continues past that call; rt_frame_presented ends it once the world clock passed S.
+// --boot checks module constructors and exits at XC3's first nvnBootstrapLoader call.
+// With --seconds S the run continues past that call; rt_frame_presented ends it once game time passed S.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,24 +17,14 @@
 #include "platform/platform.h"
 
 #define SYM_INIT_START "_ZN2nn4init5StartEmmPFvvES2_S2_"
-// main: return addresses of nnMain's SetFocusHandlingMode call (1.2.1 from this port's analysis of main; 1.4.3 from
-// MacNativeGames' scripts/verify_boot.py) and of the first nvnBootstrapLoader call, per game version.
-// XC3 2.2.1: no checkpoint (0); its first nvnBootstrapLoader call
-// returns to main+0xe9906c (the call is at +0xe99068).
-#define CHECKPOINT_RET 0ull
-#define NVN_RET 0xe9906cull
+// XC3 3.0.0 returns here from its first nvnBootstrapLoader call.
+#define NVN_RET 0xe99cacull
 #define CTOR_DONE 2                      // a module's constructor flag after its DT_INIT ran the init_array
 
-// The init_array sizes (1.2.1: counted in the modules; 1.4.3: DT_INIT_ARRAYSZ); MacNativeGames' boot check expects
-// the same.
 typedef struct { const char *name; uint64_t entries; } InitCount;
-static const InitCount inits_121[] = {{"main", 10673}, {"subsdk0", 45}, {"sdk", 116}};
-static const InitCount inits_143[] = {{"main", 10717}, {"subsdk0", 45}, {"sdk", 83}};
-// XC3 2.2.1 (DT_INIT_ARRAYSZ of its modules). This fork runs only XC3, so its counts are the ones checked.
-static const InitCount inits_xc3[] = {{"main", 838}, {"subsdk0", 45}, {"sdk", 112}};
-#define expected_inits inits_xc3
+static const InitCount expected_inits[] = {{"main", 838}, {"subsdk0", 45}, {"sdk", 112}};
 
-static volatile int32_t inits_done, checkpoint_seen;
+static volatile int32_t inits_done;
 uint64_t rt_guest_start_ns;
 
 static const RtLoaded *module_named(const char *name) {
@@ -77,7 +63,7 @@ static void cb_loader_ready(Cpu *c) {
 // afterwards (MacNativeGames loader.c:458-462).
 static void cb_module_inits(Cpu *c) {
     if (plat_cas32(&inits_done, 0, 0)) rt_fatal("boot: module constructors requested twice");
-    for (unsigned k = 0; k < sizeof inits_121 / sizeof *inits_121; k++) {
+    for (unsigned k = 0; k < sizeof expected_inits / sizeof *expected_inits; k++) {
         const RtLoaded *m = module_named(expected_inits[k].name);
         uint64_t entries = m->init_array_size / 8;
         if (!m->init) rt_fatal("boot: %s has no DT_INIT", m->name);
@@ -111,15 +97,11 @@ void rt_boot_event(const char *what, Cpu *c, const char *detail) {
     uint64_t ret = c->x[30];
     caller(c, at, sizeof at);
     if (!strcmp(what, "checkpoint")) {
-        if (ret != main_mod->base + CHECKPOINT_RET)
-            rt_fatal("boot: checkpoint %s reached from %s, expected main+%#llx", detail, at,
-                     (unsigned long long)CHECKPOINT_RET);
         if (!plat_cas32(&inits_done, 0, 0)) rt_fatal("boot: checkpoint %s before DT_INIT", detail);
         for (int i = 0; i < ldr_count(); i++)
             if (ctor_state(ldr_module(i)) != CTOR_DONE)
                 rt_fatal("boot: checkpoint %s: %s constructor flag reads %u", detail, ldr_module(i)->name,
                          ctor_state(ldr_module(i)));
-        plat_xchg32(&checkpoint_seen, 1);
         rt_logf("boot: checkpoint %s from main+%#llx\n", detail, (unsigned long long)(ret - main_mod->base));
         return;
     }
@@ -127,8 +109,7 @@ void rt_boot_event(const char *what, Cpu *c, const char *detail) {
         if (ret != main_mod->base + NVN_RET)
             rt_fatal("boot: first NVN call %s(\"%s\") from %s, expected main+%#llx", "nvnBootstrapLoader", detail, at,
                      (unsigned long long)NVN_RET);
-        if (CHECKPOINT_RET && !plat_cas32(&checkpoint_seen, 0, 0))
-            rt_fatal("boot: first NVN call before the SetFocusHandlingMode checkpoint");
+        if (!plat_cas32(&inits_done, 0, 0)) rt_fatal("boot: first NVN call before DT_INIT");
         rt_logf("boot: first NVN call nvnBootstrapLoader(\"%s\") from main+%#llx\n", detail,
                (unsigned long long)(ret - main_mod->base));
         if (rt_config()->seconds) return;   // --seconds: the run goes on into the world
@@ -326,15 +307,14 @@ static void hang_note_present(void) {
     if (s > 0) plat_thread_detach(plat_thread_new(state_watch, (void *)(uintptr_t)s, "state_watch"));
 }
 
-// A --seconds run ends at the first present after the world clock (game time since the save's first frame,
-// frame_step_world_us) passed S seconds, so a run covers the same game time at any frame rate; any other frame is
-// counted by the back end only.
+// A --seconds run ends at the first present after S seconds of game time (frame_step_ticks: the title, loads and
+// events included), so a run covers the same game time at any frame rate. Any other frame is counted by the back end
+// only.
 void rt_frame_presented(const tex_t *t, uint64_t n) {
     const RtConfig *cfg = rt_config();
     hang_note_present();
     series_shot(t, n);
-    int64_t w = cfg->seconds ? frame_step_world_us() : -1;
-    if (w < 0 || (double)w < cfg->seconds * 1e6) return;
+    if (!cfg->seconds || frame_step_ticks() < cfg->seconds * 60) return;
     if (cfg->shot) save_shot(t, cfg->shot);
     GfxStats g = gfx_stats();
     rt_logf("boot: frames %llu presented (nvn calls %llu, distinct %llu, unimplemented %llu, validation errors %llu, "

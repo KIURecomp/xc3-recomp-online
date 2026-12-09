@@ -1,4 +1,4 @@
-# Build build\upd\xc3.exe for XC3 2.2.1 with the llvm-mingw toolchain and dependencies of a TotK Recomp setup folder,
+# Build build\upd\xc3.exe for XC3 3.0.0 with the llvm-mingw toolchain and dependencies of a TotK Recomp setup folder,
 # then copy the DLLs and the shader translator (tools/build_xlate.py) next to it. Run from the repository root.
 param([string]$Setup = "$PSScriptRoot\..\..\..\totk-pc-recomp",
       [string]$Xlate = "$PSScriptRoot\..\build\xlate",
@@ -6,7 +6,7 @@ param([string]$Setup = "$PSScriptRoot\..\..\..\totk-pc-recomp",
 $ErrorActionPreference = 'Stop'
 $Setup = (Resolve-Path $Setup).Path
 & "$PSScriptRoot\..\.venv\Scripts\python.exe" "$PSScriptRoot\build_game.py" --version upd `
-    --expected "$PSScriptRoot\data\expected-xc3-2.2.1.json" --toolchain "$Setup\llvm" --deps "$Setup\runtime\deps" `
+    --expected "$PSScriptRoot\data\expected-xc3-3.0.0.json" --toolchain "$Setup\llvm" --deps "$Setup\runtime\deps" `
     --ninja "$Setup\bin\ninja.exe" --out $Out 2>&1 | Select-String -NotMatch 'warning|note:|^\s+\||^\s*\d+ \||^E:/Game|^\s*\^|_Nonnull|_Nullable|^\[\d+/\d+\] CC'
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $out = $Out

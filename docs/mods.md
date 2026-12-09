@@ -94,5 +94,5 @@ line for every replaced entry, with the original's size and the mod file's.
 
 - `exefs` mods (code patches, Skyline plugins) and `cheats`: this build runs translated code, not the Switch's. The
   frame-rate, resolution and other fixes such mods make are settings in `xc3.ini`.
-- Mods for another game version whose paths 2.2.1 lacks: those files stay plain RomFS files that the game does not ask
+- Mods for another game version whose paths 3.0.0 lacks: those files stay plain RomFS files that the game does not ask
   for.

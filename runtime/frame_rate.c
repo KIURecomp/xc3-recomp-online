@@ -4,8 +4,8 @@
 // Frame rate: the frame limit and the real-time frame step, the host half of the patch set realtime
 // (recomp/patches-upd.txt).
 //
-// XC3 2.2.1 counts its frame interval in 60 Hz vsyncs, an int at main+0x1b42db0 (boot sets 2: 30 fps). Its main loop's
-// limiter (main+0x124fa34) waits for that many vsync periods, and its frame-step update (main+0xf3c0) makes 60 / the
+// XC3 3.0.0 counts its frame interval in 60 Hz vsyncs, an int at main+0x1b43db0 (boot sets 2: 30 fps). Its main loop's
+// limiter (main+0x1250688) waits for that many vsync periods, and its frame-step update (main+0xf3c0) makes 60 / the
 // count the frame rate and its reciprocal the step. With the set realtime the step update reads the patch page instead:
 // +4 the step in seconds, the moving average of the last 5 display intervals, at most 1/15 s (slower frames slow the
 // game down, as on the console), +8 the frame rate it makes, rounded; and the game's limiter returns at once, so the
@@ -69,7 +69,7 @@ static void frame_limit_live(void);
 static int cut_now;   // a cutscene or title menu runs (cutscene below)
 static int limit_hz;
 
-// The game's vsync count per frame (main+0x1b42db0; setter main+0x124a528, getter main+0x1249b6c).
+// The game's vsync count per frame (main+0x1b43db0; setter main+0x124b178, getter main+0x124a7bc).
 static _Atomic uint32_t *vsyncs_word;
 
 static void vsyncs_store(void) {
@@ -80,15 +80,15 @@ static void vsyncs_store(void) {
 
 static int vsyncs_find(void) {
     uint32_t v;
-    if (!plat_mem_read(MOD_MAIN_BASE + 0x1b42db0, &v, sizeof v) || (v != 0xffffffffu && v != 2)) return 0;
-    vsyncs_word = (_Atomic uint32_t *)(uintptr_t)(MOD_MAIN_BASE + 0x1b42db0);
+    if (!plat_mem_read(MOD_MAIN_BASE + 0x1b43db0, &v, sizeof v) || (v != 0xffffffffu && v != 2)) return 0;
+    vsyncs_word = (_Atomic uint32_t *)(uintptr_t)(MOD_MAIN_BASE + 0x1b43db0);
     return 1;
 }
 
 void frame_step_init(void) {
     int realtime = rt_patch_set("realtime");
     if (!vsyncs_find()) {
-        rt_log("frame rate: the vsync count is not at main+0x1b42db0; shipping 30 fps whole-vsync steps");
+        rt_log("frame rate: the vsync count is not at main+0x1b43db0; shipping 30 fps whole-vsync steps");
         return;
     }
     if (realtime >= 0 && rt_patch_enabled(realtime)) {
@@ -286,7 +286,7 @@ static int cutscene(void) {
     memcpy(&obj, (uint8_t *)rt_patch_page() + 0x70, 8);
     if (obj && plat_mem_read(obj + 0x1fc, &flags, 4) && (flags & 4)) return 1;
     // An in-engine event playing: the event player's loop stores the player to the page's +0x78 once a frame
-    // (patches-upd.txt realtime, main+0x334a34), and taking it back here counts the presents since. Some events set
+    // (patches-upd.txt realtime, main+0x335674), and taking it back here counts the presents since. Some events set
     // neither the flag above nor the play report's id below, and the camera on the three soldiers before the first
     // battle of a new game waited for good with a step shorter than about 1/45 s (issues 36, 84, 85). Held for 4
     // presents, so an update that lands on either side of a present does not drop the hold for a frame.
@@ -294,13 +294,13 @@ static int cutscene(void) {
     uint64_t player = __atomic_exchange_n((uint64_t *)((uint8_t *)rt_patch_page() + 0x78), 0, __ATOMIC_ACQ_REL);
     since_event = player ? 0 : since_event < 1000 ? since_event + 1 : since_event;
     if (since_event < 4) return 1;
-    // A story event playing: the play report's object (*[*main+0x1b4d688], read in main+0x325708, as Lucky7's
+    // A story event playing: the play report's object (*[*main+0x1b4e688], read in main+0x326348, as Lucky7's
     // runtime/hle/xc2.c xc3_event_tour reads it) holds the event's id at +0x1e0 until the event ends. Events between
     // cutscenes (fades, staged moves) step without the fixed-step flag; at 120 fps the end of event 10005 waited for
     // minutes and went on at once at 30.
     uint64_t rep = 0;
     uint32_t id = 0;
-    return plat_mem_read(MOD_MAIN_BASE + 0x1b4d688, &rep, 8) && rep && plat_mem_read(rep, &rep, 8) && rep &&
+    return plat_mem_read(MOD_MAIN_BASE + 0x1b4e688, &rep, 8) && rep && plat_mem_read(rep, &rep, 8) && rep &&
            plat_mem_read(rep + 0x1e0, &id, 4) && id;
 }
 

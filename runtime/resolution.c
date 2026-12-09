@@ -2,9 +2,9 @@
 // 3840x2160, 21:9 3440x1440). The game does the rendering itself, as with the community resolution mods for 1.0.1 by
 // Fl4sh_ (github.com/Fl4sh9174/Switch-Emulator-Ultrawide-FPS-Mods), which this follows.
 //
-// The game reads its frame size from a table in its read-only data, main+0x14dfd8c in 2.2.1 (1.0.0 +0x119ec0c):
-// two sizes, shipped {1920, 1080, 1280, 720}. Its users load it through GOT entries (2.2.1 main+0x1b65858, +0x1b65860,
-// +0x1b65938; read at main+0xea77a0, +0xed5a64, +0xf64b6c and others) and take the frame size and the aspect ratio
+// The game reads its frame size from a table in its read-only data, main+0x14e0e04 in 3.0.0 (1.0.0 +0x119ec0c):
+// two sizes, shipped {1920, 1080, 1280, 720}. Its users load it through GOT entries (3.0.0 main+0x1b66858, +0x1b66860,
+// +0x1b66938; read at main+0xea83e0, +0xed66a4, +0xf657bc and others) and take the frame size and the aspect ratio
 // from it, so a wider table widens the 3D view as well. The second size is the one the game draws its picture and
 // interface in, docked too: shipped, the present gets 1280x720 frames, and with the first size alone made 2560x1080
 // the picture fills only the top left 1280x540 of a 2560x1080 frame. res_init writes the table once the modules are
@@ -34,7 +34,7 @@
 #define BASE_W 1920
 #define BASE_H 1080
 // Where each version keeps the table; res_init takes the one that holds the shipped sizes.
-static const uint64_t TABLES[] = {0x14dfd8c /* 2.2.1 */, 0x119ec0c /* 1.0.0 */};
+static const uint64_t TABLES[] = {0x14e0e04 /* 3.0.0 */, 0x119ec0c /* 1.0.0 */};
 
 static struct {
     int decided;
@@ -106,7 +106,7 @@ static void scene_scale(void) {
     }
     unsigned sw, sh;
     scene_dims(R.ow, R.oh, R.scale, &sw, &sh);
-    // +0.5 before dividing so the game's truncating (int)(frame * factor) at main+0xed5b54 lands on exact sw, sh.
+    // +0.5 before dividing so the game's truncating (int)(frame * factor) at main+0xed6794 lands on exact sw, sh.
     float f[2] = {sw == R.ow ? 1.0f : (sw + 0.5f) / (float)R.ow,
                   sh == R.oh ? 1.0f : (sh + 0.5f) / (float)R.oh};
     memcpy(page + 0x58, f, sizeof f);

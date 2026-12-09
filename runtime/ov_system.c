@@ -1021,7 +1021,7 @@ HOST_OVERRIDE("_ZN2nn5prepo10PlayReport4SaveERKNS_7account3UidE", ov_report_save
 static void ov_display_version(Cpu *c) {
     char *out = arg_p(c, 0);
     memset(out, 0, 16);
-    memcpy(out, "2.2.1", 5);
+    memcpy(out, "3.0.0", 5);
 }
 HOST_OVERRIDE("_ZN2nn2oe17GetDisplayVersionEPNS0_14DisplayVersionE", ov_display_version);
 HOST_OVERRIDE("_ZN2nn2oe33EnableAlbumImageTakenNotificationEv", ov_nop);

@@ -8,24 +8,21 @@ Two MIT projects cover different halves of the problem:
 
 | | LAS Recomp | MacNativeGames |
 |---|---|---|
-| Game | *Link's Awakening* | *Xenoblade Chronicles 3* 1.0.0 + 2.0.0 |
+| Upstream game | *Link's Awakening* | *Tears of the Kingdom* |
 | CPU | ARM64 lifted to C, runs on x86-64 | Original ARM64 code runs directly on Apple silicon |
 | OS boundary | IPC services and SVCs | ~163 `nn::*` SDK functions replaced by symbol, 38 SVCs |
 | Graphics | Own NVN layer on Vulkan, own Maxwell translator | NVN front end + Metal 4 back end, Ryujinx translator |
-| Useful to us | Lifter, NEON-to-C lowering, Windows memory layer, tests | Everything XC3-specific: host behaviour, NVN front end, version tables, patches, shader list |
+| Used here | Lifter, NEON-to-C lowering, Windows memory layer, tests | Switch services, NVN front end and extraction tools |
 
-MacNativeGames cannot run on x86-64 as is: its CPU path executes ARM64 code natively. LAS Recomp's host only covers what *Link's Awakening* calls. The port takes the CPU half from LAS Recomp and the game half from MacNativeGames, and writes the parts neither has: a lifter that scales to XC3, and a Vulkan back end for the NVN front end.
+This port extends the lifter for XC3 and connects the NVN front end to a Vulkan back end.
 
 ## Pipeline
 
 ### 1. Input
 
-- Base 1.0.0 (`0100F2C0115B6000`) and one cumulative update (`0100F2C0115B6800`), NSP or XCI, plus the keys of the user's console.
-- ExeFS and RomFS extraction: MacNativeGames' Python extractor (Python 3.14 for `compression.zstd`, `.venv-py314`).
-- Update merging: hactool at `1d64a83` with MacNativeGames' BKTR patches, built by `tools/build_hactool.py`.
-- Verification: MacNativeGames' `expected-v*.json` hashes of ExeFS, RomFS and fonts.
-- Primary version: 1.4.3, the last update; performance work targets it. It replaced all three modules of the earlier updates (new SDK 20.5.22, RELR relocations, audio renderer REV15) and builds with `--version v143`, `recomp/patches-v143.txt`. 1.2.1 is a second target on the same build path; 1.0.0, 1.1.2 and 1.2.1 share `sdk`, `subsdk0` and `rtld` byte for byte, so only `main` differs among them. Saves load on either.
-- Windows driver: `tools/extract.py` runs the vendored extractors (`tools/vendor/macnativegames/`) and identifies the update by the SHA-256 of its `main`. hactool has no Darwin `funopen` here, so the base Program NCA is copied out of the NSP before the BKTR merge (about 17 GB of temporary space).
+- XC3 requires base game 1.0.0 (`010074F013262000`), update 3.0.0 (`010074F013262800`) and the console keys.
+- `tools/extract_xc3.py` extracts the ExeFS, merges the updated RomFS with hactool and extracts any supplied DLC. Reference ExeFS hashes live in `tools/data/expected-xc3-*.json`.
+- Build the `upd` target with `recomp/patches-upd.txt`. See [Building](building.md) for commands.
 
 ### 2. CPU: lift ARM64 to C
 
@@ -40,7 +37,7 @@ MacNativeGames cannot run on x86-64 as is: its CPU path executes ARM64 code nati
     (`recomp/flags.py`, `recomp/regs.py`): registers are stored back where they changed, before calls, SVCs and
     exits, and reloaded after them. A call reloads only X0-X18 and X30, as AAPCS64 has the callee preserve X19-X29 and
     SP; `gen.py --no-callee-saved-trust` reloads those too.
-- Coverage oracle: MacNativeGames' NSO rewriter lists every site where game code touches the OS (SVCs, TLS reads, counter reads, `x18`, exclusive windows, jump tables): 68,968 sites in 1.4.3 `main`. The lifter must handle every one.
+- MacNativeGames' NSO rewriter identifies SVCs, TLS and counter reads, uses of `x18`, exclusive windows and jump tables for comparison with the lifter.
 - Memory: guest address equals host address, all below 2^39 (IPC encodes 39-bit addresses). The heap, stacks and the alias region are reserved with `MEM_WRITE_WATCH`, so the graphics back end can ask which pages the CPU wrote since the last upload (`runtime/memory.c`).
 - Indirect branches go through `rt_dispatch` (`runtime/dispatch.c`), which looks the target up in the address table and tail-calls it.
 - Testing: LAS Recomp's differential harness, every lifted instruction class checked against Unicorn (test-only, never linked into the game).
@@ -50,8 +47,6 @@ MacNativeGames cannot run on x86-64 as is: its CPU path executes ARM64 code nati
 - Portable C from MacNativeGames: threads and synchronisation, IPC, memory services, fs/RomFS, time, account, applet, audio renderer and effects. The Apple pieces (mach VM, CommonCrypto, AudioToolbox, GameController) are replaced with Win32 and SDL3.
 - SDK boundary at the `nn::*` function level, matching MacNativeGames. Only `audren:u` and `sm:` are real IPC services.
 - Window, keyboard and mouse: Win32 (`gfx_window.c`, `input_win.c`). Gamepad and audio output: SDL3. Voice: libopus (BSD). Movies: the SDK's `movie::Decoder` is replaced by a host VP9 decoder over libvpx (BSD, static; `runtime/ov_movie.c`), because FFmpeg from MSYS2 is a GPL build.
-- zstd: most RomFS files of 1.4.3 are zstd frames. The patch set `zstd` sends the game's two decoder entry points to
-  libzstd on the host (`ov_zstd.c`, `XC3_ZSTD_NATIVE`); the lifted decoder took almost three times as long.
 - Settings and menu: every key with its default is in one table (`cfg.c`), read from `xc3.ini` and `XC3_*`
   variables and written back when the in-game menu changes it. The menu and the performance overlay are Dear ImGui,
   drawn into the swapchain image (`runtime/ui/`); their text is in `ui_text.c` (English, Russian).
@@ -71,8 +66,7 @@ Every guest thread is a host thread. XC3 assumes Horizon's scheduler: three appl
   and the switch happens at SVC 0x36. `XC3_ASYNC_PREEMPT=2` keeps those two without interrupting. The interruption is
   Win32 (SuspendThread, SetThreadContext); another host needs a signal handler there, as MacNativeGames has.
 - Host work gives the core back. Queue submits, presents, GPU waits, shader translation, `nn::fs` calls and NVN memory pool setup run without a core (`NVN_BLOCKING`, `kern_core_away`), as the Switch blocks those threads in IPC, so a thread blocked in the driver or on a file does not hold up guest threads.
-- Spin waits. Loops that only another thread can end (857 in 1.4.3, 864 in 1.2.1, found by `tools/spin_waits.py`, the
-  nxnative search) send their back-edges through `rt_spin_gate`, which pauses the core once per pass and hands it to a
+- Spin waits. Loops that only another thread can end go through `rt_spin_gate`, which pauses the core once per pass and hands it to a
   waiter after 50 us of polling (`XC3_SPIN`, `XC3_SPIN_HANDOFF_US`).
 - `XC3_FREE_CORES=1` turns the gate off, for experiments.
 
@@ -88,7 +82,7 @@ Every guest thread is a host thread. XC3 assumes Horizon's scheduler: three appl
   binds from CPU-written pools is copied, and the draws bind the copy (`vk_usnap.c`, after MacNativeGames'
   `XC3_UBO_SNAPSHOT`); without it, late draws read another object's matrix.
 - Driver data. The NVN driver keeps a per-stage constant bank (c0) that shaders read for things like point size, dispatch size and base instance. The back end fills it the way the driver does.
-- Shaders: the Ryujinx translator 1.3.2 with MacNativeGames' patches and ours (`tools/xlate/patches/`), built with .NET 10 NativeAOT as `xc3_xlate.exe` and run as a separate process. Its SPIR-V goes to Vulkan directly. `tools/prepare_shaders.py` and `xc3.exe --prepare-shaders` translate and compile the variants of MacNativeGames' shared list ahead of play (29,587 for 1.4.3); the rest are translated on first use and cached on disk.
+- The Ryujinx translator 1.3.2 with patches in `tools/xlate/patches/` runs as `xc3_xlate.exe`, a .NET 10 NativeAOT process that emits SPIR-V for Vulkan. `tools/prepare_shaders.py` compiles the recorded XC3 variants ahead of play. Other variants are translated on first use and cached on disk.
 - Pipelines: `VK_EXT_graphics_pipeline_library` where the driver has it. Shader stages are compiled ahead into libraries; a draw that meets a new state links them at once (fast link), and an optimised pipeline replaces the linked one when a background thread finishes it. Pipeline keys seen in play are saved and built at boot. A draw whose pipeline is not ready is skipped when one of its pass's targets was rendered in the previous frame, and waits otherwise, so one-shot passes are never lost; a full-screen draw is skipped as well rather than waiting (`XC3_PIPE_SKIP`); the stage libraries a waiting draw needs are built on idle workers in parallel (`XC3_PIPE_WAIT`). Without the extension, a missing pipeline is built on a worker and the draw waits or is skipped by the same rule.
 - Resolution. Patch sets make the game read its output, swapchain and scene sizes from the patch page
   (MacNativeGames' sites); `resolution.c` sets them from `output_res` and `render_scale` and grows the texture heap

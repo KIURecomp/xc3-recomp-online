@@ -1,12 +1,12 @@
 {
-  "version": "2.2.1",
-  "display_version": "XC3 2.2.1",
+  "version": "3.0.0",
+  "display_version": "XC3 3.0.0",
   "exefs_sha256": {
-    "main": "bdc776e01b8e30d24e0d8e940c7cd300aa911cca867186920b2377aadd685b01",
+    "main": "b31d992f6e29c182b6cda9ec53f3f9c6bb6d678a8ffb7b45a95711df71da0039",
     "sdk": "dcf4aba559fd4ef623a0d5b5462deb1a9f4111587b6e78dae24ee2dba0fc5c5a",
     "subsdk0": "d413db23c0f1cf09d2a71c9ba0e627e1fffec14a3516ffe87c05f661308ae335",
     "rtld": "a977ae6f4952aad94e1c69e6b4ae6a7526824fea5ff01abd7271d81ac737a624",
-    "main.npdm": "45a8ecf07093d0b6a60c9ef3c2199bf4398c15bb453017a449a2d7690d433b7f"
+    "main.npdm": "f7eb0a4ea71d2165031ff82749add88802bff432bbc26d66752e5686394bb7e7"
   },
   "title_id": "010074F013262000",
   "romfs": {
