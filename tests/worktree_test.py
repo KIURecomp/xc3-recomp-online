@@ -2,8 +2,8 @@
 
 Proves that marker files in the linked directories and in the linked file survive:
   1. tools/worktree.py remove,
-  2. git worktree remove --force with the junctions still in place,
-  3. git worktree prune after the worktree directory is deleted with its junctions in place.
+  2. git worktree remove --force with the links still in place (junctions require the helper),
+  3. git worktree prune after the worktree directory is deleted with its links in place.
 Also checks that git status in a worktree shows no untracked or typechanged entry for the links.
 Run with the repo's Python: tests/worktree_test.py
 """
@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / 'tools'))
 import worktree  # noqa: E402
 
-IGNORED = '\n'.join('/' + d + '/' for d in worktree.LINK_DIRS) + '\n/' + worktree.LINK_FILES[0] + '\n/.worktrees/\n'
+IGNORED = (ROOT / '.gitignore').read_text()
 
 
 def git(cwd, *a):
@@ -50,7 +50,7 @@ def make_repo(base):
     shutil.copy(ROOT / 'tools' / 'worktree.py', main / 'tools' / 'worktree.py')
     (main / '.gitignore').write_text(IGNORED)
     (main / 'README.md').write_text('x\n')
-    git(main, 'init', '-b', 'main')
+    git(main, 'init', '-b', 'multiplayer')
     git(main, 'config', 'user.email', 't@t')
     git(main, 'config', 'user.name', 't')
     git(main, 'add', '.')
@@ -76,7 +76,7 @@ def main():
         assert wt.resolve() == (main_dir / '.worktrees' / 'a').resolve(), wt
         for d in worktree.LINK_DIRS:
             if (main_dir / d).is_dir():
-                assert os.path.isjunction(wt / d), d
+                assert worktree.is_link(wt / d) and os.path.samefile(wt / d, main_dir / d), d
         assert (wt / 'build' / 'deep' / 'marker.txt').read_text() == 'keep'
         assert os.path.samefile(wt / 'config.local.toml', main_dir / 'config.local.toml')
         status = git(wt, 'status', '--porcelain', '--ignored=no')
@@ -109,7 +109,12 @@ def main():
 
         # raw git: worktree remove --force with the links in place
         wt = Path(tool(main_dir, 'new', 'c').strip())
-        git(main_dir, 'worktree', 'remove', '--force', str(wt))
+        if os.path.isjunction(wt / 'build'):
+            result = subprocess.run(['git', '-C', str(main_dir), 'worktree', 'remove', '--force', str(wt)], capture_output=True)
+            assert result.returncode and wt.is_dir(), 'Git must leave a worktree with junctions locked'
+            tool(main_dir, 'remove', 'c')
+        else:
+            git(main_dir, 'worktree', 'remove', '--force', str(wt))
         check(main_dir, 'raw git worktree remove --force')
 
         # raw: delete the worktree directory with the junctions in place, then prune

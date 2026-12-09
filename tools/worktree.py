@@ -5,10 +5,10 @@
   worktree.py remove <tag> [--delete-branch] [--force]
 
 A worktree holds tracked files only. build/, generated/, refs/, toolchain/, .venv/, .venv-py314/, game/, and the local
-agent setup .claude/ and notes/ of the main checkout appear in it as directory junctions, config.local.toml and
+agent setup .claude/ and notes/ of the main checkout appear in it as directory symlinks, config.local.toml and
 CLAUDE.local.md as hard links. Nothing is copied.
 `remove` deletes the links first (os.rmdir / os.unlink never follow a junction), checks that none is left, and only
-then lets git delete the worktree. Stdlib only.
+then lets git delete the worktree. Windows without symlink privileges uses junctions in a locked worktree.
 """
 import argparse
 import os
@@ -19,8 +19,8 @@ from pathlib import Path
 
 LINK_DIRS = ['build', 'generated', 'refs', 'toolchain', '.venv', '.venv-py314', 'game', '.claude', 'notes']
 LINK_FILES = ['config.local.toml', 'CLAUDE.local.md']
-MAIN_BRANCH = 'main'
 TAG_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]*$')
+JUNCTION_LOCK = 'Remove with tools/worktree.py so Git cannot follow the junctions.'
 
 
 def git(cwd, *args, check=True):
@@ -41,14 +41,6 @@ def is_link(p):
     return os.path.islink(p) or os.path.isjunction(p)
 
 
-def make_junction(target, link):
-    if os.name == 'nt':
-        import _winapi
-        _winapi.CreateJunction(str(target), str(link))
-    else:
-        os.symlink(target, link, target_is_directory=True)
-
-
 def drop_link(p):
     """Remove one link without touching what it points at. A real directory or file is left alone."""
     if os.path.isjunction(p) or os.path.islink(p):
@@ -59,11 +51,22 @@ def drop_link(p):
 
 def link_data(main, wt):
     made = []
+    junctions = False
     for name in LINK_DIRS:
         src, dst = main / name, wt / name
         if not src.is_dir() or os.path.lexists(dst):
             continue
-        make_junction(src, dst)
+        if not junctions:
+            try:
+                os.symlink(src, dst, target_is_directory=True)
+            except OSError as error:
+                if getattr(error, 'winerror', None) != 1314:
+                    raise
+                git(main, 'worktree', 'lock', '--reason', JUNCTION_LOCK, str(wt))
+                junctions = True
+        if junctions:
+            import _winapi
+            _winapi.CreateJunction(str(src), str(dst))
         made.append(name)
     for name in LINK_FILES:
         src, dst = main / name, wt / name
@@ -122,25 +125,32 @@ def cmd_list(a):
     for w in worktrees(main):
         path = Path(w['worktree'])
         branch = w.get('branch', '(detached)').removeprefix('refs/heads/')
-        r = git(path, 'rev-list', '--left-right', '--count', f'{MAIN_BRANCH}...HEAD', check=False)
+        r = git(main, 'rev-list', '--left-right', '--count', f'HEAD...{w["HEAD"]}', check=False)
         behind, ahead = r.stdout.split() if r.returncode == 0 else ('?', '?')
         dirty = bool(git(path, 'status', '--porcelain', check=False).stdout.strip())
         print(f'{path}  {branch}  ahead {ahead} behind {behind}  {"dirty" if dirty else "clean"}')
 
 
 def cmd_remove(a):
+    if not TAG_RE.fullmatch(a.tag):
+        sys.exit(f'bad tag {a.tag!r}')
     main = main_checkout(Path(__file__).resolve().parent)
     wt = wt_path(main, a.tag)
     branch = f'task/{a.tag}'
-    if not wt.is_dir():
+    entry = next((w for w in worktrees(main) if Path(w['worktree']) == wt), None)
+    if not entry or not wt.is_dir():
         sys.exit(f'{wt} not found')
+    if 'locked' in entry and entry['locked'] != JUNCTION_LOCK:
+        sys.exit(f'{wt} is locked')
     if git(wt, 'status', '--porcelain').stdout.strip() and not a.force:
         sys.exit(f'{wt} has uncommitted changes; commit them or pass --force')
     if a.delete_branch and not a.force:
-        merged = git(main, 'branch', '--merged', MAIN_BRANCH, '--format=%(refname:short)').stdout.split()
+        merged = git(main, 'branch', '--merged', 'HEAD', '--format=%(refname:short)').stdout.split()
         if branch not in merged:
-            sys.exit(f'{branch} is not merged into {MAIN_BRANCH}; pass --force to delete it anyway')
+            sys.exit(f'{branch} is not merged into the main checkout; pass --force to delete it anyway')
     unlink_data(wt)
+    if entry.get('locked') == JUNCTION_LOCK:
+        git(main, 'worktree', 'unlock', str(wt))
     git(main, 'worktree', 'remove', *(['--force'] if a.force else []), str(wt))
     print(f'removed {wt}')
     if a.delete_branch:
@@ -153,7 +163,7 @@ def main():
     sub = ap.add_subparsers(dest='cmd', required=True)
     p = sub.add_parser('new')
     p.add_argument('tag')
-    p.add_argument('--base', default=MAIN_BRANCH)
+    p.add_argument('--base', default='HEAD')
     p.set_defaults(fn=cmd_new)
     sub.add_parser('list').set_defaults(fn=cmd_list)
     p = sub.add_parser('remove')

@@ -9,8 +9,8 @@
 //     --probe-astc      the compute ASTC decoder against astc_decode_ldr; needs no game files
 //     --probe-movie     host VP9 movie::Decoder on one RomFS movie; skips without game data
 //     --boot            run the game to the first NVN call
-//     --seconds S       run the game (implies --boot's start-up) until the world clock (game time since the loaded
-//                       save's first frame) passed S seconds, then exit 0 at that present
+//     --seconds S       run the game (implies --boot's start-up) until S seconds of game time passed (the title,
+//                       loads and events included), then exit 0 at that present
 //     --shot PNG        with --seconds: save that frame; env XC3_GPU=null|vulkan selects the back end
 //     (no mode)         run the game
 //
@@ -180,26 +180,31 @@ uint64_t rt_ticks(void) { return plat_scaled(tick_scale, plat_counter()); }
 typedef struct { uintptr_t host; uint64_t guest; } FnRev;
 static FnRev *fn_rev;
 static uint64_t fn_rev_n;
+static PlatOnce fn_rev_once = PLAT_ONCE_INIT;
 
 static int by_host(const void *a, const void *b) {
     uintptr_t x = ((const FnRev *)a)->host, y = ((const FnRev *)b)->host;
     return x < y ? -1 : x > y;
 }
 
+static void fn_rev_init(void *arg) {
+    (void)arg;
+    static RtModule mods[MAX_MODULES];
+    int n = rt_linked_modules(mods, MAX_MODULES);
+    uint64_t total = 0;
+    for (int i = 0; i < n; i++) total += mods[i].count;
+    fn_rev = malloc((total ? total : 1) * sizeof *fn_rev);
+    if (!fn_rev) return;
+    for (int i = 0; i < n; i++)
+        for (uint64_t k = 0; k < mods[i].count; k++)
+            fn_rev[fn_rev_n++] = (FnRev){(uintptr_t)mods[i].fns[k], mods[i].addrs[k]};
+    qsort(fn_rev, fn_rev_n, sizeof *fn_rev, by_host);
+}
+
 // The lifted function that contains a host code address, by the nearest function start below it.
 static uint64_t lifted_function(uintptr_t rip) {
-    if (!fn_rev) {
-        static RtModule mods[MAX_MODULES];
-        int n = rt_linked_modules(mods, MAX_MODULES);
-        uint64_t total = 0;
-        for (int i = 0; i < n; i++) total += mods[i].count;
-        fn_rev = malloc((total ? total : 1) * sizeof *fn_rev);
-        if (!fn_rev) return 0;
-        for (int i = 0; i < n; i++)
-            for (uint64_t k = 0; k < mods[i].count; k++)
-                fn_rev[fn_rev_n++] = (FnRev){(uintptr_t)mods[i].fns[k], mods[i].addrs[k]};
-        qsort(fn_rev, fn_rev_n, sizeof *fn_rev, by_host);
-    }
+    plat_once(&fn_rev_once, fn_rev_init, NULL);
+    if (!fn_rev) return 0;
     uint64_t lo = 0, hi = fn_rev_n;
     while (lo < hi) {
         uint64_t mid = (lo + hi) / 2;
@@ -212,34 +217,56 @@ static uint64_t lifted_function(uintptr_t rip) {
 static int readable(uint64_t a, uint64_t n) { return plat_mem_readable(a, n); }
 
 #ifdef _WIN32
-// XC3_WATCH=<hex guest address>: a debugging write watchpoint. A thread makes the page read-only once it is committed;
-// the first writes to it are logged with the lifted function and guest call chain, the page is made writable for the
-// writer, and the thread arms it again 50 ms later (16 hits at most).
-static volatile uint64_t watch_page;
-static volatile LONG watch_hits, watch_armed;
+// XC3_WATCH=<hex guest address>: a debugging write watchpoint on the 8 bytes there (stores that start up to 8 bytes
+// before them included). A thread keeps their page read-only once it is committed, every millisecond, as the guest
+// memory write tracking (plat_mem_fault_hook) opens pages too. Every write to the page faults; the page is made writable
+// for that one instruction (a single step) and read-only again after it, and the first 16 writes to the watched bytes
+// are logged with the lifted function and guest call chain. Writes from other threads while the page is open are lost.
+static volatile uint64_t watch_addr, watch_page;
+static volatile LONG watch_hits, watch_open;
+static _Thread_local int watch_stepping;
 
 static DWORD WINAPI watch_thread(void *arg) {
     (void)arg;
-    while (watch_hits < 16) {
-        if (!watch_armed) {
-            MEMORY_BASIC_INFORMATION mbi;
-            DWORD old;
-            if (VirtualQuery((void *)(uintptr_t)watch_page, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
-                VirtualProtect((void *)(uintptr_t)watch_page, 4096, PAGE_READONLY, &old))
-                watch_armed = 1;
-        }
-        Sleep(watch_armed ? 1 : 50);
+    while (InterlockedCompareExchange(&watch_hits, 0, 0) < 16) {
+        MEMORY_BASIC_INFORMATION mbi;
+        DWORD old;
+        int armed = 0;
+        if (!InterlockedCompareExchange(&watch_open, 0, 0) &&
+            VirtualQuery((void *)(uintptr_t)watch_page, &mbi, sizeof mbi) &&
+            mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READWRITE)
+            armed = VirtualProtect((void *)(uintptr_t)watch_page, 4096, PAGE_READONLY, &old) != 0;
+        Sleep(armed ? 1 : 50);
     }
+    MEMORY_BASIC_INFORMATION mbi;
+    DWORD old;
+    if (VirtualQuery((void *)(uintptr_t)watch_page, &mbi, sizeof mbi) &&
+        mbi.State == MEM_COMMIT && mbi.Protect == PAGE_READONLY)
+        VirtualProtect((void *)(uintptr_t)watch_page, 4096, PAGE_READWRITE, &old);
     return 0;
 }
 
 static int watch_hit(EXCEPTION_POINTERS *ep) {
     EXCEPTION_RECORD *r = ep->ExceptionRecord;
+    DWORD old;
+    if (r->ExceptionCode == EXCEPTION_SINGLE_STEP && watch_stepping) {   // the write is done: close the page again
+        watch_stepping = 0;
+        if (InterlockedDecrement(&watch_open) == 0 && InterlockedCompareExchange(&watch_hits, 0, 0) < 16)
+            VirtualProtect((void *)(uintptr_t)watch_page, 4096, PAGE_READONLY, &old);
+        return 1;
+    }
     if (!watch_page || r->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || r->NumberParameters < 2 ||
         r->ExceptionInformation[0] != 1 || (r->ExceptionInformation[1] & ~4095ull) != watch_page)
         return 0;
-    DWORD old;
+    if (InterlockedCompareExchange(&watch_hits, 0, 0) >= 16) {
+        VirtualProtect((void *)(uintptr_t)watch_page, 4096, PAGE_READWRITE, &old);
+        return 1;
+    }
+    InterlockedIncrement(&watch_open);
     VirtualProtect((void *)(uintptr_t)watch_page, 4096, PAGE_READWRITE, &old);
+    ep->ContextRecord->EFlags |= 0x100;   // trap flag: back here after the writing instruction
+    watch_stepping = 1;
+    if (r->ExceptionInformation[1] + 8 - watch_addr >= 16) return 1;   // a store that may cover them
     char d[160];
     uint64_t f = lifted_function((uintptr_t)ep->ContextRecord->Rip);
     rt_logf("watch: write %#llx from host xc3.exe rip %p, lifted f_%llx = %s\n",
@@ -263,8 +290,6 @@ static int watch_hit(EXCEPTION_POINTERS *ep) {
     }
     fflush(stderr);
     InterlockedIncrement(&watch_hits);
-    Sleep(0);
-    watch_armed = 0;
     return 1;
 }
 
@@ -636,7 +661,8 @@ int main(int argc, char **argv) {
 #ifdef _WIN32
     const char *watch = cfg_get("XC3_WATCH");
     if (watch && *watch) {
-        watch_page = strtoull(watch, NULL, 16) & ~4095ull;
+        watch_addr = strtoull(watch, NULL, 16);
+        watch_page = watch_addr & ~4095ull;
         AddVectoredExceptionHandler(1, watch_handler);
         CloseHandle(CreateThread(NULL, 0, watch_thread, NULL, 0, NULL));
     }
