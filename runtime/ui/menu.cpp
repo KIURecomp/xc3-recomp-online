@@ -647,6 +647,9 @@ static void tab_controls(float scale) {
     opt_begin("##controls", scale);
     static const UiTextId layout[] = {UI_MENU_PAD_LAYOUT_AUTO, UI_MENU_PAD_LAYOUT_NINTENDO, UI_MENU_PAD_LAYOUT_XBOX};
     opt_choice("XC3_PAD_LAYOUT", UI_MENU_PAD_LAYOUT, layout, 3, UI_MENU_PAD_LAYOUT_DESC, pad_layout_note());
+    static const char *const pad_v[] = {"0", "1", "2", "3", "4", "5", "6", "7", "8"};
+    const char *pad_n[] = {menu_text(UI_MENU_AUTO), "1", "2", "3", "4", "5", "6", "7", "8"};
+    opt_choice_list("XC3_PAD_NUMBER", UI_MENU_PAD_NUMBER, pad_v, pad_n, 9, UI_MENU_PAD_NUMBER_DESC);
     static const UiTextId prompts[] = {UI_MENU_PROMPTS_AUTO, UI_MENU_PROMPTS_SWITCH, UI_MENU_PROMPTS_XBOX,
                                        UI_MENU_PROMPTS_PLAYSTATION};
     opt_choice("XC3_PROMPTS", UI_MENU_PROMPTS, prompts, 4, UI_MENU_PROMPTS_DESC);
@@ -655,6 +658,8 @@ static void tab_controls(float scale) {
     opt_slider("XC3_RUMBLE_CURVE", UI_MENU_RUMBLE_CURVE, 0.2f, 1.5f, UI_MENU_RUMBLE_CURVE_DESC, 0.05f, "%.2f");
     opt_toggle("XC3_RUMBLE_TRIGGERS", UI_MENU_RUMBLE_TRIGGERS, UI_MENU_RUMBLE_TRIGGERS_DESC);
     opt_slider("XC3_MOUSE_SENS", UI_MENU_MOUSE_SENS, 0, 10, UI_MENU_MOUSE_SENS_DESC, 0.1f, "%.1f");
+    static const UiTextId kbm[] = {UI_MENU_KBM_CLASSIC, UI_MENU_KBM_MMO};
+    opt_choice("XC3_KBM_STYLE", UI_MENU_KBM_STYLE, kbm, 2, UI_MENU_KBM_STYLE_DESC);
     binds_rows(scale);
     opt_end();
     binds_after_page();

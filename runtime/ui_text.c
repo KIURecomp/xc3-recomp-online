@@ -177,6 +177,9 @@ static const char *const text_en[UI_TEXT_COUNT] = {
                                 "Nintendo for every controller, so the arts sit where the game shows them.",
     [UI_MENU_PAD_LAYOUT_AUTO] = "Automatic", [UI_MENU_PAD_LAYOUT_NINTENDO] = "Nintendo (A right)",
     [UI_MENU_PAD_LAYOUT_XBOX] = "Xbox (A bottom)", [UI_MENU_PAD_LAYOUT_IN_USE] = "in use: %s",
+    [UI_MENU_PAD_NUMBER] = "Controller",
+    [UI_MENU_PAD_NUMBER_DESC] = "Which connected controller this game uses. Automatic uses the first connected controller. "
+                                "Useful when running two copies on one PC. Takes effect after restart.",
     [UI_MENU_PROMPTS] = "Button prompts",
     [UI_MENU_PROMPTS_DESC] = "The button glyphs the game shows. Automatic picks them from the controller connected at "
                              "start. Takes effect at the next start.",
@@ -184,6 +187,13 @@ static const char *const text_en[UI_TEXT_COUNT] = {
     [UI_MENU_PROMPTS_PLAYSTATION] = "PlayStation",
     [UI_MENU_MOUSE_SENS] = "Mouse camera sensitivity",
     [UI_MENU_MOUSE_SENS_DESC] = "How fast the mouse turns the camera.",
+    [UI_MENU_KBM_STYLE] = "Keyboard and mouse style",
+    [UI_MENU_KBM_STYLE_DESC] =
+        "Classic: the mouse always turns the camera. MMO: W and S run, Q and E "
+        "strafe, A and D turn, a held mouse button turns the camera, R runs on "
+        "its own; 1 to 6, Shift and Ctrl press the buttons of the arts.",
+    [UI_MENU_KBM_CLASSIC] = "Classic",
+    [UI_MENU_KBM_MMO] = "MMO",
 
     [UI_BINDS_HELP] = "Select a cell and press A or Enter, then the key, mouse button or controller button. Delete or "
                       "X clears a cell. A key in use moves here; a controller button swaps with the one it replaces.",
@@ -486,6 +496,9 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
                                 "todos os controles, para que as artes fiquem onde o jogo as mostra.",
     [UI_MENU_PAD_LAYOUT_AUTO] = "Automático", [UI_MENU_PAD_LAYOUT_NINTENDO] = "Nintendo (A à direita)",
     [UI_MENU_PAD_LAYOUT_XBOX] = "Xbox (A embaixo)", [UI_MENU_PAD_LAYOUT_IN_USE] = "em uso: %s",
+    [UI_MENU_PAD_NUMBER] = "Controle",
+    [UI_MENU_PAD_NUMBER_DESC] = "Qual controle conectado este jogo usa. Automático usa o primeiro controle conectado. "
+                                "Útil ao rodar duas cópias no mesmo PC. Vale ao reiniciar.",
     [UI_MENU_PROMPTS] = "Ícones dos botões",
     [UI_MENU_PROMPTS_DESC] = "Os ícones de botão que o jogo mostra. Automático escolhe pelo controle conectado na "
                              "abertura. Vale na próxima vez que o jogo abrir.",
@@ -493,6 +506,13 @@ static const char *const text_pt_br[UI_TEXT_COUNT] = {
     [UI_MENU_PROMPTS_PLAYSTATION] = "PlayStation",
     [UI_MENU_MOUSE_SENS] = "Sensibilidade da câmera no mouse",
     [UI_MENU_MOUSE_SENS_DESC] = "Velocidade com que o mouse gira a câmera.",
+    [UI_MENU_KBM_STYLE] = "Estilo de teclado e mouse",
+    [UI_MENU_KBM_STYLE_DESC] =
+        "Clássico: o mouse sempre gira a câmera. MMO: W e S correm, Q e E andam "
+        "de lado, A e D giram, segurar um botão do mouse gira a câmera, R corre "
+        "sozinho; 1 a 6, Shift e Ctrl apertam os botões das artes.",
+    [UI_MENU_KBM_CLASSIC] = "Clássico",
+    [UI_MENU_KBM_MMO] = "MMO",
 
     [UI_BINDS_HELP] = "Selecione uma célula e aperte A ou Enter, depois a tecla, o botão do mouse ou o botão do controle. "
                       "Delete ou X limpa a célula. Uma tecla já em uso vem para cá; um botão do controle troca de lugar "
@@ -808,6 +828,9 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
                                 "Nintendo для любого контроллера, чтобы приёмы были там, где их показывает игра.",
     [UI_MENU_PAD_LAYOUT_AUTO] = "Автоматически", [UI_MENU_PAD_LAYOUT_NINTENDO] = "Nintendo (A справа)",
     [UI_MENU_PAD_LAYOUT_XBOX] = "Xbox (A снизу)", [UI_MENU_PAD_LAYOUT_IN_USE] = "сейчас: %s",
+    [UI_MENU_PAD_NUMBER] = "Контроллер",
+    [UI_MENU_PAD_NUMBER_DESC] = "Какой подключённый контроллер использует эта игра. «Автоматически» — первый подключённый "
+                                "контроллер. Удобно при запуске двух копий на одном ПК. Применяется после перезапуска.",
     [UI_MENU_PROMPTS] = "Значки кнопок",
     [UI_MENU_PROMPTS_DESC] = "Значки кнопок в игре. Автоматически: по контроллеру, подключённому при запуске. "
                              "Применяется при следующем запуске.",
@@ -815,6 +838,13 @@ static const char *const text_ru[UI_TEXT_COUNT] = {
     [UI_MENU_PROMPTS_PLAYSTATION] = "PlayStation",
     [UI_MENU_MOUSE_SENS] = "Чувствительность мыши",
     [UI_MENU_MOUSE_SENS_DESC] = "Как быстро мышь поворачивает камеру.",
+    [UI_MENU_KBM_STYLE] = "Стиль клавиатуры и мыши",
+    [UI_MENU_KBM_STYLE_DESC] =
+        "Классический: мышь всегда поворачивает камеру. MMO: W и S — бег, Q и E "
+        "— шаг в сторону, A и D — поворот, мышь с зажатой кнопкой поворачивает "
+        "камеру, R — автобег; 1–6, Shift и Ctrl нажимают кнопки приёмов.",
+    [UI_MENU_KBM_CLASSIC] = "Классический",
+    [UI_MENU_KBM_MMO] = "MMO",
 
     [UI_BINDS_HELP] = "Выберите ячейку и нажмите A или Enter, затем клавишу, кнопку мыши или кнопку контроллера. "
                       "Delete или X очищает ячейку. Занятая клавиша переходит сюда; кнопка контроллера меняется "

@@ -65,7 +65,7 @@ const char *input_pad_name(int pad) { return pad > PAD_NONE && pad < PAD_COUNT ?
 
 void input_map_reset(void) { input_map = defaults; }
 
-static int key_id(const char *name) {
+int input_key_id(const char *name) {
     for (int k = KEY_A; k < KEY_COUNT; k++)
         if (key_names[k] && !strcasecmp(key_names[k], name)) return k;
     return KEY_NONE;
@@ -137,7 +137,7 @@ int input_map_bind(const char *button, const char *list) {
             else if (p && np < INPUT_PAD_BINDING_MAX) pads[np++] = (uint8_t)p, ok = 1;
         } else if (!strncasecmp(tok, "key:", 4)) {
             const char *name = trim(tok + 4);
-            int k = key_id(name);
+            int k = input_key_id(name);
             if (!strcasecmp(name, "default")) key_def = ok = 1;
             else if (k && nk < INPUT_BINDING_MAX) keys[nk++] = (uint8_t)k, ok = 1;
         }

@@ -27,7 +27,7 @@ Report problems as issues, following [CONTRIBUTING.md](CONTRIBUTING.md).
 - Update 3.0.0 and all four add-on content packs, including Future Redeemed
 - XC3-Setup: builds the game from your own NSP files and `prod.keys`
 - In-game settings menu (F1) and performance overlay (F10)
-- Keyboard, mouse and gamepad, with Xbox or PlayStation button prompts
+- Keyboard, mouse and gamepad, with Xbox or PlayStation button prompts, and MMO-style keyboard and mouse (`kbm_style`)
 - 60 fps and above (`fps_limit` up to 360 or the display's rate)
 - Any game resolution and aspect ratio, including ultrawide 21:9 and 32:9 (`output_res`, `ui_fit`)
 - Upscaling and anti-aliasing (`upscaler`): NVIDIA DLSS and DLAA on RTX cards, AMD FSR 3 on any GPU, each in place of

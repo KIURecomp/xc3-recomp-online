@@ -1,6 +1,6 @@
 # Controls
 
-Input comes from the first SDL3 gamepad, the keyboard and the mouse, merged into one Switch controller (`runtime/input_win.c`). Buttons are ORed; each stick takes the source with the larger deflection. Keys and mouse buttons count only while the game window is in the foreground. `XC3_INPUT=none` disables both (automated runs). `XC3_*` settings can also be set in `xc3.ini` next to `xc3.exe` (`input = none`, `motion = 0`, `rumble = 0`); the environment overrides the file. `XC3_RUMBLE_STRENGTH` is the rumble strength in percent (0 to 300, default 130; 0 is the same as `rumble = 0`). `XC3_RUMBLE_CURVE` is the exponent applied to the amplitude before the strength (0.2 to 1.5, default 0.6; lower makes weak pulses stronger, 1 is linear). `XC3_RUMBLE_TRIGGERS=1` also drives the impulse triggers of an Xbox pad.
+Input comes from the SDL3 gamepad, the keyboard and the mouse, merged into one Switch controller (`runtime/input.c`). Buttons are ORed; each stick takes the source with the larger deflection. Keys and mouse buttons count only while the game window is in the foreground. `XC3_PAD_NUMBER` (`pad_number`, the *Controller* row on the Controls tab, read at start) selects which connected gamepad this game uses: `0` (Automatic) uses every connected pad, `1`–`8` pins the game to that gamepad and keeps reading it while the window is unfocused (for two copies on one PC). `XC3_INPUT=none` disables both (automated runs). `XC3_*` settings can also be set in `xc3.ini` next to `xc3.exe` (`input = none`, `motion = 0`, `rumble = 0`); the environment overrides the file. `XC3_RUMBLE_STRENGTH` is the rumble strength in percent (0 to 300, default 130; 0 is the same as `rumble = 0`). `XC3_RUMBLE_CURVE` is the exponent applied to the amplitude before the strength (0.2 to 1.5, default 0.6; lower makes weak pulses stronger, 1 is linear). `XC3_RUMBLE_TRIGGERS=1` also drives the impulse triggers of an Xbox pad.
 
 `XC3_PAD_LAYOUT` (`pad_layout`, the *Button layout* row on the Controls tab, live) picks which face button is Switch A:
 
@@ -14,25 +14,56 @@ The log names the layout in effect (`input: gamepad layout ...`); the menu shows
 
 `XC3_PROMPTS` (`prompts`, the *Button prompts* row on the Controls tab, read at start) picks the glyphs the game draws for A, B, X and Y: `switch` (the game's own letters), `xbox`, `playstation`, or `auto` (default: PlayStation glyphs for a pad whose south button SDL reports labelled cross, Xbox letters for one labelled A, Switch letters otherwise). Each prompt shows the button that does the action under the layout in use: with `nintendo`, Switch X (north) shows as Y on an Xbox pad and as triangle on a PlayStation pad. `runtime/prompts.c` redraws the face-button cells of the game's two prompt atlases (`menu/image/icon_button.wilay` and `icon_button_y.wilay`) as the archive is read; nothing is written to disk. The log names the choice (`prompts: ... glyphs`).
 
-| Switch | Gamepad (by position, Nintendo layout) | Keyboard and mouse | Action in the world |
-|---|---|---|---|
-| Left stick | left stick | W A S D | move |
-| Right stick | right stick | mouse; arrow keys as a second source | camera |
-| Y | west | left mouse button | attack |
-| ZL | left trigger (over 50%) | right mouse button, Z | shield, lock on |
-| ZR | right trigger (over 50%) | F, X | bow |
-| X | north | Space | jump |
-| B | south | Left Shift | run, cancel |
-| A | east | E | interact, pick up |
-| L | left shoulder | Q | abilities |
-| R | right shoulder | R | throw weapon |
-| Left stick click | left stick click | Left Ctrl | crouch |
-| Right stick click | right stick click | C | first-person view |
-| D-pad left, up, right, down | D-pad | 1 2 3 4 | quick-select |
-| Plus | Start | Tab | menu, inventory |
-| Minus | Back | M | map |
+| Switch | Gamepad (by position, Nintendo layout) | Keyboard and mouse |
+|---|---|---|
+| Left stick | left stick | W A S D |
+| Right stick | right stick | mouse; arrow keys as a second source |
+| Y | west | left mouse button |
+| ZL | left trigger (over 50%) | right mouse button, Z |
+| ZR | right trigger (over 50%) | F, X |
+| X | north | Space |
+| B | south | Left Shift |
+| A | east | E |
+| L | left shoulder | Q |
+| R | right shoulder | R |
+| Left stick click | left stick click | Left Ctrl |
+| Right stick click | right stick click | C |
+| D-pad left, up, right, down | D-pad | 1 2 3 4 |
+| Plus | Start | Tab |
+| Minus | Back | M |
 
-Esc is unbound in the game; it opens the settings menu and releases the mouse cursor (see Mouse camera). Z and X duplicate ZL and ZR so menu pages turn with two neighbouring keys; the menu tabs (L, R) are Q and R. The mouse wheel is unbound. The bindings are the tables of `input_map` in `runtime/input_map.c`: the keys (platform-neutral key ids) and one gamepad table per layout (gamepad inputs by position); `runtime/input_win.c` translates Win32 virtual keys and SDL buttons.
+Esc is unbound in the game; it opens the settings menu and releases the mouse cursor (see Mouse camera). Z and X duplicate ZL and ZR so menu pages turn with two neighbouring keys; the menu tabs (L, R) are Q and R. The mouse wheel is unbound. The bindings are the tables of `input_map` in `runtime/input_map.c`: the keys (platform-neutral key ids) and one gamepad table per layout (gamepad inputs by position); `runtime/input.c` and the window backend translate keyboard, mouse and SDL buttons.
+
+## MMO controls
+
+`XC3_KBM_STYLE` (`kbm_style`, the *Keyboard and mouse style* row on the Controls tab, live) picks the keyboard and mouse
+scheme: `classic` (the table above) or `mmo`, which drives movement as most MMOs do (`runtime/input_mmo.c`).
+
+| Input | Does |
+|---|---|
+| W, S | run forward, back |
+| Q, E | strafe left, right |
+| A, D | turn the camera left, right; strafe while the right mouse button is held |
+| left or right mouse button held | the mouse turns the camera (the cursor hides while one is held) |
+| both mouse buttons | run forward |
+| R | autorun on or off; W or S stops it |
+
+| Switch | Keys |
+|---|---|
+| Y, X, B, A, L, R | 1, 2, 3, 4, 5, 6 |
+| ZL, ZR | Left Shift, Left Ctrl |
+| B | Space |
+| A | F |
+| R | Tab |
+| D-pad | arrow keys |
+| Left stick click | Z |
+| Right stick click | V, middle mouse button |
+| Plus | I, C, Enter |
+| Minus | M |
+
+`mmo_bind_<button>` lines in `xc3.ini` replace a button's keys, as `bind_` lines do for the classic scheme: `key:<name>`
+entries (the key names under Remapping), `key:default` or `none`. Movement and the camera keys are fixed. A gamepad works
+as usual alongside either scheme.
 
 ## Window keys
 
@@ -55,7 +86,7 @@ The tab writes `xc3.ini` lines, one per Switch button or stick direction: `bind_
 - `key:default` and `pad:default` keep that part's defaults (`pad:default` is each layout's own button).
 - `none` leaves the button unbound.
 
-A line replaces every default of that button, pad and keyboard, so list the keys you still want or use `key:default`. Pad names are physical positions, so a line means the same in both layouts and replaces the layout's own button for that Switch button. Stick directions take keys only: the controller's sticks and the mouse camera always work. Buttons without a line keep the table above. Names are case-insensitive. An invalid entry logs one `input: bind ...` line and is skipped; a line without a valid entry changes nothing. The `XC3_BIND_<button>` environment variables work like any other setting. A changed line applies at once (`runtime/input_win.c` builds the tables again at its next poll).
+A line replaces every default of that button, pad and keyboard, so list the keys you still want or use `key:default`. Pad names are physical positions, so a line means the same in both layouts and replaces the layout's own button for that Switch button. Stick directions take keys only: the controller's sticks and the mouse camera always work. Buttons without a line keep the table above. Names are case-insensitive. An invalid entry logs one `input: bind ...` line and is skipped; a line without a valid entry changes nothing. The `XC3_BIND_<button>` environment variables work like any other setting. A changed line applies at once (`runtime/input.c` builds the tables again at its next poll).
 
 A pad that reports its face buttons swapped (A/B and X/Y, as some GuliKit models do) is fixed with:
 
@@ -99,7 +130,7 @@ A test tool that reaches the field of every region without anyone playing (`runt
 
 `XC3_TOUR=<list>` then jumps to each line in turn: it waits for the load (`XC3_TOUR_WAIT` seconds at least, default 25), saves `tour_<jump id>.png` in `XC3_TOUR_OUT` (default `tour`), turns the camera for 8 seconds and logs the frame rate of that turn (`tour: line N, jump J: F fps while turning`). The first jump waits `XC3_TOUR_START` seconds (default 60), until the world is shown and while no story event plays, so start from a save past the opening (`XC3_INPUT_SCRIPT=tools/input/load_save.txt`): during the opening's story chain the game ignores a jump, and a forced one crashed the renderer. `XC3_TOUR_FROM` and `XC3_TOUR_COUNT` pick lines. The game exits after the last one. After a jump the tour stops waiting for the field flag, which a jump to a shown field leaves clear, and goes by the load and `XC3_TOUR_WAIT` alone.
 
-The tour records every pipeline and shader variant it meets in `pipeline-keys.bin` and `shader-answers.bin` next to the exe. `tools/pipeline_list.py merge --keys <pipeline-keys.bin>... --answers <shader-answers.bin>...` adds them to the lists the setup ships (`tools/data/pipeline-keys-xc3-2.2.1.bin.gz`, `tools/data/shader-variants-xc3-2.2.1.bin.gz`): `tools/prepare_shaders.py` translates the variants at install and appends the pipelines to the install's `pipeline-keys.bin`, which the boot prewarm builds, so a first visit meets its pipelines built. Neither list holds game code: a record is Vulkan state and shader hashes. Played installs merge the same way.
+The tour records every pipeline and shader variant it meets in `pipeline-keys.bin` and `shader-answers.bin` next to the exe. `tools/pipeline_list.py merge --keys <pipeline-keys.bin>... --answers <shader-answers.bin>...` adds them to the lists the setup ships (`tools/data/pipeline-keys-xc3-3.0.0.bin.gz`, `tools/data/shader-variants-xc3-3.0.0.bin.gz`): `tools/prepare_shaders.py` translates the variants at install and appends the pipelines to the install's `pipeline-keys.bin`, which the boot prewarm builds, so a first visit meets its pipelines built. Neither list holds game code: a record is Vulkan state and shader hashes. Played installs merge the same way.
 
 ## RenderDoc capture (blocked)
 

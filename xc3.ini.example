@@ -221,6 +221,10 @@
 # B right, X left, Y top). The bind_ lines below apply on top. Changes while the game runs take effect at once; the
 # palette moves at the next start.
 # pad_layout = auto
+# Which gamepad this game uses: 0 = the first found, 1 to 8 = that one of the connected gamepads, read also while the
+# window is in the background. For two players on one machine, each in their own game (docs/multiplayer.md). Takes
+# effect at the next start.
+# pad_number = 0
 # Button prompts the game draws: switch (the game's own letters), xbox (Xbox letters), playstation (cross, circle,
 # square, triangle) or auto (by the controller's labels: PlayStation glyphs for a pad with a cross button, Xbox letters
 # for one with A at the bottom, Switch letters otherwise). Each prompt shows the button that does the action under
@@ -228,6 +232,11 @@
 # prompts = auto
 # Mouse camera sensitivity (0 to 10; 0 = no mouse camera and no cursor capture).
 # mouse_sens = 1
+# Keyboard and mouse scheme: classic (the bind_ lines below) or mmo (W S run, Q E strafe, A D turn, a held mouse button
+# turns the camera, R autoruns, 1 to 6 press Y X B A L R; docs/controls.md, "MMO controls"). Takes effect at once.
+# kbm_style = classic
+# The keys of a button under mmo: mmo_bind_<button> = key:<name>, ..., key:default or none (key names as below).
+# mmo_bind_Y = key:1
 # Write the input of this run to a file that replays as a script (docs/controls.md, "Scripted input"). Default: off.
 # input_record = input.txt
 # Remap buttons: the Controls tab of the settings menu (F1) writes these lines. One line per Switch button or stick

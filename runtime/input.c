@@ -19,6 +19,7 @@
 #include "host.h"
 #include "input.h"
 #include "input_map.h"
+#include "input_mmo.h"
 #include "input_wsys.h"
 #include "nvn_api.h"
 #include "ui/menu.h"
@@ -284,7 +285,21 @@ static int32_t axis(int16_t v) {
     return a > -STICK_DEAD && a < STICK_DEAD ? 0 : a;
 }
 
-// Open the first gamepad when none is open or the open one went away; logs once per change.
+static int pad_number;   // 0 the first gamepad found, else the n-th connected (1..8)
+
+int input_pad_number(void) {
+    static int cached = -1;
+    int v = __atomic_load_n(&cached, __ATOMIC_ACQUIRE);
+    if (v < 0) {
+        int n = cfg_int("XC3_PAD_NUMBER");
+        v = n < 0 ? 0 : n > 8 ? 8 : n;
+        __atomic_store_n(&cached, v, __ATOMIC_RELEASE);
+    }
+    return v;
+}
+
+// Open the gamepad (the first, or the one pad_number names) when none is open or the open one went away; logs once per
+// change.
 static void scan_pads(void) {
     if (pad && SDL_GamepadConnected(pad)) return;
     if (pad) {
@@ -295,9 +310,17 @@ static void scan_pads(void) {
     }
     int n = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&n);
-    for (int i = 0; ids && i < n && !pad; i++) pad = SDL_OpenGamepad(ids[i]);
+    for (int i = 0; ids && i < n && !pad; i++)
+        if (!pad_number || i == pad_number - 1) pad = SDL_OpenGamepad(ids[i]);
     SDL_free(ids);
-    if (!pad) return;
+    if (!pad) {
+        static int last_n = -1;
+        if (pad_number && n != last_n) {
+            last_n = n;
+            rt_log("input: pad_number = %d waiting (%d gamepad%s connected)", pad_number, n, n == 1 ? "" : "s");
+        }
+        return;
+    }
     pad_rumble = SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
     pad_east_a = SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
     for (int i = 0; i < 4; i++) {
@@ -314,7 +337,8 @@ static void scan_pads(void) {
     }
     pad_gen++;
     int motion = SDL_GamepadHasSensor(pad, SDL_SENSOR_GYRO) && SDL_GamepadHasSensor(pad, SDL_SENSOR_ACCEL);
-    rt_log("input: gamepad \"%s\" (%s, %s, east button %s)", SDL_GetGamepadName(pad), pad_rumble ? "rumble" : "no rumble",
+    rt_log("input: gamepad \"%s\" (pad_number = %d of %d, %s, %s, east button %s)", SDL_GetGamepadName(pad),
+           pad_number, n, pad_rumble ? "rumble" : "no rumble",
            motion ? "gyro and accelerometer" : "no motion sensors", pad_east_a ? "labelled A" : "not labelled A");
 }
 
@@ -336,23 +360,29 @@ static int pad_layout_get(void) {
 // The XC3_BIND_* values last applied, one per line; the tables are built again when one changes (the menu's remapping rows write
 // them while the game runs). Under lock.
 static unsigned binds_seen = ~0u;
-static char binds_applied[4096];
+static char binds_applied[8192];
 
 static void binds_refresh(void) {
     unsigned v = cfg_version();
     if (v == binds_seen) return;
     binds_seen = v;
     char now[sizeof binds_applied];
+    now[0] = 0;
     size_t len = 0;
-    for (int a = 0; a < ACTION_COUNT; a++) {
-        char var[32];
-        snprintf(var, sizeof var, "XC3_BIND_%s", input_action_name(a));
+    for (int a = 0; a < ACTION_COUNT + B_SL_LEFT; a++) {   // the bind_ lines, then the mmo_bind_ ones (buttons only)
+        char var[40];
+        if (a < ACTION_COUNT) snprintf(var, sizeof var, "XC3_BIND_%s", input_action_name(a));
+        else snprintf(var, sizeof var, "XC3_MMO_BIND_%s", input_action_name(a - ACTION_COUNT));
         const char *s = cfg_get(var);
-        len += (size_t)snprintf(now + len, len < sizeof now ? sizeof now - len : 0, "%s\n", s ? s : "");
+        if (len < sizeof now) {
+            int w = snprintf(now + len, sizeof now - len, "%s\n", s ? s : "");
+            if (w > 0) len += (size_t)w < sizeof now - len ? (size_t)w : sizeof now - len;
+        }
     }
     if (!strcmp(now, binds_applied)) return;
     memcpy(binds_applied, now, sizeof now);
     input_map_configure();
+    input_mmo_configure();
 }
 
 static void pad_sample(PadSnap *s);
@@ -362,6 +392,10 @@ static void start(void) {
     binds_refresh();
     const char *e = cfg_get("XC3_INPUT");
     if (e && !strcmp(e, "none")) { state = -1; rt_log("input: disabled (XC3_INPUT=none)"); return; }
+    // pad_number: this game takes that one gamepad, and reads it without the window's focus, so that two games on one
+    // machine (docs/multiplayer.md, "Two players on one machine") each have their own.
+    pad_number = input_pad_number();
+    if (pad_number) SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
     if (!SDL_Init(SDL_INIT_GAMEPAD)) { state = -1; rt_log("input: SDL gamepad init failed (%s), keyboard only", SDL_GetError()); }
     else state = 1;
     if (state == 1) {
@@ -426,6 +460,22 @@ static int pad_read(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
     return 1;
 }
 
+// Text entry (swkbd_*.c) and in-game menu (ui/menu.cpp) input blocking: 0 off, 1 open, 2 closed awaiting release.
+static volatile int32_t g_block;
+static volatile int32_t g_menu;
+
+static int kbm_mmo;
+static unsigned kbm_ver = ~0u;
+
+static int kbm_is_mmo(void) {
+    unsigned v = cfg_version();
+    if (v != kbm_ver) {
+        kbm_ver = v;
+        kbm_mmo = !strcmp(cfg_value("XC3_KBM_STYLE"), "mmo");
+    }
+    return kbm_mmo;
+}
+
 static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     uint64_t b = 0;
     int32_t sl[2] = {0, 0}, sr[2] = {0, 0};
@@ -434,29 +484,41 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     if (state > 0) {
         binds_refresh();
         if (state == 1) pad_read(&b, sl, sr);
-        if (ikb_foreground()) {
+        static MmoState mmo;
+        static int was_mouse_ok;
+        static uint8_t mouse_ignore[KEY_COUNT];
+        int fg = ikb_foreground();
+        int m_st = plat_cas32(&g_menu, 0, 0), b_st = plat_cas32(&g_block, 0, 0);
+        int ui_open = m_st == 1 || b_st == 1;
+        int is_mmo = kbm_is_mmo();
+        if (!is_mmo || !fg || m_st || b_st) mmo.autorun = mmo.toggle_held = 0;
+        if (!fg) was_mouse_ok = 0;
+        if (fg) {
             uint8_t down[KEY_COUNT] = {0};
-            // Mouse buttons count only while the cursor is captured, and a button already held when the capture began
-            // (the click that refocused the window) is ignored until it is released.
-            static int was_captured;
-            static uint8_t mouse_ignore[KEY_COUNT];
+            // Mouse buttons count while captured, or in MMO mode with mouse_sens == 0 while foreground. A button
+            // already held when mouse input became active (focus click) is ignored until released.
             int cap = ikb_captured();
+            int mouse_ok = cap || (is_mmo && mouse_sens_get() <= 0);
             for (int k = 1; k < KEY_COUNT; k++) {
                 down[k] = ikb_down(k);
                 if (k < KEY_MOUSE_L || k > KEY_MOUSE_X2) continue;
-                if (cap && !was_captured) mouse_ignore[k] = down[k];
+                if (mouse_ok && !was_mouse_ok) mouse_ignore[k] = down[k];
                 if (!down[k]) mouse_ignore[k] = 0;
-                if (!cap || mouse_ignore[k]) down[k] = 0;
+                if (!mouse_ok || mouse_ignore[k]) down[k] = 0;
             }
-            was_captured = cap;
-            b |= input_map_buttons(down);
-            int32_t k[2];
-            input_map_stick(down, 0, k);
-            pick(&sl[0], &sl[1], k[0], k[1]);
-            input_map_stick(down, 1, k);
-            pick(&sr[0], &sr[1], k[0], k[1]);
+            was_mouse_ok = mouse_ok;
+            int32_t k[2], kl[2] = {0, 0}, kr[2] = {0, 0};
             mouse_camera(k);
-            pick(&sr[0], &sr[1], k[0], k[1]);
+            if (is_mmo) {   // input_mmo.h: skip while menu/swkbd open so autorun never locks menu close
+                if (!ui_open) b |= input_mmo(&mmo, down, k, kl, kr);
+            } else {
+                b |= input_map_buttons(down);
+                input_map_stick(down, 0, kl);
+                input_map_stick(down, 1, kr);
+                pick(&kr[0], &kr[1], k[0], k[1]);
+            }
+            pick(&sl[0], &sl[1], kl[0], kl[1]);
+            pick(&sr[0], &sr[1], kr[0], kr[1]);
         }
     }
     script_apply(&b, sl, sr);
@@ -479,12 +541,6 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     stick_bits(&b, sr[0], sr[1], B_SR_LEFT);
     *buttons = b; *lx = sl[0]; *ly = sl[1]; *rx = sr[0]; *ry = sr[1];
 }
-
-// Text entry (swkbd_*.c): while it is open the game reads no input, as behind the keyboard applet; after it closes
-// the game reads none until every button and stick direction is released, so the press that closed it stays there.
-// g_block: 0 off, 1 text entry open, 2 closed, waiting for the release. The cursor is released while it is open.
-static volatile int32_t g_block;
-static volatile int32_t g_menu;   // the in-game menu, the same way (input_menu)
 
 int input_cursor_allowed(void) {
     const char *in = cfg_get("XC3_INPUT");
@@ -512,9 +568,7 @@ static int blocked(volatile int32_t *flag, uint64_t buttons) {
 
 void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     poll_merged(buttons, lx, ly, rx, ry);
-    int text = blocked(&g_block, *buttons), menu = blocked(&g_menu, *buttons);
-    if (!text && !menu) return;
-    *buttons = 0; *lx = *ly = *rx = *ry = 0;
+    if (blocked(&g_block, *buttons) || blocked(&g_menu, *buttons)) *buttons = 0, *lx = *ly = *rx = *ry = 0;
 }
 
 void input_poll_ui(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
