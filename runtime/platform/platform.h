@@ -382,3 +382,27 @@ PlatChild *plat_child_start(const char *exe, const char *arg, uint32_t *err);
 void plat_child_stop(PlatChild *c);                       // kills the child and frees c
 int plat_child_write(PlatChild *c, const void *data, size_t n);   // 1 when all n bytes were written
 long plat_child_read(PlatChild *c, void *buf, size_t cap);        // bytes read (at least 1); 0 or negative: pipe broke
+
+// ---- TCP for multiplayer (runtime/mp_*.c). Calls block. plat_tcp_shutdown wakes a thread blocked on the socket (its
+// call fails); only the thread that owns a socket closes it.
+typedef intptr_t PlatSock;
+#define PLAT_SOCK_NONE ((PlatSock)-1)
+PlatSock plat_tcp_listen(uint16_t port);                         // every IPv6 and IPv4 address; NONE when the port is taken
+PlatSock plat_tcp_accept(PlatSock ls, char *peer, size_t cap);   // peer: the remote address as text
+PlatSock plat_tcp_connect(const char *host, uint16_t port);      // a name or an address; NONE when unreachable
+int plat_tcp_send(PlatSock s, const void *data, size_t n);       // 1 when all n bytes went
+long plat_tcp_recv(PlatSock s, void *buf, size_t cap);           // bytes read; 0 closed by the peer, -1 error
+void plat_tcp_recv_timeout(PlatSock s, uint32_t ms);           // a recv waiting longer fails; 0 waits forever
+void plat_tcp_send_timeout(PlatSock s, uint32_t ms);           // a send waiting longer fails; 0 waits forever
+void plat_tcp_shutdown(PlatSock s);
+void plat_tcp_close(PlatSock s);
+
+typedef struct {
+    uint64_t storage[4]; // native IPv4 or IPv6 socket address
+} PlatUdpAddress;
+
+PlatSock plat_udp_listen(uint16_t port);
+PlatSock plat_udp_peer(PlatSock tcp);
+int plat_udp_same_address(const PlatUdpAddress *a, const PlatUdpAddress *b);
+int plat_udp_send(PlatSock s, const PlatUdpAddress *to, const void *data, size_t n); // NULL uses the connected peer
+long plat_udp_recv(PlatSock s, PlatUdpAddress *from, void *data, size_t cap); // 0 on 100 ms timeout or discard, -1 on error

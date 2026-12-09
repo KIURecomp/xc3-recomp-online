@@ -179,6 +179,9 @@ change passes these, all run with `.venv`:
 | `tests\excl_mt.py` | the exclusive monitor helpers under contention and ABA, on several threads | no |
 | `tests\jumptables_check.py` | `recomp/jumptables.py` against a Unicorn oracle; must report 0 disagreements, on 1.4.3 too | yes |
 
+`tests\mp_check.py` builds and runs `tests\mp_check.c` with clang, without game files: the multiplayer party rules,
+the wire format, the relay and the game's client over TCP and UDP loopback, and the MMO key mapping.
+
 Runtime probes, each a mode of `xc3.exe` (the list is at the top of `runtime/main.c`): `--probe-kernel`,
 `--probe-vkexec`, `--probe-nvn-tex` and `--probe-shader` cover most runtime changes.
 

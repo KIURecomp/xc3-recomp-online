@@ -2,6 +2,9 @@
 // SRW locks and condition variables.
 #include <io.h>
 #include <stdio.h>
+#include <winsock2.h>   // before windows.h, which would bring the old winsock.h
+#include <ws2tcpip.h>
+#include <mstcpip.h>
 #include <windows.h>
 #include <bcrypt.h>
 #include <pdh.h>
@@ -25,11 +28,15 @@ struct PlatThread {
     HANDLE h;
     PlatThreadFn fn;
     void *arg;
+    volatile int32_t refs;
 };
 
 static DWORD WINAPI thread_main(LPVOID p) {
     PlatThread *t = p;
-    t->fn(t->arg);
+    PlatThreadFn fn = t->fn;
+    void *arg = t->arg;
+    if (plat_dec32(&t->refs) == 0) free(t);
+    fn(arg);
     return 0;
 }
 
@@ -42,6 +49,7 @@ PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, siz
     if (!t) return NULL;
     t->fn = fn;
     t->arg = arg;
+    t->refs = 2;
     t->h = CreateThread(NULL, stack ? stack : PLAT_STACK_DEFAULT, thread_main, t,
                         CREATE_SUSPENDED | STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
     if (!t->h) { free(t); return NULL; }
@@ -53,26 +61,25 @@ PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, siz
     return t;
 }
 
-void plat_thread_exit(void) { ExitThread(0); }   // thread_main above does nothing after fn
+void plat_thread_exit(void) { ExitThread(0); }   // thread_main above releases t before calling fn
 
 void plat_thread_join(PlatThread *t) {
     WaitForSingleObject(t->h, INFINITE);
     CloseHandle(t->h);
-    free(t);
+    if (plat_dec32(&t->refs) == 0) free(t);
 }
 
 int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
     uint64_t ms = (ns + 999999) / 1000000;
     if (WaitForSingleObject(t->h, ms >= INFINITE ? INFINITE - 1 : (DWORD)ms) != WAIT_OBJECT_0) return 0;
     CloseHandle(t->h);
-    free(t);
+    if (plat_dec32(&t->refs) == 0) free(t);
     return 1;
 }
 
-// The thread keeps using t->fn and t->arg, so the struct stays allocated (a few bytes per detached thread).
 void plat_thread_detach(PlatThread *t) {
     CloseHandle(t->h);
-    t->h = NULL;
+    if (plat_dec32(&t->refs) == 0) free(t);
 }
 
 int plat_cpu_cores(uint64_t *all, uint64_t *first) {
@@ -1078,7 +1085,7 @@ static struct {
     PdhCollectQueryData_t collect;
     PdhGetFormattedCounterArrayW_t get;
     PdhCloseQuery_t close;
-} pdh = {INIT_ONCE_STATIC_INIT};
+} pdh = {.once = INIT_ONCE_STATIC_INIT};
 
 static BOOL CALLBACK pdh_load(INIT_ONCE *o, void *p, void **c) {
     (void)o, (void)p, (void)c;
@@ -1116,7 +1123,7 @@ static void pdh_query(PdhQuery *pq, const wchar_t *c0, const wchar_t *c1) {
 static PDH_FMT_COUNTERVALUE_ITEM_W *pdh_items(PDH_HCOUNTER c, DWORD *count) {
     DWORD size = 0;
     *count = 0;
-    if (!c || pdh.get(c, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, &size, count, NULL) != PDH_MORE_DATA || !size) return NULL;
+    if (!c || pdh.get(c, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, &size, count, NULL) != (PDH_STATUS)PDH_MORE_DATA || !size) return NULL;
     PDH_FMT_COUNTERVALUE_ITEM_W *items = malloc(size);
     if (items && pdh.get(c, PDH_FMT_DOUBLE | PDH_FMT_NOCAP100, &size, count, items) == ERROR_SUCCESS) return items;
     free(items);
@@ -1317,3 +1324,189 @@ long plat_child_read(PlatChild *c, void *buf, size_t cap) {
     if (!ReadFile(c->out, buf, (DWORD)cap, &got, NULL)) return -1;
     return (long)got;
 }
+
+// ---- TCP (Winsock 2)
+
+static PlatOnce wsa_once = PLAT_ONCE_INIT;
+
+static void wsa_start(void *arg) {
+    (void)arg;
+    WSADATA d;
+    WSAStartup(MAKEWORD(2, 2), &d);
+}
+
+#ifndef WSA_FLAG_NO_HANDLE_INHERIT
+#define WSA_FLAG_NO_HANDLE_INHERIT 0x80
+#endif
+
+enum { TCP_BACKLOG = 32, TCP_CONNECT_MS = 5000 };
+
+static SOCKET net_socket(int fam, int type, int proto) {
+    SOCKET s = WSASocketW(fam, type, proto, NULL, 0, WSA_FLAG_OVERLAPPED | WSA_FLAG_NO_HANDLE_INHERIT);
+    if (s == INVALID_SOCKET) {
+        s = WSASocketW(fam, type, proto, NULL, 0, WSA_FLAG_OVERLAPPED);
+        if (s != INVALID_SOCKET) SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+    }
+    return s;
+}
+
+// Nagle off: input and frames are small and late ones are worthless. Short keepalive catches silent NAT drops.
+static PlatSock tcp_ready(SOCKET s) {
+    BOOL one = TRUE;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one);
+    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, (const char *)&one, sizeof one);
+    struct tcp_keepalive ka = {.onoff = 1, .keepalivetime = 15000, .keepaliveinterval = 5000};
+    DWORD ret = 0;
+    WSAIoctl(s, SIO_KEEPALIVE_VALS, &ka, sizeof ka, NULL, 0, &ret, NULL, NULL);
+    return (PlatSock)s;
+}
+
+static PlatSock bind_socket(uint16_t port, int type) {
+    plat_once(&wsa_once, wsa_start, NULL);
+    BOOL one = TRUE;
+    SOCKET s = net_socket(AF_INET6, type, 0);
+    if (s != INVALID_SOCKET) {
+        BOOL off = FALSE;
+        setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof one);
+        if (!setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&off, sizeof off)) {
+            struct sockaddr_in6 a = {.sin6_family = AF_INET6, .sin6_port = htons(port)};
+            if (!bind(s, (struct sockaddr *)&a, sizeof a) && (type == SOCK_DGRAM || !listen(s, TCP_BACKLOG))) return (PlatSock)s;
+            int err = WSAGetLastError();
+            closesocket(s);
+            if (err != WSAEAFNOSUPPORT && err != WSAEPROTONOSUPPORT) return PLAT_SOCK_NONE;
+        } else {
+            closesocket(s);   // dual-stack refused: fall back to IPv4 so LAN/WAN IPv4 clients can connect
+        }
+    }
+    s = net_socket(AF_INET, type, 0);
+    if (s == INVALID_SOCKET) return PLAT_SOCK_NONE;
+    setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (const char *)&one, sizeof one);
+    struct sockaddr_in a4 = {.sin_family = AF_INET, .sin_port = htons(port)};
+    if (bind(s, (struct sockaddr *)&a4, sizeof a4) || (type == SOCK_STREAM && listen(s, TCP_BACKLOG))) {
+        closesocket(s);
+        return PLAT_SOCK_NONE;
+    }
+    return (PlatSock)s;
+}
+
+PlatSock plat_tcp_listen(uint16_t port) {
+    return bind_socket(port, SOCK_STREAM);
+}
+
+PlatSock plat_tcp_accept(PlatSock ls, char *peer, size_t cap) {
+    struct sockaddr_storage a;
+    int len = sizeof a;
+    SOCKET s = accept((SOCKET)ls, (struct sockaddr *)&a, &len);
+    if (s == INVALID_SOCKET) return PLAT_SOCK_NONE;
+    SetHandleInformation((HANDLE)s, HANDLE_FLAG_INHERIT, 0);
+    if (cap && getnameinfo((struct sockaddr *)&a, len, peer, (DWORD)cap, NULL, 0, NI_NUMERICHOST)) *peer = 0;
+    return tcp_ready(s);
+}
+
+static int tcp_connect_wait(SOCKET s, const struct sockaddr *addr, int len, uint64_t deadline) {
+    u_long nb = 1;
+    if (ioctlsocket(s, FIONBIO, &nb)) return 0;
+    int ok = !connect(s, addr, len);
+    if (!ok && WSAGetLastError() == WSAEWOULDBLOCK) {
+        uint64_t now = plat_now_ns();
+        if (now < deadline) {
+            uint64_t rem_us = (deadline - now) / 1000u;
+            struct timeval tv = {.tv_sec = (long)(rem_us / 1000000u), .tv_usec = (long)(rem_us % 1000000u)};
+            fd_set wfds, efds;
+            FD_ZERO(&wfds);
+            FD_ZERO(&efds);
+            FD_SET(s, &wfds);
+            FD_SET(s, &efds);
+            if (select(0, NULL, &wfds, &efds, &tv) > 0 && FD_ISSET(s, &wfds)) {
+                int err = 0, elen = sizeof err;
+                ok = !getsockopt(s, SOL_SOCKET, SO_ERROR, (char *)&err, &elen) && !err;
+            }
+        }
+    }
+    nb = 0;
+    ioctlsocket(s, FIONBIO, &nb);
+    return ok;
+}
+
+PlatSock plat_tcp_connect(const char *host, uint16_t port) {
+    plat_once(&wsa_once, wsa_start, NULL);
+    char service[8];
+    snprintf(service, sizeof service, "%u", port);
+    struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_protocol = IPPROTO_TCP}, *list;
+    if (getaddrinfo(host, service, &hints, &list)) return PLAT_SOCK_NONE;
+    uint64_t deadline = plat_now_ns() + (uint64_t)TCP_CONNECT_MS * 1000000ull;
+    int left = 0;
+    for (struct addrinfo *a = list; a; a = a->ai_next) left++;
+    SOCKET s = INVALID_SOCKET;
+    for (struct addrinfo *a = list; a && s == INVALID_SOCKET; a = a->ai_next, left--) {
+        uint64_t now = plat_now_ns();
+        if (now >= deadline) break;
+        uint64_t rem = deadline - now, slice = left > 1 ? rem / (uint64_t)left : rem;
+        if (left > 1 && slice < 1500000000ull) slice = rem < 1500000000ull ? rem : 1500000000ull;
+        s = net_socket(a->ai_family, a->ai_socktype, a->ai_protocol);
+        if (s != INVALID_SOCKET && !tcp_connect_wait(s, a->ai_addr, (int)a->ai_addrlen, now + slice))
+            closesocket(s), s = INVALID_SOCKET;
+    }
+    freeaddrinfo(list);
+    return s == INVALID_SOCKET ? PLAT_SOCK_NONE : tcp_ready(s);
+}
+
+int plat_tcp_send(PlatSock s, const void *data, size_t n) {
+    for (const char *p = data; n;) {
+        int k = send((SOCKET)s, p, n > (1u << 30) ? 1 << 30 : (int)n, 0);
+        if (k <= 0) return 0;
+        p += k, n -= (size_t)k;
+    }
+    return 1;
+}
+
+long plat_tcp_recv(PlatSock s, void *buf, size_t cap) {
+    int k = recv((SOCKET)s, buf, cap > (1u << 30) ? 1 << 30 : (int)cap, 0);
+    return k < 0 ? -1 : k;
+}
+
+void plat_tcp_recv_timeout(PlatSock s, uint32_t ms) {
+    DWORD t = ms;
+    setsockopt((SOCKET)s, SOL_SOCKET, SO_RCVTIMEO, (const char *)&t, sizeof t);
+}
+
+void plat_tcp_send_timeout(PlatSock s, uint32_t ms) {
+    DWORD t = ms;
+    setsockopt((SOCKET)s, SOL_SOCKET, SO_SNDTIMEO, (const char *)&t, sizeof t);
+}
+
+void plat_tcp_shutdown(PlatSock s) {
+    if (s != PLAT_SOCK_NONE) {
+        shutdown((SOCKET)s, SD_BOTH);
+        // Winsock can leave a recv that was already waiting asleep until SO_RCVTIMEO.
+        CancelIoEx((HANDLE)s, NULL);
+    }
+}
+
+void plat_tcp_close(PlatSock s) {
+    if (s != PLAT_SOCK_NONE) closesocket((SOCKET)s);
+}
+
+typedef SOCKET UdpSocket;
+typedef int UdpLength;
+
+static PlatSock udp_ready(PlatSock s) {
+    u_long nonblocking = 1;
+    if (s != PLAT_SOCK_NONE && ioctlsocket((SOCKET)s, FIONBIO, &nonblocking)) {
+        plat_tcp_close(s);
+        return PLAT_SOCK_NONE;
+    }
+    return s;
+}
+
+static int udp_read(PlatSock s, void *data, int cap, struct sockaddr *from, UdpLength *length) {
+    WSAPOLLFD fd = {.fd = (SOCKET)s, .events = POLLRDNORM};
+    int ready = WSAPoll(&fd, 1, 100);
+    if (ready <= 0) return ready;
+    int got = recvfrom((SOCKET)s, data, cap, 0, from, length);
+    if (got >= 0) return got;
+    int error = WSAGetLastError();
+    return error == WSAEWOULDBLOCK || error == WSAEMSGSIZE || error == WSAECONNRESET ? 0 : -1;
+}
+
+#include "udp.inc"

@@ -6,6 +6,10 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <poll.h>
 #include <linux/fs.h>
 #include <linux/futex.h>
 #include <linux/userfaultfd.h>
@@ -21,8 +25,10 @@
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/utsname.h>
 #include <sys/wait.h>
@@ -79,28 +85,44 @@ struct PlatThread {
     pthread_t t;
     PlatThreadFn fn;
     void *arg;
-    volatile int32_t tid;   // the kernel's id once the thread runs, for plat_thread_set_priority
-    char name[16];          // the kernel keeps 15 characters
+    volatile int32_t tid;    // the kernel's id once the thread runs, for plat_thread_set_priority
+    volatile int32_t refs;
+    char name[16];           // the kernel keeps 15 characters
 };
 
+enum { ALT_STACK_SIZE = 64 << 10 };   // a signal frame with the AVX-512 state takes several KiB
+
 // A signal stack for the calling thread, so the fault and crash handlers still run when its own stack is exhausted.
-// Never freed: threads that end are few, and a stack freed while a handler might run on it would be worse.
-static void alt_stack(void) {
+static void *alt_stack(void) {
     stack_t cur;
-    if (!sigaltstack(NULL, &cur) && !(cur.ss_flags & SS_DISABLE)) return;
-    size_t size = 64 << 10;   // a signal frame with the AVX-512 state takes several KiB
-    void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (p == MAP_FAILED) return;
-    stack_t ss = {.ss_sp = p, .ss_size = size};
-    sigaltstack(&ss, NULL);
+    if (!sigaltstack(NULL, &cur) && !(cur.ss_flags & SS_DISABLE)) return NULL;
+    void *p = mmap(NULL, ALT_STACK_SIZE, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) return NULL;
+    stack_t ss = {.ss_sp = p, .ss_size = ALT_STACK_SIZE};
+    if (sigaltstack(&ss, NULL)) {
+        munmap(p, ALT_STACK_SIZE);
+        return NULL;
+    }
+    return p;
+}
+
+static void alt_stack_free(void *p) {
+    if (!p) return;
+    stack_t off = {.ss_flags = SS_DISABLE};
+    sigaltstack(&off, NULL);
+    munmap(p, ALT_STACK_SIZE);
 }
 
 static void *thread_main(void *p) {
     PlatThread *t = p;
-    alt_stack();
+    void *alt = alt_stack();
     __atomic_store_n(&t->tid, (int32_t)syscall(SYS_gettid), __ATOMIC_RELEASE);
     if (t->name[0]) pthread_setname_np(pthread_self(), t->name);
-    t->fn(t->arg);
+    PlatThreadFn fn = t->fn;
+    void *arg = t->arg;
+    if (plat_dec32(&t->refs) == 0) free(t);
+    fn(arg);
+    alt_stack_free(alt);
     return NULL;
 }
 
@@ -113,6 +135,7 @@ PlatThread *plat_thread_new_ex(PlatThreadFn fn, void *arg, const char *name, siz
     if (!t) return NULL;
     t->fn = fn;
     t->arg = arg;
+    t->refs = 2;
     if (name) snprintf(t->name, sizeof t->name, "%s", name);
     pthread_attr_t a;
     pthread_attr_init(&a);
@@ -373,7 +396,7 @@ int plat_thread_spawn(PlatThreadFn fn, void *arg, const char *name, size_t stack
 
 void plat_thread_join(PlatThread *t) {
     pthread_join(t->t, NULL);
-    free(t);
+    if (plat_dec32(&t->refs) == 0) free(t);
 }
 
 int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
@@ -382,12 +405,14 @@ int plat_thread_join_ns(PlatThread *t, uint64_t ns) {
     uint64_t end = (uint64_t)at.tv_sec * 1000000000u + (uint64_t)at.tv_nsec + ns;
     at.tv_sec = (time_t)(end / 1000000000u), at.tv_nsec = (long)(end % 1000000000u);
     if (pthread_timedjoin_np(t->t, NULL, &at)) return 0;
-    free(t);
+    if (plat_dec32(&t->refs) == 0) free(t);
     return 1;
 }
 
-// The thread keeps using t->fn and t->arg, so the struct stays allocated (a few bytes per detached thread).
-void plat_thread_detach(PlatThread *t) { pthread_detach(t->t); }
+void plat_thread_detach(PlatThread *t) {
+    pthread_detach(t->t);
+    if (plat_dec32(&t->refs) == 0) free(t);
+}
 
 uint64_t plat_thread_affinity(PlatThread *t, uint64_t mask) {
     pthread_t th = t ? t->t : pthread_self();
@@ -1625,3 +1650,170 @@ long plat_child_read(PlatChild *c, void *buf, size_t cap) {
     while (k < 0 && errno == EINTR);
     return (long)k;
 }
+
+// ---- TCP (BSD sockets)
+
+enum { TCP_BACKLOG = 32, TCP_CONNECT_MS = 5000 };
+
+// Nagle off: input and frames are small and late ones are worthless. Short keepalive catches silent NAT drops.
+static PlatSock tcp_ready(int s) {
+    int one = 1, idle = 15, intvl = 5, cnt = 3;
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
+    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one);
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+    return s;
+}
+
+static PlatSock bind_socket(uint16_t port, int type) {
+    int on = 1, off = 0;
+    int s = socket(AF_INET6, type | SOCK_CLOEXEC, 0);
+    if (s >= 0) {
+        if (type == SOCK_STREAM) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on); // TCP may still be in TIME_WAIT
+        if (!setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &off, sizeof off)) {
+            struct sockaddr_in6 a = {.sin6_family = AF_INET6, .sin6_port = htons(port)};
+            if (!bind(s, (struct sockaddr *)&a, sizeof a) && (type == SOCK_DGRAM || !listen(s, TCP_BACKLOG))) return s;
+            int err = errno;
+            close(s);
+            if (err != EAFNOSUPPORT && err != EPROTONOSUPPORT) return PLAT_SOCK_NONE;
+        } else {
+            close(s);
+        }
+    }
+    s = socket(AF_INET, type | SOCK_CLOEXEC, 0);
+    if (s < 0) return PLAT_SOCK_NONE;
+    if (type == SOCK_STREAM) setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
+    struct sockaddr_in a4 = {.sin_family = AF_INET, .sin_port = htons(port)};
+    if (bind(s, (struct sockaddr *)&a4, sizeof a4) || (type == SOCK_STREAM && listen(s, TCP_BACKLOG))) {
+        close(s);
+        return PLAT_SOCK_NONE;
+    }
+    return s;
+}
+
+PlatSock plat_tcp_listen(uint16_t port) {
+    return bind_socket(port, SOCK_STREAM);
+}
+
+PlatSock plat_tcp_accept(PlatSock ls, char *peer, size_t cap) {
+    struct sockaddr_storage a;
+    socklen_t len = sizeof a;
+    int s;
+    do s = accept4((int)ls, (struct sockaddr *)&a, &len, SOCK_CLOEXEC);
+    while (s < 0 && errno == EINTR);
+    if (s < 0) return PLAT_SOCK_NONE;
+    if (cap && getnameinfo((struct sockaddr *)&a, len, peer, (socklen_t)cap, NULL, 0, NI_NUMERICHOST)) *peer = 0;
+    return tcp_ready(s);
+}
+
+static int tcp_connect_wait(int s, const struct sockaddr *addr, socklen_t len, uint64_t deadline) {
+    int ok = 0;
+    int r = connect(s, addr, len);
+    if (!r) {
+        ok = 1;
+    } else if (errno == EINPROGRESS || errno == EINTR) {
+        for (;;) {
+            uint64_t now = plat_now_ns();
+            if (now >= deadline) break;
+            int rem = (int)((deadline - now + 999999u) / 1000000u);
+            struct pollfd pfd = {.fd = s, .events = POLLOUT};
+            int k = poll(&pfd, 1, rem);
+            if (k < 0 && errno == EINTR) continue;
+            if (k > 0 && (pfd.revents & (POLLOUT | POLLERR | POLLHUP))) {
+                int err = 0;
+                socklen_t elen = sizeof err;
+                ok = !getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &elen) && !err;
+            }
+            break;
+        }
+    }
+    int flags = fcntl(s, F_GETFL);
+    if (flags >= 0) fcntl(s, F_SETFL, flags & ~O_NONBLOCK);
+    return ok;
+}
+
+PlatSock plat_tcp_connect(const char *host, uint16_t port) {
+    char service[8];
+    snprintf(service, sizeof service, "%u", port);
+    struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM, .ai_protocol = IPPROTO_TCP}, *list;
+    if (getaddrinfo(host, service, &hints, &list)) return PLAT_SOCK_NONE;
+    uint64_t deadline = plat_now_ns() + (uint64_t)TCP_CONNECT_MS * 1000000ull;
+    int left = 0;
+    for (struct addrinfo *a = list; a; a = a->ai_next) left++;
+    int s = -1;
+    for (struct addrinfo *a = list; a && s < 0; a = a->ai_next, left--) {
+        uint64_t now = plat_now_ns();
+        if (now >= deadline) break;
+        uint64_t rem = deadline - now, slice = left > 1 ? rem / (uint64_t)left : rem;
+        if (left > 1 && slice < 1500000000ull) slice = rem < 1500000000ull ? rem : 1500000000ull;
+        s = socket(a->ai_family, a->ai_socktype | SOCK_CLOEXEC | SOCK_NONBLOCK, a->ai_protocol);
+        if (s >= 0 && !tcp_connect_wait(s, a->ai_addr, a->ai_addrlen, now + slice)) close(s), s = -1;
+    }
+    freeaddrinfo(list);
+    return s < 0 ? PLAT_SOCK_NONE : tcp_ready(s);
+}
+
+int plat_tcp_send(PlatSock s, const void *data, size_t n) {
+    for (const char *p = data; n;) {
+        ssize_t k;
+        do k = send((int)s, p, n, MSG_NOSIGNAL);   // a closed peer is an error, not SIGPIPE
+        while (k < 0 && errno == EINTR);
+        if (k <= 0) return 0;
+        p += k, n -= (size_t)k;
+    }
+    return 1;
+}
+
+long plat_tcp_recv(PlatSock s, void *buf, size_t cap) {
+    ssize_t k;
+    do k = recv((int)s, buf, cap, 0);
+    while (k < 0 && errno == EINTR);
+    return k < 0 ? -1 : (long)k;
+}
+
+void plat_tcp_recv_timeout(PlatSock s, uint32_t ms) {
+    struct timeval t = {.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000};
+    setsockopt((int)s, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t);
+}
+
+void plat_tcp_send_timeout(PlatSock s, uint32_t ms) {
+    struct timeval t = {.tv_sec = ms / 1000, .tv_usec = (ms % 1000) * 1000};
+    setsockopt((int)s, SOL_SOCKET, SO_SNDTIMEO, &t, sizeof t);
+}
+
+void plat_tcp_shutdown(PlatSock s) {
+    if (s != PLAT_SOCK_NONE) shutdown((int)s, SHUT_RDWR);
+}
+
+void plat_tcp_close(PlatSock s) {
+    if (s != PLAT_SOCK_NONE) close((int)s);
+}
+
+typedef int UdpSocket;
+typedef socklen_t UdpLength;
+
+static int net_socket(int family, int type, int protocol) {
+    return socket(family, type | SOCK_CLOEXEC, protocol);
+}
+
+static PlatSock udp_ready(PlatSock s) {
+    if (s == PLAT_SOCK_NONE) return s;
+    int flags = fcntl((int)s, F_GETFL);
+    if (flags < 0 || fcntl((int)s, F_SETFL, flags | O_NONBLOCK) < 0) {
+        plat_tcp_close(s);
+        return PLAT_SOCK_NONE;
+    }
+    return s;
+}
+
+static int udp_read(PlatSock s, void *data, int cap, struct sockaddr *from, UdpLength *length) {
+    struct pollfd fd = {.fd = (int)s, .events = POLLIN};
+    int ready = poll(&fd, 1, 100);
+    if (ready <= 0) return ready < 0 && errno == EINTR ? 0 : ready;
+    ssize_t got = recvfrom((int)s, data, (size_t)cap, MSG_TRUNC, from, length);
+    if (got >= 0) return got <= cap ? (int)got : 0;
+    return errno == EAGAIN || errno == EINTR || errno == ECONNREFUSED ? 0 : -1;
+}
+
+#include "udp.inc"

@@ -9,6 +9,7 @@
 //     --probe-astc      the compute ASTC decoder against astc_decode_ldr; needs no game files
 //     --probe-movie     host VP9 movie::Decoder on one RomFS movie; skips without game data
 //     --boot            run the game to the first NVN call
+//     --relay           run the multiplayer relay on mp_port (docs/multiplayer.md); the game does not run
 //     --seconds S       run the game (implies --boot's start-up) until S seconds of game time passed (the title,
 //                       loads and events included), then exit 0 at that present
 //     --shot PNG        with --seconds: save that frame; env XC3_GPU=null|vulkan selects the back end
@@ -24,6 +25,7 @@
 
 #include "cfg.h"
 #include "host.h"
+#include "mp.h"
 #include "platform/platform.h"
 #ifdef _WIN32
 #include <windows.h>
@@ -581,7 +583,8 @@ static int usage(const char *argv0) {
     fprintf(stderr, "usage: %s [--exefs DIR] [--romfs DIR] [--profile DIR] [--selftest | --probe-loader | "
                     "--probe-cfg | --probe-kernel | --probe-ipc | --probe-services | --probe-fs | --probe-gfx-abi | "
                     "--probe-nvn | --probe-nvn-tex | --probe-window | --probe-shader | --probe-vkmem | "
-                    "--probe-vkexec | --probe-astc | --probe-movie | --prepare-shaders | --warm-shaders | --boot |--seconds S [--shot PNG]]\n", argv0);
+                    "--probe-vkexec | --probe-astc | --probe-movie | --prepare-shaders | --warm-shaders | --boot |--seconds S [--shot PNG] | "
+                    "--relay]\n", argv0);
     return 2;
 }
 
@@ -655,6 +658,14 @@ static void portable_paths(RtConfig *c) {
 }
 
 int main(int argc, char **argv) {
+    // Standalone relay needs no 40+ GiB guest reservation or 1 ms system timer.
+    if (argc == 2 && !strcmp(argv[1], "--relay")) {
+        setvbuf(stdout, NULL, _IONBF, 0);
+        setvbuf(stderr, NULL, _IONBF, 0);
+        cfg_init();
+        log_open(0);
+        return mp_relay_main();
+    }
     mem_init();   // first: claim the guest address space before anything else can land there; reads xc3.ini
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);

@@ -1,0 +1,1808 @@
+// Multiplayer without the game: the party rules (runtime/mp_party.c), the wire format (mp_wire.c), the relay over
+// loopback (mp_relay.c), the game's client (mp_client.c) and the MMO keyboard and mouse mapping
+// (input_mmo.c). Built and run by mp_check.py.
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "input_mmo.h"
+#include "mp.h"
+#include "mp_motion.h"
+
+static int mmo_unbind_all;
+const char *cfg_get(const char *name) {
+    if (mmo_unbind_all && !strncmp(name, "XC3_MMO_BIND_", 13)) return "none";
+    return !strcmp(name, "XC3_MMO_BIND_Y") ? " key:g ,  key:bogus  " : NULL;   // spaces around comma + invalid entry
+}
+static char server[32];   // the client's relay, set by relay()
+static int host_flag, host_port;
+const char *cfg_value(const char *name) {
+    return !strcmp(name, "XC3_MP_NAME") ? "Dana" : !strcmp(name, "XC3_MP_SERVER") ? server :
+           !strcmp(name, "XC3_MP_PASSWORD") ? "pw" : "";
+}
+int cfg_int(const char *name) { return !strcmp(name, "XC3_MP_PORT") ? host_port : 0; }
+int cfg_bool(const char *name) { return !strcmp(name, "XC3_MP_HOST") ? host_flag : 0; }
+void rt_log(const char *fmt, ...) { (void)fmt; }
+
+static int fails;
+#define CHECK(c) ((c) ? (void)0 : (void)(printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #c), fails++))
+
+enum { NOAH, MIO, EUNIE, TAION, LANZ, SENA, HERO, ALL = 0x7f };
+
+static MpMember member(const char *name, int has, int current) {
+    MpMember m = {.has = (uint8_t)has, .current = (int8_t)current};
+    snprintf(m.name, sizeof m.name, "%s", name);
+    return m;
+}
+
+// The holders of the characters, one letter per member index ('-' none), in roster order.
+static const char *holders(const MpParty *p) {
+    static char s[MP_CHARS + 1];
+    for (int c = 0; c < mp_chars(p->mode); c++) s[c] = p->owner[c] < 0 ? '-' : (char)('A' + p->owner[c]);
+    s[mp_chars(p->mode)] = 0;
+    return s;
+}
+
+static void party(void) {
+    MpParty p;
+    MpMember alice = member("Alice", ALL, NOAH);
+    mp_party_new(&p, MP_MODE_BASE, &alice);
+    CHECK(!strcmp(holders(&p), "AAAAAAA") && p.m[0].share == 7);
+
+    // Bob controls Lanz: he keeps him, takes Sena to keep the pair, and the hero to make three; Alice keeps Noah
+    MpMember bob = member("Bob", ALL, LANZ);
+    CHECK(mp_party_join(&p, &bob) == 1 && !strcmp(holders(&p), "AAAABBB"));
+    // Carol controls nobody yet: she gets Eunie and Taion whole, and the hero goes to Alice, rather than splitting a pair
+    MpMember carol = member("carol", ALL, -1);
+    CHECK(mp_party_join(&p, &carol) == 2 && !strcmp(holders(&p), "AACCBBA"));
+    CHECK(p.m[0].share == 3 && p.m[1].share == 2 && p.m[2].share == 2 && mp_party_find(&p, "CAROL") == 2);
+    // Dave controls Mio, whom Alice does not control: he gets her
+    MpMember dave = member("Dave", ALL, MIO);
+    CHECK(mp_party_join(&p, &dave) == 3 && !strcmp(holders(&p), "ADCCBBA"));
+    // Carol leaves: her pair stays together, with Alice, and Dave gets the hero for his share
+    mp_party_leave(&p, 2);
+    CHECK(p.n == 3 && !strcmp(p.m[2].name, "Dave") && !strcmp(holders(&p), "ACAABBC"));
+    for (int i = 0; i < p.n; i++) CHECK(mp_party_count(&p, i) == p.m[i].share);
+
+    // a member in a battle gives nothing away until it ends
+    mp_party_new(&p, MP_MODE_BASE, &alice);
+    mp_party_join(&p, &bob);
+    p.m[1].busy = 1;
+    mp_party_join(&p, &carol);
+    CHECK(!strcmp(holders(&p), "AACCBBB"));
+    p.m[1].busy = 0;
+    mp_party_settle(&p);
+    CHECK(!strcmp(holders(&p), "AACCBBA"));
+
+    // trades: a swap keeps the shares, a gift moves one, and settling undoes neither
+    CHECK(mp_party_trade(&p, 0, MIO, 2, TAION) && !strcmp(holders(&p), "ACCABBA"));
+    CHECK(mp_party_trade(&p, 2, EUNIE, 1, -1) && p.m[2].share == 1 && p.m[1].share == 3);
+    mp_party_settle(&p);
+    CHECK(!strcmp(holders(&p), "ACBABBA"));
+    CHECK(!mp_party_trade(&p, 0, MIO, 1, -1));     // not Alice's
+    CHECK(!mp_party_trade(&p, 0, NOAH, 0, -1));    // to herself
+    p.m[1].busy = 1;
+    CHECK(!mp_party_trade(&p, 0, NOAH, 1, -1));    // Bob is in a battle
+    p.m[1].busy = 0;
+    p.m[1].has = ALL & ~(1 << NOAH);
+    CHECK(!mp_party_trade(&p, 0, NOAH, 1, -1));    // Bob's save has no Noah
+
+    // what a member controls: their current character, else its partner, else their first
+    p.m[1].current = NOAH;
+    CHECK(mp_party_pick(&p, 1, 0) == EUNIE);
+    p.m[1].current = LANZ;
+    CHECK(mp_party_pick(&p, 1, 0) == LANZ && mp_party_pick(&p, 1, 1 << LANZ) == SENA);
+    CHECK(mp_party_pick(&p, 1, 1 << LANZ | 1 << SENA) == EUNIE);   // an interlink took Lanz and Sena
+    CHECK(mp_party_pick(&p, 2, 1 << MIO) == -1);                    // Carol's only one: she spectates
+
+    // a character only a joiner's save has goes to them; Future Redeemed has six and no pairs, so a seventh spectates
+    MpMember early = member("Early", ALL & ~(1 << HERO), NOAH);
+    mp_party_new(&p, MP_MODE_BASE, &early);
+    CHECK(p.owner[HERO] == -1);
+    mp_party_join(&p, &bob);
+    CHECK(p.owner[HERO] == 1 && mp_party_count(&p, 1) == 3);
+    mp_party_new(&p, MP_MODE_FR, &alice);
+    for (int i = 1; i < MP_PLAYERS; i++) {
+        MpMember m = member("", ALL, -1);
+        snprintf(m.name, sizeof m.name, "P%d", i);
+        CHECK(mp_party_join(&p, &m) == i);
+    }
+    CHECK(mp_party_join(&p, &bob) == -1 && !strcmp(mp_char_name(MP_MODE_FR, 0), "Matthew") && mp_partner(MP_MODE_FR, 0) < 0);
+    int spectators = 0;
+    for (int i = 0; i < p.n; i++) spectators += mp_party_count(&p, i) == 0;
+    CHECK(spectators == 1 && mp_partner(MP_MODE_BASE, MIO) == NOAH && mp_partner(MP_MODE_BASE, HERO) < 0);
+
+    // The base game's Hero is AI-only. Everyone gets a playable character up to six players.
+    mp_party_new(&p, MP_MODE_BASE, &alice);
+    for (int i = 1; i < MP_PLAYERS; i++) {
+        MpMember joiner = member("", ALL, -1);
+        snprintf(joiner.name, sizeof joiner.name, "P%d", i);
+        mp_party_join(&p, &joiner);
+        int playing = 0;
+        for (int u = 0; u < p.n; u++) playing += mp_party_pick(&p, u, 0) >= 0;
+        CHECK(playing == (p.n < 6 ? p.n : 6));
+    }
+
+    // the story takes Lanz and the hero from Bob's game: Alice, who has them, holds them
+    mp_party_new(&p, MP_MODE_BASE, &alice);
+    mp_party_join(&p, &bob);
+    mp_party_has(&p, 1, ALL & ~(1 << LANZ | 1 << HERO));
+    CHECK(p.owner[LANZ] == 0 && p.owner[HERO] == 0 && p.m[0].share + p.m[1].share == 7);
+    for (int i = 0; i < p.n; i++) CHECK(mp_party_count(&p, i) == p.m[i].share);
+    mp_party_has(&p, 0, ALL & ~(1 << HERO));   // and from Alice's too: nobody holds the hero
+    CHECK(p.owner[HERO] < 0 && p.m[0].share + p.m[1].share == 6);
+    mp_party_has(&p, 1, ALL & ~(1 << LANZ));   // the hero is back in Bob's game alone: Bob holds it
+    CHECK(p.owner[HERO] == 1 && p.owner[LANZ] == 0);
+    for (int i = 0; i < p.n; i++) CHECK(mp_party_count(&p, i) == p.m[i].share);
+
+    // ASCII-only case folding: non-letters must not collide
+    CHECK(mp_name_eq("Alice_1", "alice_1") && mp_name_cmp("alice", "Bob") < 0);
+    CHECK(!mp_name_eq("@", "`") && !mp_name_eq("[a]", "{a}") && !mp_name_eq("_", "\x7f"));
+
+    // sole provider leaves: phantom shares must not remain
+    MpMember solo_a = member("A", 0x03, NOAH), solo_b = member("B", ALL, LANZ);
+    mp_party_new(&p, MP_MODE_BASE, &solo_a);
+    mp_party_join(&p, &solo_b);
+    mp_party_leave(&p, 1);
+    CHECK(p.n == 1 && p.m[0].share == 2 && mp_party_count(&p, 0) == 2);
+
+    // Future Redeemed owner[6] must stay -1 across settles and m[0].has must be masked to 6 bits
+    mp_party_new(&p, MP_MODE_FR, &alice);
+    CHECK(p.owner[6] == -1 && p.m[0].has == 0x3f);
+    mp_party_join(&p, &bob);
+    CHECK(p.owner[6] == -1);
+    mp_party_leave(&p, 1);
+    CHECK(p.owner[6] == -1);
+
+    // mismatched-has fairness: capped share (no phantom shares), and pulling up when has-constrained member unlocks chars
+    MpMember rich = member("Rich", ALL, -1), poor = member("Poor", 0x01, -1), third = member("Third", ALL, -1);
+    mp_party_new(&p, MP_MODE_BASE, &rich);
+    mp_party_join(&p, &poor);   // Rich has 6, Poor capped at 1 (has only NOAH)
+    CHECK(p.m[0].share == 6 && p.m[1].share == 1 && mp_party_count(&p, 0) == 6 && mp_party_count(&p, 1) == 1);
+    mp_party_join(&p, &third);  // Rich 4, Poor 1, Third 2
+    CHECK(p.m[0].share == 4 && p.m[1].share == 1 && p.m[2].share == 2);
+    for (int i = 0; i < p.n; i++) CHECK(mp_party_count(&p, i) == p.m[i].share);
+    mp_party_has(&p, 1, ALL);   // Poor was has-constrained (1 < 7/3 = 2): share pulls up to 2
+    CHECK(p.m[1].share == 2 && p.m[0].share + p.m[1].share + p.m[2].share == 7);
+    for (int i = 0; i < p.n; i++) CHECK(mp_party_count(&p, i) == p.m[i].share);
+
+    // losing characters when holding all remaining must never underflow share
+    mp_party_new(&p, MP_MODE_BASE, &rich);
+    mp_party_join(&p, &poor);
+    mp_party_has(&p, 0, 0x01);  // Rich loses 6 characters
+    CHECK(p.m[0].share + p.m[1].share == 1 && p.m[0].share <= 1 && p.m[1].share <= 1);
+    CHECK(mp_party_pick(&p, -1, 0) == -1 && mp_party_pick(&p, 9, 0) == -1);
+    CHECK(!mp_party_trade(&p, 0, NOAH, 1, -2));   // cb < -1 rejected
+
+    // gifting a character held over share (share == 0) must not underflow share or steal from a third member unnecessarily
+    mp_party_new(&p, MP_MODE_BASE, &rich);
+    mp_party_join(&p, &poor);
+    mp_party_join(&p, &third);
+    p.m[0].share = 0, p.m[1].share = 5, p.m[2].share = 2;   // Poor already has share >= count: Third keeps share 2
+    p.owner[NOAH] = 0;
+    CHECK(mp_party_trade(&p, 0, NOAH, 1, -1) && p.m[0].share == 0 && p.m[1].share == 5 && p.m[2].share == 2);
+    p.m[0].share = 0, p.m[1].share = 0, p.m[2].share = 7;   // Poor has share 0, needs one from under-share Third
+    p.owner[NOAH] = 0;
+    CHECK(mp_party_trade(&p, 0, NOAH, 1, -1) && p.m[0].share == 0 && p.m[1].share == 1 && p.m[2].share == 6);
+}
+
+static int pose_rejected(const MpPose* pose) {
+    MpOut packet = {0};
+    MpPose decoded;
+    mp_pose_put(&packet, pose);
+    MpIn input = {packet.b, packet.b + packet.n, 0};
+    return !packet.bad && !mp_pose_get(&decoded, &input);
+}
+
+static void wire(void) {
+    MpParty p, q;
+    MpMember alice = member("Alice", ALL, NOAH), bob = member("Bob", ALL, LANZ);
+    mp_party_new(&p, MP_MODE_BASE, &alice);
+    mp_party_join(&p, &bob);
+    p.m[1].busy = 1;
+    MpOut o = {0};
+    MpTutorialAction action = {.map = 9, .enemy = 456, .tutorial = 5, .step = 19, .story = 1005, .slot = NOAH, .nth = 2, .home = {1, -2, 3}};
+    static const uint8_t widths[] = {0, 1, 5, 6};
+    for (unsigned i = 0; i < sizeof widths; i++) {
+        action.type = (uint16_t)(10000 + i);
+        memset(action.payload, 1, sizeof action.payload);
+        mp_tutorial_action_put(&o, &action);
+        MpIn packet = {o.b, o.b + o.n, 0};
+        MpTutorialAction decoded = {0};
+        CHECK(o.n == (size_t)(30 + widths[i]) && mp_tutorial_action_get(&decoded, &packet) && decoded.type == action.type &&
+              decoded.map == 9 && decoded.enemy == 456 && decoded.tutorial == 5 && decoded.step == 19 && decoded.story == 1005 &&
+              decoded.slot == NOAH && decoded.nth == 2 && decoded.home[1] == -2 && !memcmp(decoded.payload, action.payload, widths[i]));
+        packet = (MpIn){o.b, o.b + o.n - 1, 0};
+        CHECK(!mp_tutorial_action_get(&decoded, &packet));
+        o = (MpOut){0};
+    }
+    action.type = 10002;
+    action.payload[2] = 2;
+    mp_tutorial_action_put(&o, &action);
+    MpIn invalid_hit = {o.b, o.b + o.n, 0};
+    CHECK(!mp_tutorial_action_get(&action, &invalid_hit));
+    o = (MpOut){0};
+    mp_party_put(&o, &p);
+    MpIn in = {o.b, o.b + o.n, 0};
+    CHECK(mp_party_get(&q, &in) && q.n == 2 && q.m[1].busy && q.m[1].current == LANZ && !strcmp(q.m[1].name, "Bob") &&
+          !memcmp(q.owner, p.owner, sizeof p.owner));
+    in = (MpIn){o.b, o.b + o.n - 1, 0};
+    CHECK(!mp_party_get(&q, &in));                 // short
+    o.b[o.n - 1] = 5;
+    in = (MpIn){o.b, o.b + o.n, 0};
+    CHECK(!mp_party_get(&q, &in));                 // a holder who is not a member
+    MpOut none = {0};
+    mp_party_put(&none, NULL);
+    in = (MpIn){none.b, none.b + none.n, 0};
+    CHECK(mp_party_get(&q, &in) && q.n == 0);
+    // non-NULL empty party (p->n == 0) encodes identically to NULL; invalid p->n sets bad
+    MpParty empty_p = {0};
+    none = (MpOut){0};
+    mp_party_put(&none, &empty_p);
+    in = (MpIn){none.b, none.b + none.n, 0};
+    CHECK(!none.bad && mp_party_get(&q, &in) && q.n == 0);
+    empty_p.n = MP_PLAYERS + 1;
+    none = (MpOut){0};
+    mp_party_put(&none, &empty_p);
+    CHECK(none.bad);
+    empty_p.n = -1;
+    none = (MpOut){0};
+    mp_party_put(&none, &empty_p);
+    CHECK(none.bad);
+    // empty member name in MP_PARTY rejected
+    MpParty empty_name = p;
+    empty_name.m[0].name[0] = 0;
+    MpOut bad_party = {0};
+    mp_party_put(&bad_party, &empty_name);
+    in = (MpIn){bad_party.b, bad_party.b + bad_party.n, 0};
+    CHECK(!mp_party_get(&q, &in));
+    CHECK(!mp_send(PLAT_SOCK_NONE, MP_LEAVE, NULL, 1));
+    CHECK(MP_MSG_MAX == 20 * 1024 && !mp_send(PLAT_SOCK_NONE, MP_BUILD, &p, MP_MSG_MAX));
+    plat_tcp_shutdown(PLAT_SOCK_NONE);
+    char name[MP_NAME];
+    uint8_t longname[] = {MP_NAME, 'x'};
+    in = (MpIn){longname, longname + sizeof longname, 0};
+    mp_get_str(&in, name);
+    CHECK(in.bad && !name[0]);
+    uint8_t nulname[] = {5, 'A', 'l', 0, 'c', 'e'};   // embedded NUL byte rejected
+    in = (MpIn){nulname, nulname + sizeof nulname, 0};
+    mp_get_str(&in, name);
+    CHECK(in.bad && !name[0]);
+
+    // Compact idle pose must omit chain/healed/event payloads (< 60 B for LAN/WAN efficiency)
+    MpPose idle = {.map = 7, .sample_ms = UINT32_MAX, .pos = {1, 2, 3}, .yaw = 0.5f, .chr = NOAH, .mot_hash = 0x12345678u, .mot_time_q = 90, .move_speed_q = 80};
+    o = (MpOut){0};
+    mp_pose_put(&o, &idle);
+    CHECK(!o.bad && o.n < 60);
+    in = (MpIn){o.b, o.b + o.n, 0};
+    MpPose back;
+    CHECK(mp_pose_get(&back, &in) && back.mot_hash == 0x12345678u && back.mot_time_q == 90 && back.move_speed_q == 80 && !back.foes_n);
+    CHECK(back.sample_ms == idle.sample_ms);
+
+    MpPose pose = {.map = 7, .pos = {1.5f, -2, 300}, .yaw = 0.25f, .chr = MIO,
+                   .flags = MP_POSE_BATTLE | MP_POSE_CHAIN | MP_POSE_PAUSED | MP_POSE_DRAWN, .clock = 21 * 60 + 5,
+                   .weather = 5, .region = {201, 135}, .mot_hash = 0xabcdef01u, .mot_time_q = 42, .move_speed_q = 120,
+                   .foes_n = 2,
+                   .foes = {{.type = 585, .home = {-674, -19, -471}, .pos = {-670, -19, -470}, .yaw = 3,
+                             .hp = 2025, .max_hp = 5000, .dealt = 300, .shield_dealt = 120, .runs = 1, .level = 42, .elite = 1,
+                             .enraged = 1, .react_applier = 0xff, .calm_q = 0, .mot_hash = 0xfeed1234u, .mot_time_q = 77, .move_speed_q = 96,
+                             .action.seq = 5, .action.kind = 1, .action.slot = 3, .action.target = 2, .aggro_target = 1,
+                             .aggro = {0, 12500, 0, 4200}, .st_n = 2,
+                             .st = {{.row = 46, .applier = 1, .rem_q = 95, .init_q = 100, .param0 = 1850},
+                                    {.row = 44, .applier = 0xff, .rem_q = 420, .init_q = 600, .param0 = 0x3e99999au,
+                                     .param1 = 0x3f000000u, .param2 = 0x3e99999au}}}},
+                   .mates_n = 1,
+                   .mates = {{.slot = LANZ, .pos = {4, 5, 6}, .yaw = 1, .hp = 13442, .mot_hash = 0x55aa1122u,
+                              .mot_time_q = 18, .move_speed_q = 65, .mot_flags = 5, .action.seq = 9, .action.kind = 1,
+                              .action.slot = 2, .action.fusion = 5, .action.target = 1, .st_n = 2,
+                              .st = {{.row = 4, .applier = 2, .rem_q = 0xffffu, .init_q = 0, .param0 = 2400},
+                                     {.row = 10, .applier = 2, .rem_q = 135, .init_q = 150, .param0 = 0x3d4ccccdu, .param1 = 3}}}},
+                   .healed = {0, 0, 0, 77}, .revive_seq = {0, 2}, .revive_hp = {0, 4200}, .revive_buff = {0, 4},
+                   .cleanse_seq = {0, 0, 3},
+                   .grants_n = 1,
+                   .grants = {{.target = NOAH, .seq = 4,
+                               .st = {.row = 13, .applier = 2, .rem_q = 195, .init_q = 200,
+                                      .param0 = 0x3f400000u, .param1 = 0x3e800000u, .param2 = 0x3f000000u}}},
+                   .fused = 5, .fused_forms = 2, .fused_heat = {237, 18}};
+    pose.foes[1] = pose.foes[0], pose.foes[1].type = 586, pose.foes[1].nth = 2, pose.foes[1].react = 8,
+    pose.foes[1].react_seq = 4, pose.foes[1].react_ev = 8, pose.foes[1].react_kb = 2, pose.foes[1].react_applier = 3,
+    pose.foes[1].react_rem_q = 285, pose.foes[1].react_max_q = 300, pose.foes[1].enraged = 0, pose.foes[1].calm_q = 185,
+    pose.foes[1].dispel_seq = 2, pose.foes[1].wake_seq = 1, pose.foes[1].st_n = 1,
+    pose.foes[1].st[0] = (MpEffect){.row = 30, .applier = 4, .rem_q = 90, .init_q = 100, .param0 = 4};
+    pose.chain_damage = 596518, pose.chain_hit_mask = 3;
+    pose.chain_order_tp = 202, pose.chain_art_tp = 74, pose.chain_outcome.ratio = 1305;
+    pose.chain_outcome.round = 1, pose.chain_outcome.pick = 4, pose.chain_outcome.status = 2;
+    pose.chain_outcome.tp = 225, pose.chain_outcome.gain = 36;
+    pose.chain_outcome.data[0] = 35, pose.chain_outcome.data[4] = 3, pose.chain_outcome.data[8] = 2;
+    pose.chain_reactivation.round = 1;
+    pose.chain_reactivation.paired = 2, pose.chain_reactivation.group = 1, pose.chain_reactivation.spent = 7;
+    pose.chain_finisher_ready = 3;
+    pose.chain_roster[0] = 6, pose.chain_roster[1] = 16, pose.chain_roster[2] = 1;
+    pose.chain_reactivation.fighter[SENA] = 0x82630083;
+    pose.chain_overkill_active = 1, pose.chain_overkill[0] = 427620, pose.chain_overkill[1] = 120000;
+    pose.chain_session = 0xd5a44c21, pose.chain_offer = 3;
+    pose.gauge = 42.5f, pose.round = 2, pose.picks = 3, pose.chain_phase = 0x36, pose.chain_target = 2, pose.chain_timer = 51, pose.chain_mode = 3, pose.chain_pair[0] = 3, pose.chain_pair[1] = 4, pose.chain_cur[0] = 2, pose.chain_cur[1] = 1;
+    pose.pick[2] = (MpPick){0x36, {1, 4}, 0x208, 3};
+    pose.orders[0][0] = 7, pose.orders[1][MP_ORDERS - 1] = 3;
+    pose.story = 1234, pose.presses = 7, pose.press_ring[6] = 0x400, pose.press_ring[0] = 0x8000;
+    pose.event_id = 10005, pose.event_held = 4, pose.event_follower = 1;
+    pose.tp[6] = 341, pose.chain_score = 130, pose.chain_scored = 3, pose.chain_checked = 2, pose.chain_ended = 1, pose.chain_used_mask = 0x15, pose.chain_alive_mask = 0x7f, pose.set = 0xfeed;
+    strcpy(pose.picker, "Picker");
+    snprintf(pose.event, sizeof pose.event, "ev01010100");
+    o = (MpOut){0};
+    mp_pose_put(&o, &pose);
+    memset(&back, 0xaa, sizeof back);   // mp_pose_get must zero unused tail entries
+    in = (MpIn){o.b, o.b + o.n, 0};
+    CHECK(mp_pose_get(&back, &in) && back.map == 7 && back.pos[0] == 1.5f && back.pos[2] == 300 && back.yaw == 0.25f &&
+          back.chr == MIO && back.flags == (MP_POSE_BATTLE | MP_POSE_CHAIN | MP_POSE_PAUSED | MP_POSE_DRAWN) &&
+          back.clock == 21 * 60 + 5 && back.weather == 5 && back.region[0] == 201 && back.region[1] == 135 &&
+          back.mot_hash == 0xabcdef01u && back.mot_time_q == 42 && back.move_speed_q == 120 &&
+          back.foes_n == 2 && back.foes[0].type == 585 && back.foes[0].max_hp == 5000 && back.foes[0].level == 42 &&
+          back.foes[0].elite == 1 && back.foes[0].enraged == 1 && !back.foes[0].calm_q && back.foes[0].shield_dealt == 120 &&
+          back.foes[0].mot_hash == 0xfeed1234u && back.foes[0].mot_time_q == 77 && back.foes[0].move_speed_q == 96 && back.foes[0].action.seq == 5 &&
+          back.foes[0].action.kind == 1 && back.foes[0].action.slot == 3 && back.foes[0].action.target == 2 &&
+          back.foes[0].aggro_target == 1 && back.foes[0].aggro[1] == 12500 && back.foes[0].aggro[3] == 4200 &&
+          !back.foes[0].aggro[0] &&
+          back.foes[0].st_n == 2 && back.foes[0].st[0].row == 46 && back.foes[0].st[0].param0 == 1850 &&
+          back.foes[0].st[1].row == 44 && back.foes[0].st[1].param2 == 0x3e99999au &&
+          back.foes[0].home[2] == -471 && back.foes[0].pos[0] == -670 && back.foes[0].yaw == 3 && back.foes[0].hp == 2025 &&
+          back.foes[0].dealt == 300 && back.foes[0].runs == 1 && back.foes[1].type == 586 && back.foes[1].nth == 2 &&
+          back.foes[1].react == 8 && back.foes[1].react_seq == 4 && back.foes[1].react_ev == 8 && back.foes[1].react_kb == 2 &&
+          back.foes[1].react_applier == 3 && back.foes[1].react_rem_q == 285 && back.foes[1].react_max_q == 300 &&
+          !back.foes[1].enraged && back.foes[1].calm_q == 185 && back.foes[1].dispel_seq == 2 && back.foes[1].wake_seq == 1 &&
+          back.foes[1].st_n == 1 && back.foes[1].st[0].row == 30 && back.foes[1].st[0].param0 == 4 && !back.foes[0].react &&
+          back.mates_n == 1 && back.mates[0].slot == LANZ && back.mates[0].pos[1] == 5 && back.mates[0].yaw == 1 &&
+          back.mates[0].hp == 13442 && back.mates[0].mot_hash == 0x55aa1122u && back.mates[0].mot_time_q == 18 &&
+          back.mates[0].move_speed_q == 65 && back.mates[0].mot_flags == 5 && back.mates[0].action.seq == 9 &&
+          back.mates[0].action.kind == 1 && back.mates[0].action.slot == 2 && back.mates[0].action.fusion == 5 &&
+          back.mates[0].action.target == 1 && back.mates[0].st_n == 2 && back.mates[0].st[0].rem_q == 0xffffu &&
+          back.mates[0].st[0].param0 == 2400 && back.mates[0].st[1].param1 == 3 &&
+          back.healed[3] == 77 && !back.healed[6] && back.revive_seq[1] == 2 && back.revive_hp[1] == 4200 &&
+          back.revive_buff[1] == 4 && back.cleanse_seq[2] == 3 && back.grants_n == 1 && back.grants[0].target == NOAH &&
+          back.grants[0].seq == 4 && back.grants[0].st.row == 13 && back.grants[0].st.param2 == 0x3f000000u &&
+          back.round == 2 && back.picks == 3 && back.chain_phase == 0x36 && back.chain_target == 2 && back.chain_timer == 51 && back.chain_mode == 3 && back.chain_pair[0] == 3 && back.chain_pair[1] == 4 &&
+          back.chain_session == pose.chain_session && back.chain_offer == 3 && back.chain_cur[0] == 2 && back.chain_cur[1] == 1 &&
+          back.pick[2].menu == 0x36 && back.pick[2].cursor[1] == 4 && back.pick[2].buttons == 0x208 && back.pick[2].art == 3 &&
+          back.orders[0][0] == 7 && back.orders[1][MP_ORDERS - 1] == 3 && back.story == 1234 && back.tp[6] == 341 &&
+          back.chain_score == 130 && back.chain_scored == 3 && back.chain_checked == 2 && back.chain_ended == 1 &&
+          back.chain_used_mask == 0x15 && back.chain_alive_mask == 0x7f &&
+          !strcmp(back.picker, "Picker") && back.set == 0xfeed && back.presses == 7 && back.press_ring[6] == 0x400 && back.press_ring[0] == 0x8000 &&
+          !strcmp(back.event, "ev01010100") && back.fused == 5 && back.fused_forms == 2 && back.gauge == 42.5f && back.foes[2].type == 0 && back.mates[1].slot == 0);
+    CHECK(back.fused_heat[0] == 237 && back.fused_heat[1] == 18 && !back.fused_heat[2]);
+    CHECK(back.chain_order_tp == 202 && back.chain_art_tp == 74 && back.chain_outcome.ratio == 1305 && back.chain_outcome.round == 1 && back.chain_outcome.pick == 4 &&
+          back.chain_outcome.status == 2 && back.chain_outcome.tp == 225 && back.chain_outcome.gain == 36 && !memcmp(back.chain_outcome.data, pose.chain_outcome.data, sizeof back.chain_outcome.data) &&
+          back.chain_roster[1] == 16 && back.chain_finisher_ready == 3 && back.chain_reactivation.round == 1 && back.chain_reactivation.fighter[SENA] == 0x82630083 &&
+          back.chain_reactivation.paired == 2 && back.chain_reactivation.group == 1 && back.chain_reactivation.spent == 7);
+    pose.flags &= (uint8_t)~MP_POSE_CHAIN;
+    MpOut follower = {0};
+    mp_pose_put(&follower, &pose);
+    in = (MpIn){follower.b, follower.b + follower.n, 0};
+    CHECK(mp_pose_get(&back, &in) && !(back.flags & MP_POSE_CHAIN) && back.chain_timer == 51 && back.chain_phase == 0x36 && back.chain_target == 2 &&
+          back.chain_score == 130 && back.chain_scored == 3 && back.tp[6] == 341 && back.chain_used_mask == 0x15 &&
+          back.chain_damage == pose.chain_damage && back.chain_hit_mask == 3 && back.chain_overkill_active && back.chain_overkill[0] == 427620 && back.chain_overkill[1] == 120000 &&
+          back.chain_session == pose.chain_session && back.chain_offer == 3 &&
+          back.chain_checked == 2 && back.chain_ended && back.orders[1][MP_ORDERS - 1] == 3 && back.chain_pair[0] == 3 && back.chain_pair[1] == 4);
+    MpPose confirmed = back;
+    CHECK(back.event_id == 10005 && back.event_held == 4 && back.event_follower == 1);
+    confirmed.event_held = 0;
+    CHECK(mp_pose_needs_keyframe(&back, &confirmed));
+    confirmed = back;
+    CHECK(back.chain_order_tp == 202 && back.chain_art_tp == 74 && back.chain_outcome.ratio == 1305 && back.chain_outcome.round == 1 && back.chain_outcome.pick == 4 &&
+          back.chain_outcome.status == 2 && back.chain_outcome.data[8] == 2 && back.chain_reactivation.round == 1 && back.chain_reactivation.fighter[SENA] == 0x82630083);
+    confirmed.chain_art_tp++;
+    CHECK(!back.chain_roster[0] && !back.chain_roster[1]);
+    CHECK(mp_pose_needs_keyframe(&back, &confirmed));
+    confirmed = back;
+    confirmed.chain_outcome.status = 1;
+    CHECK(mp_pose_needs_keyframe(&back, &confirmed));
+    confirmed = back;
+    confirmed.chain_reactivation.fighter[SENA] = 0;
+    CHECK(mp_pose_needs_keyframe(&back, &confirmed));
+    confirmed = back;
+    confirmed.pick[confirmed.picks % MP_PICKS].buttons = 1;
+    CHECK(mp_pose_needs_keyframe(&back, &confirmed));
+    confirmed = back;
+    confirmed.chain_offer--;
+    CHECK(mp_pose_needs_keyframe(&back, &confirmed));
+    pose.flags |= MP_POSE_CHAIN;
+    // Worst-case pose: max foes + max mates (all filled with max 3-param statuses) + max grants + chain + max event fits MpOut.b
+    MpPose full = pose;
+    MpEffect s3 = {.row = 44, .applier = 2, .rem_q = 600, .init_q = 600, .param0 = 1, .param1 = 2, .param2 = 3};
+    full.move_speed_q = mp_motion_speed_pack(35.841f);
+    full.foes_n = MP_FOES;
+    full.chain_target = MP_FOES;
+    for (int i = 0; i < MP_FOES; i++) {
+        full.foes[i] = pose.foes[0], full.foes[i].type = (uint32_t)(100 + i), full.foes[i].st_n = MP_NATIVE_STATUS_SLOTS;
+        full.foes[i].move_speed_q = mp_motion_speed_pack(25.0f + i);
+        for (int slot = 0; slot < MP_CHARS; slot++) full.foes[i].aggro[slot] = 1;
+        for (int s = 0; s < MP_NATIVE_STATUS_SLOTS; s++) full.foes[i].st[s] = s3, full.foes[i].st[s].row = (uint8_t)(s + 1);
+    }
+    full.mates_n = MP_CHARS;
+    for (int i = 0; i < MP_CHARS; i++) {
+        full.mates[i] = pose.mates[0], full.mates[i].slot = (int8_t)i, full.mates[i].st_n = MP_STATUS_MAX;
+        full.mates[i].move_speed_q = UINT16_MAX - i;
+        full.revive_seq[i] = 1;
+        for (int s = 0; s < MP_STATUS_MAX; s++) full.mates[i].st[s] = s3, full.mates[i].st[s].row = (uint8_t)(s + 1);
+    }
+    full.grants_n = MP_GRANTS;
+    for (int i = 0; i < MP_GRANTS; i++) full.grants[i] = (MpGrant){.target = (uint8_t)(i % MP_CHARS), .seq = (uint8_t)(i + 1), .st = s3};
+    memset(full.event, 'e', MP_NAME - 1);
+    full.event[MP_NAME - 1] = 0;
+    memcpy(full.picker, full.event, MP_NAME);
+    MpOut full_out = {0};
+    mp_put_str(&full_out, full.event);   // a maximum-length sender name on the relayed pose
+    mp_pose_put(&full_out, &full);
+    in = (MpIn){full_out.b, full_out.b + full_out.n, 0};
+    mp_get_str(&in, name);
+    CHECK(!full_out.bad && mp_pose_get(&back, &in) && back.foes_n == MP_FOES && back.mates_n == MP_CHARS &&
+          back.foes[MP_FOES - 1].type == 100 + MP_FOES - 1 && back.foes[MP_FOES - 1].st_n == MP_NATIVE_STATUS_SLOTS &&
+          back.foes[MP_FOES - 1].st[MP_NATIVE_STATUS_SLOTS - 1].row == MP_NATIVE_STATUS_SLOTS &&
+          back.mates[MP_CHARS - 1].slot == MP_CHARS - 1 && back.mates[MP_CHARS - 1].st_n == MP_STATUS_MAX &&
+          back.grants_n == MP_GRANTS && back.chain_target == MP_FOES);
+    CHECK(!strcmp(name, full.event) && back.move_speed_q == 717 && fabsf(mp_motion_speed_unpack(back.move_speed_q) - 35.841f) < 0.025f);
+    for (int i = 0; i < MP_FOES; i++) CHECK(mp_motion_speed_unpack(back.foes[i].move_speed_q) == 25.0f + i);
+    for (int i = 0; i < MP_CHARS; i++) CHECK(back.mates[i].move_speed_q == UINT16_MAX - i);
+    full = back;
+    CHECK(!mp_pose_needs_keyframe(&back, &full));
+    back.chain_score++;
+    CHECK(mp_pose_needs_keyframe(&back, &full));
+    back.chain_score = full.chain_score;
+    back.chain_damage++;
+    CHECK(mp_pose_needs_keyframe(&back, &full));
+    back.chain_damage = full.chain_damage;
+    full.foes[MP_FOES - 1].st[MP_NATIVE_STATUS_SLOTS - 1].param0++;
+    CHECK(mp_pose_needs_keyframe(&back, &full));
+    CHECK(mp_motion_speed_pack(65536.0f) == UINT16_MAX && !mp_motion_speed_pack(-1.0f) && !mp_motion_speed_pack(NAN) && !mp_motion_speed_pack(INFINITY));
+    MpOut bad = {0};
+    MpPose mut = pose;
+    mut.foes_n = MP_FOES + 1;
+    mp_pose_put(&bad, &mut);
+    CHECK(bad.bad);
+    mut = pose, mut.foes[0].st_n = MP_NATIVE_STATUS_SLOTS + 1;
+    bad = (MpOut){0}, mp_pose_put(&bad, &mut);
+    CHECK(bad.bad);
+    mut = pose, mut.foes[0].st[0].row = 0;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.foes[0].st[0].row = MP_STATUS_ROW_MAX + 1;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.foes[0].st_n = 2;
+    mut.foes[0].st[1] = mut.foes[0].st[0];
+    mut.foes[0].st[1].applier = SENA;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.foes[0].react = 9;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.foes[0].react_applier = MP_CHARS;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.orders[0][MP_ORDERS - 1] = 4;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.chain_checked = mut.picks + 1;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.chain_outcome.status = 3;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.chain_outcome.data[4] = 4;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.chain_finisher_ready = 4;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.pick[2].art = 4;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.chain_roster[1] = 6;
+    CHECK(pose_rejected(&mut));
+    mut.chain_roster[1] = 0;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.chain_target = mut.foes_n + 1;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.chain_hit_mask = (uint16_t)(1u << mut.foes_n);
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.chain_timer = MP_PICK_SECONDS + 2;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.grants[0].target = MP_CHARS;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.fused = 3;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.fused_forms = 4;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.mates[0].slot = MP_CHARS;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.mates[0].slot = -1;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.mates_n = 2, mut.mates[1] = mut.mates[0]; // UDP indexes the reliable pose's roster
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.chr = -1;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.clock = 24 * 60;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.pos[0] = NAN;
+    CHECK(pose_rejected(&mut));
+    mut = pose;
+    bad = (MpOut){0}, mp_pose_put(&bad, &mut), in = (MpIn){bad.b, bad.b + bad.n, 0};
+    size_t picker_at = 1;
+    while (picker_at + 6 <= bad.n && memcmp(bad.b + picker_at, "Picker", 6)) picker_at++;
+    CHECK(picker_at + 6 <= bad.n && bad.b[picker_at - 1] == 6);
+    bad.b[picker_at - 1] = MP_NAME;
+    CHECK(!bad.bad && !mp_pose_get(&back, &in));
+    bad.b[picker_at - 1] = 6, bad.b[picker_at] = 0;
+    in = (MpIn){bad.b, bad.b + bad.n, 0};
+    CHECK(!bad.bad && !mp_pose_get(&back, &in));
+    mut.picker[0] = 0;
+    bad = (MpOut){0}, mp_pose_put(&bad, &mut), in = (MpIn){bad.b, bad.b + bad.n, 0};
+    CHECK(!bad.bad && mp_pose_get(&back, &in) && !back.picker[0]);
+    // The foe count follows the 37-byte pose header.
+    o.b[37] = MP_FOES + 1;
+    in = (MpIn){o.b, o.b + o.n, 0};
+    CHECK(!mp_pose_get(&back, &in));
+}
+
+static int apply_motion(MpPose *pose, const MpOut *out, size_t length) {
+    MpIn input = {out->b, out->b + length, 0};
+    return mp_motion_get(pose, &input);
+}
+
+static void motion_wire(void) {
+    MpPose base = {.baseline = 42, .sample_ms = UINT32_MAX - 7, .map = 9, .chr = NOAH,
+                   .foes_n = 1, .foes = {{.type = 20, .hp = 88}}, .mates_n = 1, .mates = {{.slot = MIO, .hp = 51}}};
+    MpPose next = base;
+    next.sample_ms = 9;
+    next.pos[0] = 2.5f, next.yaw = 0.75f, next.mot_hash = 23, next.move_speed_q = 451;
+    next.mates[0].pos[2] = -3, next.mates[0].mot_time_q = 123;
+    next.foes[0].pos[1] = 4, next.foes[0].mot_hash = 204;
+    CHECK(!mp_pose_needs_keyframe(&base, &next));
+    MpOut movement = {0};
+    mp_motion_put(&movement, &next);
+    MpPose received = base;
+    CHECK(!movement.bad && apply_motion(&received, &movement, movement.n));
+    CHECK(received.sample_ms == 9 && received.pos[0] == 2.5f && received.yaw == 0.75f && received.mot_hash == 23 && received.move_speed_q == 451);
+    CHECK(received.mates[0].pos[2] == -3 && received.mates[0].mot_time_q == 123 && received.foes[0].pos[1] == 4 && received.foes[0].mot_hash == 204);
+    CHECK(received.foes[0].hp == 88 && received.mates[0].hp == 51);
+    MpPose saved = received;
+    CHECK(!apply_motion(&received, &movement, movement.n) && !memcmp(&saved, &received, sizeof saved));
+    next.sample_ms--;
+    movement = (MpOut){0};
+    mp_motion_put(&movement, &next);
+    CHECK(!apply_motion(&received, &movement, movement.n) && !memcmp(&saved, &received, sizeof saved));
+    next.sample_ms += 2;
+    movement = (MpOut){0};
+    mp_motion_put(&movement, &next);
+    CHECK(!apply_motion(&received, &movement, movement.n - 1) && !memcmp(&saved, &received, sizeof saved));
+    CHECK(!apply_motion(&received, &movement, movement.n + 1) && !memcmp(&saved, &received, sizeof saved));
+    received.baseline++;
+    saved = received;
+    CHECK(!apply_motion(&received, &movement, movement.n) && !memcmp(&saved, &received, sizeof saved));
+
+    next = base, next.pos[0] += 8.01f;
+    CHECK(mp_pose_needs_keyframe(&base, &next));
+    next = base, next.foes[0].pos[0] += 8.01f;
+    CHECK(mp_pose_needs_keyframe(&base, &next));
+    next = base, next.map++;
+    CHECK(mp_pose_needs_keyframe(&base, &next));
+    next = base, next.region[1]++;
+    CHECK(mp_pose_needs_keyframe(&base, &next));
+    next = base, next.chr = EUNIE;
+    CHECK(mp_pose_needs_keyframe(&base, &next));
+    next = base, next.foes[0].type++;
+    CHECK(mp_pose_needs_keyframe(&base, &next));
+    next = base, next.mates[0].slot = EUNIE;
+    CHECK(mp_pose_needs_keyframe(&base, &next));
+    next = base, next.foes[0].hp--;
+    CHECK(mp_pose_needs_keyframe(&base, &next));
+    next = base, next.mates[0].action.seq++;
+    CHECK(mp_pose_needs_keyframe(&base, &next));
+    next = base, next.healed[MIO]++;
+    CHECK(mp_pose_needs_keyframe(&base, &next));
+    next = base, next.flags |= MP_POSE_CHAIN;
+    CHECK(mp_pose_needs_keyframe(&base, &next));
+    MpPose linked = base;
+    linked.fused = 1;
+    linked.fused_heat[0] = 228;
+    next = linked, next.fused_heat[0] = 229;
+    CHECK(!mp_pose_needs_keyframe(&linked, &next));
+    next.fused_heat[0] = 230;
+    CHECK(mp_pose_needs_keyframe(&linked, &next));
+    linked.fused_heat[0] = 254, next.fused_heat[0] = 255;
+    CHECK(mp_pose_needs_keyframe(&linked, &next));
+    for (int alias = 0; alias < 2; alias++) {
+        next = base, next.mates_n = 2, next.sample_ms = 7, next.pos[0] = 4, next.flags |= MP_POSE_DRAWN;
+        next.mates[1].slot = SENA, next.mates[1].hp = 37;
+        next.mates[alias].mot_flags = 3;
+        next.mates[alias].pos[0] = 3;
+        movement = (MpOut){0};
+        mp_motion_put(&movement, &next);
+        size_t distinct = movement.n;
+        next.mates[alias].pos[0] = next.pos[0];
+        movement = (MpOut){0};
+        mp_motion_put(&movement, &next);
+        CHECK(!movement.bad && movement.n + 25 == distinct);
+        received = next, received.sample_ms--, received.mates[alias].pos[0] = 0, received.mates[alias].mot_flags = 2;
+        CHECK(apply_motion(&received, &movement, movement.n) && received.mates[alias].pos[0] == 4 && received.mates[alias].mot_flags == 3 &&
+              received.mates[alias].hp == next.mates[alias].hp);
+        received.sample_ms--;
+        saved = received;
+        movement.b[8] = (3 << 3) | 2; // third mate aliases the leader in a two-mate pose
+        CHECK(!apply_motion(&received, &movement, movement.n) && !memcmp(&received, &saved, sizeof saved));
+    }
+    next = base, next.foes_n = MP_FOES, next.mates_n = MP_CHARS;
+    movement = (MpOut){0};
+    mp_motion_put(&movement, &next);
+    CHECK(!movement.bad && 1 + MP_UDP_COOKIE + MP_NAME + movement.n <= MP_UDP_LIMIT);
+}
+
+static void motion_clock(void) {
+    const uint64_t ms = 1000000;
+    uint64_t sent = ((uint64_t)UINT32_MAX - 5) * ms;
+    MpClock clock = {0};
+    MpPose source = {.sample_ms = 3000, .timed = 1, .relay_offset_ms = 5000};
+    CHECK(!mp_clock_capture(&clock, &source, source.sample_ms, sent));
+    mp_clock_sample(&clock, sent, 8000, sent + 10 * ms);
+    CHECK(mp_clock_capture(&clock, &source, source.sample_ms, sent + 35 * ms) == sent + 5 * ms);
+    mp_clock_sample(&clock, sent + 100 * ms, 8100, sent + 210 * ms);   // queued reply must not shift the phase
+    CHECK(mp_clock_capture(&clock, &source, source.sample_ms, sent + 220 * ms) == sent + 5 * ms);
+    source.sample_ms += 300;
+    CHECK(mp_clock_capture(&clock, &source, source.sample_ms, sent + 220 * ms) == sent + 220 * ms);
+    source.timed = 0;
+    CHECK(!mp_clock_capture(&clock, &source, source.sample_ms, sent + 220 * ms));
+    for (int index = 0; index < 8; index++) {
+        uint64_t tick = sent + (1000 + 100 * index) * ms;
+        mp_clock_sample(&clock, tick, 9000 + 100 * index, tick + 20 * ms);
+    }
+    source.timed = 1;
+    source.sample_ms = 4700;
+    CHECK(mp_clock_capture(&clock, &source, source.sample_ms, sent + 1750 * ms) == sent + 1710 * ms);
+    source.flags = MP_POSE_BATTLE;
+    source.state_ms = 4625;   // the relay has received movement since the last reaction update
+    MpOut frame = {0};
+    mp_pose_put(&frame, &source);
+    MpIn input = {frame.b, frame.b + frame.n};
+    MpPose copy;
+    CHECK(mp_pose_get(&copy, &input) && copy.timed && copy.relay_offset_ms == source.relay_offset_ms);
+    CHECK(copy.state_ms == source.state_ms && mp_clock_capture(&clock, &copy, copy.state_ms, sent + 1750 * ms) == sent + 1635 * ms);
+}
+
+static void pending_motion_wire(void) {
+    MpPendingMotion pending = {0};
+    MpPose current = {.map = 9, .baseline = UINT32_MAX - 1, .sample_ms = UINT32_MAX - 5};
+    MpPose next = current;
+    next.baseline = 1;
+    next.sample_ms = 2;
+    next.pos[0] = 4;
+    MpOut packet = {0};
+    mp_motion_put(&packet, &next);
+    MpIn body = {packet.b, packet.b + packet.n, 0}, saved;
+    mp_motion_defer(&pending, &current, body, 100);
+    CHECK(pending.size == packet.n && !mp_motion_resume(&pending, &current, &saved));
+    current.baseline = UINT32_MAX;
+    CHECK(!mp_motion_resume(&pending, &current, &saved) && pending.size == packet.n);
+    MpOut older = {0};
+    next.sample_ms--;
+    next.pos[0] = 1;
+    mp_motion_put(&older, &next);
+    mp_motion_defer(&pending, &current, (MpIn){older.b, older.b + older.n, 0}, 200);
+    current.baseline = 1;
+    CHECK(mp_motion_resume(&pending, &current, &saved) && mp_motion_get(&current, &saved));
+    CHECK(current.pos[0] == 4 && current.sample_ms == 2 && pending.received_ns == 100 && !mp_motion_resume(&pending, &current, &saved));
+    mp_motion_defer(&pending, &current, body, 300); // equal baseline is never queued
+    CHECK(!pending.size);
+    mp_motion_defer(&pending, NULL, (MpIn){packet.b, packet.b + packet.n - 1, 0}, 400);
+    CHECK(!pending.size);
+    mp_motion_defer(&pending, NULL, body, 500);
+    current.baseline = 2;
+    CHECK(!mp_motion_resume(&pending, &current, &saved) && !pending.size);
+
+    MpPose full = {.map = 9, .baseline = 2, .sample_ms = UINT32_MAX, .mates_n = 1, .foes_n = 1, .flags = MP_POSE_BATTLE};
+    current = full;
+    current.sample_ms = 2;
+    current.pos[2] = 1;
+    current.flags |= MP_POSE_DRAWN;
+    current.mates[0].yaw = 2;
+    current.mates[0].mot_flags = 1;
+    current.foes[0].mot_hash = 3;
+    full.mates[0].mot_flags = 4;
+    full.mates[0].hp = 20;
+    full.foes[0].hp = 21;
+    CHECK(mp_pose_keep_motion(&full, &current));
+    CHECK(full.sample_ms == 2 && full.pos[2] == 1 && full.flags == (MP_POSE_DRAWN | MP_POSE_BATTLE) &&
+          full.mates[0].yaw == 2 && full.mates[0].mot_flags == 5 && full.mates[0].hp == 20 && full.foes[0].mot_hash == 3 && full.foes[0].hp == 21);
+    full.sample_ms = 6;
+    CHECK(!mp_pose_keep_motion(&full, &current));
+    full.sample_ms = 1, full.baseline++;
+    CHECK(!mp_pose_keep_motion(&full, &current));
+    full.baseline = current.baseline, full.foes[0].type++;
+    CHECK(!mp_pose_keep_motion(&full, &current));
+}
+
+static void motion(void) {
+    MpSmooth slow = {0}, fast = {0};
+    float position[3] = {0};
+    uint64_t start = 1000000000;
+    mp_smooth_step(&slow, position, 3.1f, 1, 1, UINT32_MAX - 20, 0, start, start);
+    mp_smooth_step(&slow, position, 0, 9, 1, UINT32_MAX - 30, 0, start + 8000000, start + 8000000);
+    CHECK(slow.clip == 1 && slow.sample_ms == UINT32_MAX - 20 && slow.offset_ms == 8 && slow.yaw == 3.1f);
+    fast = slow;
+    position[0] = 0.2f;
+    mp_smooth_step(&fast, position, -3.1f, 1, 1, 12, 0, start + 33000000, start + 33000000);
+    CHECK(fast.pos[0] == position[0] && fast.yaw == -3.1f);
+    for (int tick = 0; tick <= 5; tick++) {
+        mp_smooth_step(&fast, position, -3.1f, 1, 1, 12, 0, start + 33000000 + 2000000 * tick, start + 33000000 + 2000000 * tick);
+    }
+    mp_smooth_step(&slow, position, -3.1f, 1, 1, 12, 0, start + 33000000, start + 43000000);
+    CHECK(fabsf(fast.pos[0] - 0.2f * 43 / 33) < 0.001f && slow.pos[0] == fast.pos[0] && fabsf(slow.yaw) > 3.0f);
+    mp_smooth_step(&slow, position, -3.1f, 1, 1, 12, 0, start + 33000000, start + 150000000);
+    CHECK(fabsf(slow.pos[0] - 0.4f) < 0.001f);
+    mp_smooth_step(&slow, position, -3.1f, 1, 1, 45, 0, start + 66000000, start + 170000000);
+    CHECK(slow.pos[0] == position[0]);
+    position[0] = 0.1f;
+    mp_smooth_step(&fast, position, 0, 1, 1, 28, 0, start + 49000000, start + 49000000);
+    CHECK(fast.pos[0] == position[0]);
+    mp_smooth_step(&fast, position, 0, 1, 1, 28, 0, start + 49000000, start + 600000000);
+    CHECK(fast.pos[0] == position[0] && fast.yaw == 0 && fast.offset_ms == 0);
+    position[0] = 50;
+    mp_smooth_step(&slow, position, 0, 1, 1, 78, 0, start + 175000000, start + 175000000);
+    CHECK(slow.pos[0] == 50 && slow.yaw == 0);
+
+    // Reverse after a burst of uneven arrivals, then resume stable delivery.
+    float presented = 0;
+    for (uint32_t index = 1; index <= 40; index++) {
+        uint64_t arrival = start + 175000000 + (index * 16 + (index % 2 ? 13 : 0)) * 1000000ull;
+        position[0] -= 0.1f;
+        if (index == 40) position[1] = 0.4f;
+        mp_smooth_step(&slow, position, 0, 1, 1, 78 + index * 16, 0, arrival, arrival);
+        CHECK(index * 16 + slow.offset_ms >= presented);
+        presented = index * 16 + slow.offset_ms;
+    }
+    CHECK(slow.offset_ms < -16.0f && !slow.pos[1] && fabsf(slow.pos[0] - (position[0] - 0.1f * slow.offset_ms / 16.0f)) < 0.001f);
+    for (uint32_t index = 41; index <= 80; index++) {
+        uint64_t arrival = start + 175000000 + index * 16000000ull;
+        position[0] += 0.1f;
+        mp_smooth_step(&slow, position, 0, 1, 1, 78 + index * 16, 0, arrival, arrival);
+    }
+    CHECK(slow.pos[0] == position[0]);
+
+    // A delayed snapshot cannot replace a newer clip. An ownership/map baseline can restart the sender clock.
+    uint32_t latest = slow.sample_ms;
+    uint64_t now = slow.received_ns + 4000000;
+    mp_smooth_step(&slow, position, 2, 9, 1, latest - 30, 0, now, now);
+    CHECK(slow.sample_ms == latest && slow.clip == 1 && slow.yaw == 0);
+    position[0] += 0.4f;
+    mp_smooth_step(&slow, position, 2, 9, 2, 10, now, now, now + 20000000);
+    CHECK(slow.sample_ms == 10 && slow.clip == 9 && !slow.span_ms && slow.offset_ms == 20 && slow.pos[0] == position[0]);
+
+    // At 25 ms one-way latency, a calibrated constant-speed actor is presented at its current time.
+    // A new clip, pause in snapshots, or new clock epoch cannot inherit that velocity.
+    now += 50000000;
+    mp_smooth_step(&slow, position, 2, 9, 3, 40, now, now + 25000000, now + 25000000);
+    position[0] += 0.16f;
+    mp_smooth_step(&slow, position, 2, 9, 3, 56, now + 16000000, now + 41000000, now + 41000000);
+    CHECK(slow.offset_ms == 25 && fabsf(slow.pos[0] - position[0] - 0.25f) < 0.001f);
+    mp_smooth_step(&slow, position, 2, 10, 3, 72, now + 32000000, now + 57000000, now + 57000000);
+    CHECK(!slow.span_ms && slow.offset_ms == 25 && slow.pos[0] == position[0]);
+    position[0] += 0.4f;
+    mp_smooth_step(&slow, position, 2, 10, 3, 1000, now + 960000000, now + 985000000, now + 985000000);
+    CHECK(!slow.span_ms && slow.offset_ms == 25 && slow.pos[0] == position[0]);
+    // Three coherent samples can cover this same latency at 125 Hz. One changed velocity cannot.
+    for (unsigned index = 1; index <= 2; index++) {
+        position[0] += 0.08f;
+        uint64_t capture = now + 960000000 + index * 8000000;
+        mp_smooth_step(&slow, position, 2, 10, 3, 1000 + index * 8, capture, capture + 25000000, capture + 25000000);
+        CHECK(slow.offset_ms == (index == 1 ? 17 : 25));
+    }
+    position[0] -= 0.08f;
+    mp_smooth_step(&slow, position, 2, 10, 3, 1024, now + 984000000, now + 1009000000, now + 1009000000);
+    CHECK(slow.offset_ms <= 17 && fabsf(slow.pos[0] - (position[0] - 0.01f * slow.offset_ms)) < 0.001f);
+}
+
+static void mmo(void) {
+    MmoState st = {0};
+    uint8_t down[KEY_COUNT] = {0};
+    int32_t mouse[2] = {0, 0}, sl[2], sr[2];
+    down[KEY_W] = down[KEY_A] = 1;   // run forward, turn left
+    CHECK(input_mmo(&st, down, mouse, sl, sr) == 0 && sl[0] == 0 && sl[1] == 32767 && sr[0] < 0);
+    down[KEY_MOUSE_R] = 1;           // the right button makes A strafe
+    input_mmo(&st, down, mouse, sl, sr);
+    CHECK(sl[0] < 0 && sl[1] > 0 && sl[1] < 32767 && sr[0] == 0);
+    mouse[0] = 9000;                 // and the mouse turn the camera
+    input_mmo(&st, down, mouse, sl, sr);
+    CHECK(sr[0] == 9000);
+    memset(down, 0, sizeof down);
+    down[KEY_MOUSE_L] = down[KEY_MOUSE_R] = 1;   // both buttons run forward
+    input_mmo(&st, down, mouse, sl, sr);
+    CHECK(sl[1] == 32767);
+    memset(down, 0, sizeof down);
+    input_mmo(&st, down, mouse, sl, sr);
+    CHECK(sl[1] == 0 && sr[0] == 0);   // no button held: the mouse is free
+    down[KEY_R] = 1;                   // autorun until a run key
+    input_mmo(&st, down, mouse, sl, sr);
+    input_mmo(&st, down, mouse, sl, sr);
+    down[KEY_R] = 0;
+    input_mmo(&st, down, mouse, sl, sr);
+    CHECK(st.autorun && sl[1] == 32767);
+    down[KEY_S] = 1;
+    input_mmo(&st, down, mouse, sl, sr);
+    CHECK(!st.autorun && sl[1] == -32767);
+    memset(down, 0, sizeof down);
+    down[KEY_LSHIFT] = down[KEY_2] = down[KEY_G] = 1;   // a modifier makes a chord; mmo_bind_Y moved Y to G
+    CHECK(input_mmo(&st, down, mouse, sl, sr) == (1ull << B_ZL | 1ull << B_X | 1ull << B_Y));
+    down[KEY_G] = 0, down[KEY_1] = 1;
+    CHECK(input_mmo(&st, down, mouse, sl, sr) == (1ull << B_ZL | 1ull << B_X));
+    // unbinding all MMO buttons to "none" must stay unbound across subsequent polls
+    mmo_unbind_all = 1;
+    input_mmo_configure();
+    CHECK(input_mmo_map.nkeys == 0 && input_mmo(&st, down, mouse, sl, sr) == 0);
+    mmo_unbind_all = 0;
+    input_mmo_configure();
+}
+
+// ---- the relay, with three clients on loopback
+
+static uint8_t *rbuf;
+static size_t rcap, rn;
+
+static int send_out(PlatSock s, int type, const MpOut *o) { return mp_send(s, type, o->b, o->n); }
+
+// The next message of this type, skipping the others (the relay sends MP_ONLINE after every change); 0 on none.
+static int expect(PlatSock s, int type) {
+    for (int t; (t = mp_recv(s, &rbuf, &rcap, &rn)) > 0;)
+        if (t == type) return 1;
+    return 0;
+}
+
+static PlatSock connect_full(uint16_t port, int mode, uint16_t gver, uint32_t aoc, const char *name, const char *pass, int *welcome) {
+    PlatSock s = plat_tcp_connect("localhost", port);
+    if (s == PLAT_SOCK_NONE) return s;
+    plat_tcp_recv_timeout(s, 5000);   // a test that waits for nothing fails instead of hanging
+    MpOut o = {0};
+    mp_put_u8(&o, MP_VERSION & 0xff), mp_put_u8(&o, MP_VERSION >> 8);
+    mp_put_u8(&o, gver & 0xff), mp_put_u8(&o, gver >> 8);
+    mp_put_u32(&o, aoc);
+    mp_put_u8(&o, mode), mp_put_u8(&o, ALL);
+    mp_put_str(&o, name), mp_put_str(&o, pass);
+    send_out(s, MP_HELLO, &o);
+    int t = mp_recv(s, &rbuf, &rcap, &rn);
+    *welcome = t == MP_WELCOME;
+    return s;
+}
+
+static PlatSock connect_mode(uint16_t port, int mode, const char *name, const char *pass, int *welcome) {
+    return connect_full(port, mode, MP_GAME_VERSION, 0, name, pass, welcome);
+}
+
+static PlatSock connect_as(uint16_t port, const char *name, const char *pass, int *welcome) {
+    return connect_mode(port, MP_MODE_BASE, name, pass, welcome);
+}
+
+static void state_ex(PlatSock s, int current, int busy, int has) {
+    MpOut o = {0};
+    mp_put_u8(&o, current), mp_put_u8(&o, busy), mp_put_u8(&o, has);
+    mp_put_u32(&o, (uint32_t)(plat_now_ns() / 1000000));
+    send_out(s, MP_STATE, &o);
+}
+
+static void state(PlatSock s, int current) { state_ex(s, current, 0, ALL); }
+
+static void trade(PlatSock s, int want, int give) {
+    MpOut o = {0};
+    mp_put_u8(&o, want), mp_put_u8(&o, give);
+    send_out(s, MP_TRADE, &o);
+}
+
+static void named(PlatSock s, int type, const char *name) {
+    MpOut o = {0};
+    mp_put_str(&o, name);
+    send_out(s, type, &o);
+}
+
+static int received_pose(PlatSock s, const char *sender, MpPose *p) {
+    for (int type; (type = mp_recv(s, &rbuf, &rcap, &rn)) > 0;) {
+        if (type != MP_PEER && type != MP_PEER_MOTION) continue;
+        MpIn in = {rbuf, rbuf + rn, 0};
+        char who[MP_NAME];
+        mp_get_str(&in, who);
+        if (!mp_name_eq(who, sender)) return 0;
+        if (type == MP_PEER) return mp_pose_get(p, &in) ? type : 0;
+        return mp_motion_get(p, &in) ? type : 0;
+    }
+    return 0;
+}
+
+typedef struct {
+    PlatSock tcp, udp;
+    uint8_t cookie[MP_UDP_COOKIE];
+} DatagramPeer;
+
+static MpOut udp_header(const DatagramPeer *peer, int type) {
+    MpOut out = {0};
+    mp_put_u8(&out, type);
+    memcpy(out.b + out.n, peer->cookie, sizeof peer->cookie);
+    out.n += sizeof peer->cookie;
+    return out;
+}
+
+static DatagramPeer connect_udp(uint16_t port, const char *name) {
+    DatagramPeer peer = {.tcp = PLAT_SOCK_NONE, .udp = PLAT_SOCK_NONE};
+    int welcome = 0;
+    peer.tcp = connect_as(port, name, "pw", &welcome);
+    CHECK(welcome && rn == sizeof peer.cookie);
+    if (!welcome || rn != sizeof peer.cookie) return peer;
+    memcpy(peer.cookie, rbuf, rn);
+    peer.udp = plat_udp_peer(peer.tcp);
+    CHECK(peer.udp != PLAT_SOCK_NONE);
+    if (peer.udp == PLAT_SOCK_NONE) return peer;
+    MpOut probe = udp_header(&peer, MP_UDP_PROBE);
+    mp_put_u32(&probe, 1);
+    CHECK(plat_udp_send(peer.udp, NULL, probe.b, probe.n));
+    uint8_t reply[MP_UDP_LIMIT];
+    long length = plat_udp_recv(peer.udp, NULL, reply, sizeof reply);
+    CHECK(length == (long)probe.n + 12 && !memcmp(reply, probe.b, probe.n));
+    uint8_t ready = 1;
+    CHECK(mp_send(peer.tcp, MP_UDP_PROBE, &ready, sizeof ready));
+    return peer;
+}
+
+static MpOut datagram(const DatagramPeer *peer, const MpPose *pose) {
+    MpOut out = udp_header(peer, MP_MOTION);
+    mp_motion_put(&out, pose);
+    return out;
+}
+
+static int received_motion(const DatagramPeer *peer, const char *sender, MpPose *pose) {
+    uint8_t packet[MP_UDP_LIMIT];
+    long length = plat_udp_recv(peer->udp, NULL, packet, sizeof packet);
+    if (length <= 1 + MP_UDP_COOKIE || packet[0] != MP_PEER_MOTION || memcmp(packet + 1, peer->cookie, MP_UDP_COOKIE)) return 0;
+    MpIn in = {packet + 1 + MP_UDP_COOKIE, packet + length, 0};
+    char name[MP_NAME];
+    mp_get_str(&in, name);
+    return mp_name_eq(name, sender) && mp_motion_get(pose, &in);
+}
+
+static void full_pose(PlatSock tcp, const MpPose *pose) {
+    MpOut out = {0};
+    mp_pose_put(&out, pose);
+    CHECK(!out.bad && send_out(tcp, MP_POSE, &out));
+}
+
+static void delayed_correction(uint16_t port) {
+    DatagramPeer viewer = connect_udp(port, "Delayed");
+    if (viewer.udp != PLAT_SOCK_NONE) {
+        MpPose pose = {.map = 53, .chr = NOAH, .sample_ms = 100}, received, correction;
+        full_pose(viewer.tcp, &pose);
+        state(viewer.tcp, MIO);
+        CHECK(expect(viewer.tcp, MP_PING));
+        CHECK(mp_client_connect("Runner", "localhost", port, "pw", 0));
+        for (int index = 0; index < 500 && mp_client_active() != MP_LINK_UP; index++) plat_sleep_ms(2);
+        CHECK(mp_client_active() == MP_LINK_UP);
+        mp_client_pose(&pose);
+        CHECK(received_pose(viewer.tcp, "Runner", &received) && received.map == pose.map);
+        uint32_t first = received.sample_ms;
+        uint64_t start = plat_now_ns();
+        while (plat_now_ns() - start < 450000000ull) {
+            plat_sleep_ms(8);
+            pose.sample_ms = first + (uint32_t)((plat_now_ns() - start) / 1000000);
+            pose.pos[0] += 0.02f;
+            mp_client_pose(&pose);
+        }
+        // Only consume UDP. Ordinary movement must stay applicable beyond the 250 ms reliable correction.
+        while (received_motion(&viewer, "Runner", &received)) {}
+        CHECK(received.sample_ms > first + 350 && received.pos[0] > 0);
+        CHECK(received_pose(viewer.tcp, "Runner", &correction) && correction.baseline == received.baseline && correction.sample_ms < received.sample_ms);
+        mp_client_disconnect();
+    }
+    plat_tcp_close(viewer.udp);
+    plat_tcp_close(viewer.tcp);
+}
+
+static void datagrams(uint16_t port) {
+    DatagramPeer sender = connect_udp(port, "Moving"), viewer = connect_udp(port, "Watching");
+    int welcome = 0;
+    PlatSock fallback = connect_as(port, "Stream", "pw", &welcome);
+    CHECK(welcome);
+    if (sender.udp != PLAT_SOCK_NONE && viewer.udp != PLAT_SOCK_NONE && welcome) {
+        MpPose pose = {.map = 51, .sample_ms = 100, .baseline = 9, .chr = NOAH}, on_udp, on_tcp;
+        full_pose(viewer.tcp, &pose);
+        state(viewer.tcp, MIO);
+        CHECK(expect(viewer.tcp, MP_PING));
+        full_pose(fallback, &pose);
+        state(fallback, MIO);
+        CHECK(expect(fallback, MP_PING));
+        CHECK(received_pose(viewer.tcp, "Stream", &on_udp));
+        full_pose(sender.tcp, &pose);
+        CHECK(received_pose(viewer.tcp, "Moving", &on_udp) && on_udp.baseline == pose.baseline);
+        CHECK(received_pose(fallback, "Moving", &on_tcp) && on_tcp.baseline == pose.baseline);
+        pose.sample_ms += 2, pose.pos[0] = 2;
+        MpOut current = datagram(&sender, &pose);
+        CHECK(plat_udp_send(sender.udp, NULL, current.b, current.n));
+        CHECK(received_motion(&viewer, "Moving", &on_udp) && on_udp.pos[0] == 2);
+        CHECK(received_pose(fallback, "Moving", &on_tcp) == MP_PEER_MOTION && on_tcp.sample_ms == pose.sample_ms && on_tcp.pos[0] == 2);
+        CHECK(plat_udp_send(sender.udp, NULL, current.b, current.n)); // duplicate
+        pose.sample_ms--, pose.pos[0] = 1;
+        MpOut late = datagram(&sender, &pose);
+        CHECK(plat_udp_send(sender.udp, NULL, late.b, late.n)); // old
+        pose.sample_ms += 3, pose.pos[0] = 4;
+        current = datagram(&sender, &pose);
+        CHECK(plat_udp_send(sender.udp, NULL, current.b, current.n)); // sample 103 was lost
+        CHECK(received_motion(&viewer, "Moving", &on_udp) && on_udp.pos[0] == 4);
+        CHECK(received_pose(fallback, "Moving", &on_tcp) && on_tcp.pos[0] == 4);
+
+        // Motion captured before leaving the zone must not move a re-entering character, even with a newer timestamp.
+        pose.sample_ms += 100;
+        late = datagram(&sender, &pose);
+        pose.map = 0, pose.baseline++;
+        full_pose(sender.tcp, &pose);
+        CHECK(received_pose(viewer.tcp, "Moving", &on_udp) && !on_udp.map);
+        CHECK(received_pose(fallback, "Moving", &on_tcp) && !on_tcp.map);
+        pose.map = 51, pose.pos[0] = 30, pose.sample_ms -= 99, pose.baseline++;
+        full_pose(sender.tcp, &pose);
+        CHECK(received_pose(viewer.tcp, "Moving", &on_udp) && on_udp.pos[0] == 30 && on_udp.baseline == pose.baseline);
+        CHECK(received_pose(fallback, "Moving", &on_tcp) && on_tcp.baseline == pose.baseline);
+        CHECK(plat_udp_send(sender.udp, NULL, late.b, late.n));
+        pose.pos[0]++, pose.sample_ms++;
+        current = datagram(&sender, &pose);
+        CHECK(plat_udp_send(sender.udp, NULL, current.b, current.n));
+        CHECK(received_motion(&viewer, "Moving", &on_udp) && on_udp.pos[0] == 31);
+        CHECK(received_pose(fallback, "Moving", &on_tcp) && on_tcp.pos[0] == 31);
+        uint8_t blocked = 0;
+        CHECK(mp_send(viewer.tcp, MP_UDP_PROBE, &blocked, 1));
+        state(viewer.tcp, MIO);
+        CHECK(expect(viewer.tcp, MP_PING));
+        pose.pos[0]++, pose.sample_ms++;
+        current = datagram(&sender, &pose);
+        CHECK(plat_udp_send(sender.udp, NULL, current.b, current.n));
+        CHECK(received_pose(viewer.tcp, "Moving", &on_udp) == MP_PEER_MOTION && on_udp.pos[0] == 32);
+    }
+    plat_tcp_close(sender.udp);
+    plat_tcp_close(viewer.udp);
+    plat_tcp_close(sender.tcp);
+    plat_tcp_close(viewer.tcp);
+    plat_tcp_close(fallback);
+}
+
+static void grant_support(MpPose *p) {
+    p->healed[MIO] = 23;
+    p->cleanse_seq[MIO] = 4;
+}
+
+static int party_msg(PlatSock s, MpParty *p) {
+    if (!expect(s, MP_PARTY)) return 0;
+    MpIn in = {rbuf, rbuf + rn, 0};
+    return mp_party_get(p, &in);
+}
+
+// The game's client against the relay, with Alice on a raw connection.
+static int view_until(MpView *v, int (*ok)(const MpView *)) {
+    for (int i = 0; i < 1000; i++, plat_sleep_ms(10)) {
+        mp_client_view(v);
+        if (ok(v)) return 1;
+    }
+    return 0;
+}
+static int up(const MpView *v) { return v->link == MP_LINK_UP && v->online_n == 3; }
+static int invited(const MpView *v) { return !strcmp(v->invited_by, "Alice"); }
+static int invite_gone(const MpView *v) { return !v->invited_by[0]; }
+static int busy_invite(const MpView *v) { return invited(v) && !strcmp(v->note, "not during a battle"); }
+static int partied(const MpView *v) { return v->party.n == 2 && mp_party_find(&v->party, "Dana") == 1; }
+static int sees_alice(const MpView *v) { return v->peers_n == 1 && !strcmp(v->peers[0].name, "Alice"); }
+static int alice_away(const MpView *v) { return sees_alice(v) && v->peers[0].pose.map == 3; }
+static int alice_scoring(const MpView *v) { return sees_alice(v) && v->peers[0].pose.chain_phase == 105; }
+static int alice_ready(const MpView *v) { return sees_alice(v) && v->peers[0].pose.chain_finisher_ready == 2; }
+static int no_peers(const MpView *v) { return v->peers_n == 0; }
+static int noah_is_danas(const MpView *v) { return v->party.n == 2 && v->party.owner[NOAH] == 1; }
+static int offer_shown(const MpView *v) { return !strcmp(v->offer_from, "Alice") && v->offer_want == NOAH; }
+static int offer_gone(const MpView *v) { return !v->offer_from[0]; }
+static int dana_is_fr(const MpView *v) {
+    if (v->link != MP_LINK_UP) return 0;
+    for (int i = 0; i < v->online_n; i++)
+        if (mp_name_eq(v->online[i].name, "Dana")) return v->online[i].mode == MP_MODE_FR;
+    return 0;
+}
+static int build_arrived(const MpView *v) {
+    (void)v;
+    static uint8_t tmp[MP_BUILD_DATA];
+    uint8_t chr = 0;
+    return mp_client_build_take(NOAH, "Alice", &chr, tmp) && chr == 1 && tmp[0] == 99 && tmp[MP_BUILD_BYTES] == 0x05;
+}
+static int hero_build_arrived(const MpView *v) {
+    (void)v;
+    static uint8_t tmp[MP_BUILD_DATA];
+    uint8_t chr = 0;
+    return mp_client_build_take(HERO, "Alice", &chr, tmp) && chr == 28 && tmp[0] == 77;
+}
+
+static int next_loot(MpLoot *drop) {
+    for (int i = 0; i < 500; i++) {
+        int type = mp_client_loot_take(drop);
+        if (type) return type;
+        plat_sleep_ms(2);
+    }
+    return 0;
+}
+
+static int received_loot(PlatSock peer, int type, const uint32_t *keys, int count) {
+    int seen = 0;
+    while (seen < count) {
+        if (!expect(peer, type)) return 0;
+        MpIn in = {rbuf, rbuf + rn, 0};
+        while (in.p < in.end) {
+            MpLoot drop;
+            if (seen >= count || !mp_loot_get(&drop, type, &in) || drop.key != keys[seen++]) return 0;
+        }
+    }
+    return 1;
+}
+
+static int item_arrived(const MpView *v) {
+    (void)v;
+    MpItem it;
+    return mp_client_item_take(&it) && !strcmp(it.from, "Alice") && it.kind == MP_ITEM_BAG && it.item_id == 2001 && it.count == 3;
+}
+
+static int got_story_skips(const MpView *v) {
+    return v->skipped[0].event == 10002 && v->skipped[1].event == 10001 &&
+           v->skipped[0].map == 17 && !strcmp(v->skipped[0].name, "Alice") &&
+           v->skipped[1].started && v->skipped[1].started <= v->skipped[1].ns && v->skipped[0].started == v->skipped[1].ns;
+}
+
+static void tutorial_actions(PlatSock peer, const MpParty *party) {
+    int alice = mp_party_pick(party, mp_party_find(party, "Alice"), 0);
+    int dana = mp_party_pick(party, mp_party_find(party, "Dana"), 0);
+    CHECK(alice >= 0 && dana >= 0);
+    MpTutorialAction action = {.map = 9, .enemy = 456, .tutorial = 5, .step = 19, .story = 1005, .type = 10002, .slot = (uint8_t)alice, .payload = {6, 0, 1}};
+    MpOut out = {0};
+    mp_tutorial_action_put(&out, &action);
+    mp_client_send(MP_TUTORIAL_ACTION, &out);   // Dana cannot claim Alice's Art
+    action.slot = (uint8_t)dana;
+    action.map++;
+    out.n = 0;
+    mp_tutorial_action_put(&out, &action);
+    mp_client_send(MP_TUTORIAL_ACTION, &out);
+    action.map--;
+    out.n = 0;
+    mp_tutorial_action_put(&out, &action);
+    mp_client_send(MP_TUTORIAL_ACTION, &out);
+    CHECK(expect(peer, MP_TUTORIAL_ACTION));
+    MpIn in = {rbuf, rbuf + rn, 0};
+    MpTutorialAction received = {0};
+    mp_get_str(&in, received.from);
+    CHECK(mp_tutorial_action_get(&received, &in) && received.map == 9 && received.slot == dana && !strcmp(received.from, "Dana"));
+
+    // Two identical hits at step 19 count twice. Step 25 can arrive while the reader is still on 19.
+    action.slot = (uint8_t)alice;
+    const struct { uint16_t step, tutorial, type; uint8_t art, home; } reports[] = {
+        {19, 5, 10002, 6, 12}, {25, 5, 10002, 6}, {18, 5, 10002, 6}, {19, 5, 10002, 6},
+        {25, 7, 10002, 6}, {29, 5, 10003, 17}, {29, 5, 10002, 6}, {19, 5, 10002, 6},
+    };
+    for (unsigned i = 0; i < sizeof reports / sizeof *reports; i++) {
+        action.step = reports[i].step;
+        action.tutorial = reports[i].tutorial;
+        action.type = reports[i].type;
+        action.payload[0] = reports[i].art;
+        action.home[2] = reports[i].home;
+        out.n = 0;
+        mp_tutorial_action_put(&out, &action);
+        CHECK(send_out(peer, MP_TUTORIAL_ACTION, &out));
+    }
+    for (int wait = 0; !mp_client_tutorial_pending() && wait < 500; wait++) plat_sleep_ms(2);
+    CHECK(mp_client_tutorial_pending() && !mp_client_tutorial_take(&received, 9, 1005, 0, 0, NULL, 0));
+    for (int hit = 0; hit < 2; hit++) {
+        int got = 0;
+        for (int wait = 0; !got && wait < 500; wait++, plat_sleep_ms(2)) got = mp_client_tutorial_take(&received, 9, 1005, 5, 19, &action, 19);
+        CHECK(got && received.step == 19 && received.home[2] == 0 && received.payload[2] && !strcmp(received.from, "Alice"));
+    }
+    CHECK(!mp_client_tutorial_take(&received, 9, 1005, 5, 19, &action, 19));
+    MpEncounter defeat = {.from = "Dana", .kind = MP_DEFEAT, .map = 9, .id = 456, .home = {0.3f}};
+    uint16_t point = 0;
+    CHECK(mp_client_tutorial_defeat(&defeat, &point) && point == 1005);   // Alice's Art, Dana's enemy
+    defeat.home[0] = 1.0f;
+    CHECK(!mp_client_tutorial_defeat(&defeat, &point));
+    defeat.home[0] = 0;
+    defeat.nth = 1;
+    CHECK(!mp_client_tutorial_defeat(&defeat, &point));
+    defeat.nth = 0;
+    strcpy(defeat.from, "Outside");
+    CHECK(!mp_client_tutorial_defeat(&defeat, &point));
+    strcpy(defeat.from, "Dana");
+    action.home[2] = 12.3f;
+    CHECK(mp_client_tutorial_take(&received, 9, 1005, 5, 19, &action, 29) && received.home[2] == 12);
+    CHECK(!mp_client_tutorial_take(&received, 9, 1005, 5, 19, &action, 29));
+    action.home[2] = 0;
+    CHECK(mp_client_tutorial_take(&received, 9, 1005, 5, 25, &action, 25) && received.step == 25);
+    CHECK(!mp_client_tutorial_take(&received, 9, 1005, 5, 25, &action, 28));
+    CHECK(mp_client_tutorial_take(&received, 9, 1005, 5, 25, &action, 29) && received.type == 10003 && received.payload[0] == 17);
+    CHECK(!mp_client_tutorial_take(&received, 9, 1005, 5, 25, &action, 29));
+    CHECK(mp_client_tutorial_take(&received, 9, 1005, 5, 29, &action, 29) && received.type == 10002 && received.payload[0] == 6);
+    CHECK(!mp_client_tutorial_take(&received, 9, 1005, 5, 29, &action, 29));
+    CHECK(!mp_client_tutorial_take(&received, 9, 1005, 7, 25, &action, 25));
+    CHECK(!mp_client_tutorial_take(NULL, 0, 0, 0, 0, NULL, 0) && !mp_client_tutorial_pending());
+    CHECK(!mp_client_tutorial_defeat(&defeat, &point));
+}
+
+static void client(uint16_t port, PlatSock a) {
+    MpView v;
+    MpStatus st;
+    // malformed mp_server strings rejected without connecting
+    const char *bad_srv[] = {"127.0.0.1: 80", "127.0.0.1:+80", "foo[bar", "[::1", "127.0.0.1:99999"};
+    for (size_t i = 0; i < sizeof bad_srv / sizeof *bad_srv; i++) {
+        snprintf(server, sizeof server, "%s", bad_srv[i]);
+        CHECK(!mp_client_start());
+        mp_client_status(&st);
+        CHECK(st.link == MP_LINK_REJECTED && st.note[0] != 0);
+    }
+    // mp_host=1 on a port already taken must fail cleanly with MP_LINK_REJECTED, never silently connect
+    host_flag = 1, host_port = port, server[0] = 0;
+    CHECK(!mp_client_start());
+    mp_client_status(&st);
+    CHECK(st.link == MP_LINK_REJECTED && st.note[0] != 0);
+    host_flag = 0, host_port = 0;
+
+    snprintf(server, sizeof server, "127.0.0.1:%u", port);
+    CHECK(mp_client_start());
+    mp_client_state(SENA, 0, ALL);   // concurrent state update while client_main sends MP_HELLO
+    CHECK(!strcmp(mp_client_name(), "Dana"));
+    CHECK(view_until(&v, up));
+    mp_client_status(&st);
+    CHECK(st.link == MP_LINK_UP && st.online_n == 3 && !st.party.n && !st.note[0]);
+    MpPose lobby = {.map = 17, .chr = SENA};
+    MpOut resident = {0};
+    mp_pose_put(&resident, &lobby), send_out(a, MP_POSE, &resident);
+    mp_client_pose(&lobby);
+    CHECK(view_until(&v, sees_alice) && v.peers[0].pose.map == 17);
+    lobby.map = 18;
+    mp_client_pose(&lobby);
+    mp_client_view(&v);
+    CHECK(no_peers(&v));
+    named(a, MP_INVITE, "Dana");
+    CHECK(view_until(&v, invited));
+    mp_client_send_name(MP_INVITED, "Alice");
+    CHECK(expect(a, MP_REFUSED) && rn == strlen("Dana declined your invitation") && !memcmp(rbuf, "Dana declined your invitation", rn));
+    CHECK(view_until(&v, invite_gone));
+    named(a, MP_INVITE, "Dana");
+    CHECK(view_until(&v, invited));
+    mp_client_state(SENA, 1, ALL);
+    mp_client_send_name(MP_ACCEPT, "Alice");
+    CHECK(view_until(&v, busy_invite));
+    mp_client_status(&st);
+    CHECK(st.note_ns > 0 && st.note_ns <= plat_now_ns());
+    mp_client_state(SENA, 0, ALL);
+    mp_client_send_name(MP_ACCEPT, "Alice");
+    mp_client_send_name(MP_ACCEPT, "Alice");   // a double click shares the first answer
+    CHECK(view_until(&v, partied));
+    CHECK(view_until(&v, sees_alice) && v.peers[0].pose.map == 17);
+    CHECK(received_pose(a, "Dana", &lobby) && lobby.map == 18);
+    lobby = (MpPose){.map = 17, .event = "movie", .event_held = 4};
+    for (lobby.event_id = 10001; lobby.event_id <= 10002; lobby.event_id++) {
+        resident = (MpOut){0};
+        mp_pose_put(&resident, &lobby), send_out(a, MP_POSE, &resident);
+    }
+    lobby = (MpPose){0};
+    resident = (MpOut){0};
+    mp_pose_put(&resident, &lobby), send_out(a, MP_POSE, &resident);
+    CHECK(view_until(&v, got_story_skips));
+    MpPose me = {.map = 9, .pos = {4, 5, 6}, .yaw = 1, .chr = SENA};
+    MpOut o = {0};
+    mp_pose_put(&o, &me), send_out(a, MP_POSE, &o);   // Alice moves to map 9 first
+    mp_client_pose(&me);
+    MpPose received;
+    CHECK(received_pose(a, "Dana", &received) == MP_PEER && received.map == me.map);
+    // Alternate tiny movements and stops. Each must arrive before another game sample is submitted.
+    uint64_t started = plat_now_ns(), last_move = started;
+    for (int index = 0; index < 12; index++) {
+        mp_client_stage_pose(&me);
+        if (index % 4 == 0) me.pos[0] += 0.001f;
+        if (index % 4 == 2) me.yaw += 0.001f;
+        me.sample_ms = 100 + index;
+        last_move = plat_now_ns();
+        mp_client_finish_pose(&me);
+        CHECK(received_pose(a, "Dana", &received) && received.sample_ms == me.sample_ms &&
+              received.pos[0] == me.pos[0] && received.yaw == me.yaw);
+    }
+    CHECK(plat_now_ns() - started < 250000000ull);
+
+    // A pending idle heartbeat can send while the next frame is staged. Its body must remain the finished frame.
+    me.sample_ms++;
+    mp_client_pose(&me);
+    MpPose next = me;
+    next.sample_ms++, next.pos[2]++;
+    mp_client_stage_pose(&next);
+    CHECK(received_pose(a, "Dana", &received) && received.sample_ms == me.sample_ms && received.pos[2] == me.pos[2]);
+    CHECK(plat_now_ns() - last_move >= 100000000ull);
+    mp_client_finish_pose(NULL);
+    CHECK(received_pose(a, "Dana", &received) && received.sample_ms == next.sample_ms && received.pos[2] == next.pos[2]);
+
+    // Damage and support can publish immediately during native simulation. Its final motion must retain both.
+    next.foes_n = next.mates_n = 1;
+    next.foes[0] = (MpFoe){.type = 42, .hp = 100, .max_hp = 100};
+    next.foes[0].st_n = MP_NATIVE_STATUS_SLOTS;
+    for (int index = 0; index < MP_NATIVE_STATUS_SLOTS; index++) next.foes[0].st[index] = (MpEffect){.row = (uint8_t)(index + 1), .rem_q = 87};
+    next.mates[0] = (MpMate){.slot = SENA, .hp = 61, .mot_flags = 2};
+    next.flags = MP_POSE_BATTLE;
+    mp_client_stage_pose(&next);
+    MpFoe hit = next.foes[0];
+    hit.hp = 70, hit.dealt = 30;
+    hit.react_seq = 1, hit.react_ev = hit.react = 4, hit.react_applier = SENA, hit.react_rem_q = 720, hit.react_max_q = 900;
+    mp_client_foe_hit(next.map, 0, &hit);
+    CHECK(received_pose(a, "Dana", &received) && received.sample_ms == next.sample_ms && received.foes[0].hp == 70 && received.foes[0].dealt == 30 &&
+          received.foes[0].st_n == MP_NATIVE_STATUS_SLOTS && received.foes[0].st[MP_NATIVE_STATUS_SLOTS - 1].rem_q == 87);
+    CHECK(received.foes[0].react == 4 && received.foes[0].react_seq == 1 && received.foes[0].react_applier == SENA && received.foes[0].react_rem_q == 720);
+    MpBattleAction ability = {.seq = 31, .kind = 1, .slot = 2, .fusion = 6, .target = MP_ACTION_ALLY | MIO};
+    mp_client_commit_action(next.map, SENA, 0, &ability, 0);
+    ability.seq++;
+    mp_client_commit_action(next.map, SENA, 0, &ability, 0);
+    CHECK(received_pose(a, "Dana", &received) && received.mates[0].action.seq == 31 && received.mates[0].action.target == (MP_ACTION_ALLY | MIO));
+    CHECK(received_pose(a, "Dana", &received) && !memcmp(&received.mates[0].action, &ability, sizeof ability));
+    // A commit can be the first packet for a new Ouroboros form and must invalidate the previous body's motion.
+    MpPose linked = received;
+    linked.fused = 1u << SENA;
+    mp_client_stage_pose(&linked);
+    mp_client_commit_action(linked.map, SENA, 0, &ability, 0);
+    ability.seq++;
+    mp_client_commit_action(linked.map, SENA, 0, &ability, 1);
+    CHECK(received_pose(a, "Dana", &received) && received.fused == linked.fused && received.mates[0].action.seq == ability.seq);
+    uint32_t prior_form = received.baseline;
+    linked.fused_forms = 1u << (SENA / 2);
+    mp_client_stage_pose(&linked);
+    mp_client_commit_action(linked.map, SENA, 0, &ability, 2);
+    CHECK(received_pose(a, "Dana", &received) && received.fused_forms == linked.fused_forms && received.baseline != prior_form);
+    mp_client_support(next.map, grant_support);
+    CHECK(received_pose(a, "Dana", &received) && received.healed[MIO] == 23 && received.foes[0].hp == 70);
+    next.sample_ms++;
+    next.pos[1] = 9, next.flags = MP_POSE_DRAWN;
+    next.mates[0].mot_hash = 88, next.mates[0].mot_flags = 1, next.mates[0].hp = 0;
+    next.foes[0].yaw = 1, next.foes[0].move_speed_q = 7;
+    mp_client_finish_pose(&next);
+    CHECK(received_pose(a, "Dana", &received) && received.sample_ms == next.sample_ms && received.pos[1] == 9 &&
+          received.flags == (MP_POSE_BATTLE | MP_POSE_DRAWN) && received.healed[MIO] == 23 && received.cleanse_seq[MIO] == 4 &&
+          received.mates[0].mot_hash == 88 && received.mates[0].mot_flags == 3 && received.mates[0].hp == 61 &&
+          received.foes[0].yaw == 1 && received.foes[0].move_speed_q == 7 && received.foes[0].hp == 70 && received.foes[0].dealt == 30);
+    // Continue sampling stationary fighters, including the frozen phase on entry into hitstop.
+    MpPose stationary = received;
+    for (int sample = 0; sample < 3; sample++) {
+        started = plat_now_ns();
+        stationary.sample_ms += 33;
+        if (sample == 1) stationary.mates[0].mot_time_q++;
+        mp_client_pose(&stationary);
+        CHECK(received_pose(a, "Dana", &received) && received.sample_ms == stationary.sample_ms && received.mates[0].mot_time_q == stationary.mates[0].mot_time_q);
+        CHECK(plat_now_ns() - started < 200000000ull);
+    }
+    // A joining player advertises its native phase without setting the starter's offer flag.
+    uint32_t field_baseline = received.baseline;
+    stationary.chain_session = 16;
+    stationary.chain_phase = 2;
+    stationary.sample_ms++;
+    mp_client_pose(&stationary);
+    CHECK(received_pose(a, "Dana", &received) && received.chain_phase == 2 && received.baseline != field_baseline);
+    uint32_t scene_baseline = received.baseline;
+    stationary.chain_phase = 204;
+    stationary.sample_ms++;
+    mp_client_pose(&stationary);
+    CHECK(received_pose(a, "Dana", &received) && received.chain_phase == 204 && received.baseline != scene_baseline);
+    next.sample_ms = stationary.sample_ms;
+    next.chain_session = 17, next.round = 2, next.picks = 0, next.chain_phase = 51;
+    mp_client_pose(&next);
+    CHECK(received_pose(a, "Dana", &received) && received.chain_session == 17);
+    MpPick order = {51, {1, 1}, 1}, old_menu = {151, {1, 1}, 1};
+    mp_client_chain_pick(16, 2, 0, &order);
+    mp_client_chain_pick(17, 1, 0, &order);
+    mp_client_chain_pick(17, 2, 1, &order);
+    mp_client_chain_pick(17, 2, 0, &old_menu);
+    mp_client_support(next.map, grant_support);
+    CHECK(received_pose(a, "Dana", &received) && !received.pick[0].buttons && !received.pick[1].buttons);
+    mp_client_chain_pick(17, 2, 0, &order);
+    CHECK(received_pose(a, "Dana", &received) && received.chain_phase == 51 && !received.picks &&
+          received.pick[0].menu == 51 && received.pick[0].cursor[0] == 1 && received.pick[0].buttons == 1 && received.chain_cur[0] == 1);
+    next.chain_phase = 54, next.picks = 1;
+    mp_client_pose(&next);
+    CHECK(received_pose(a, "Dana", &received) && received.chain_phase == 54);
+    MpPick art = {.menu = 54, .cursor = {SENA, 2}, .art = 3};
+    mp_client_chain_pick(17, 2, 1, &art);
+    CHECK(received_pose(a, "Dana", &received) && received.pick[1].art == 3 && received.pick[1].cursor[0] == SENA);
+    MpPose other = me;
+    other.chain_session = 17, other.round = 2, other.picks = 2, other.chain_phase = 105;
+    full_pose(a, &other);
+    CHECK(view_until(&v, alice_scoring));
+    strcpy(next.picker, "Alice");
+    next.picks = 2, next.chain_phase = 105;
+    mp_client_pose(&next);
+    CHECK(received_pose(a, "Dana", &received) && !received.chain_scored);
+    mp_client_chain_grade(17, 2, 2, 130);
+    mp_client_support(next.map, grant_support);
+    CHECK(received_pose(a, "Dana", &received) && !received.chain_scored);
+    strcpy(next.picker, "dana");
+    mp_client_pose(&next);
+    CHECK(received_pose(a, "Dana", &received) && mp_name_eq(received.picker, next.picker));
+    mp_client_chain_grade(16, 2, 2, 130);
+    mp_client_chain_grade(17, 1, 2, 130);
+    mp_client_chain_grade(17, 2, 1, 130);
+    mp_client_support(next.map, grant_support);
+    CHECK(received_pose(a, "Dana", &received) && !received.chain_scored);
+    mp_client_chain_grade(17, 2, 2, 130);
+    CHECK(received_pose(a, "Dana", &received) && received.chain_scored == 2 && received.chain_score == 130);
+    next.picks = 2, next.chain_phase = 107;
+    mp_client_pose(&next);
+    CHECK(received_pose(a, "Dana", &received) && !received.chain_finisher_ready && received.chain_scored == 2 && received.chain_score == 130);
+    CHECK(mp_client_chain_finisher(16, 2, 2) && !mp_client_chain_finisher(17, 2, 2));
+    CHECK(received_pose(a, "Dana", &received) && received.chain_finisher_ready == 2);
+    other.chain_finisher_ready = 2, other.chain_phase = 107;
+    full_pose(a, &other);
+    CHECK(view_until(&v, alice_ready) && mp_client_chain_finisher(17, 2, 2));
+    next.round = 3, next.picks = 0, next.chain_phase = 51;
+    next.chain_outcome = (MpChainOutcome){.round = 2, .pick = 2, .status = 2, .tp = 203, .gain = 65, .ratio = 150, .data = {[4] = 3}};
+    next.chain_reactivation.round = 2; // an empty draw is also final
+    mp_client_pose(&next);
+    CHECK(received_pose(a, "Dana", &received) && received.round == 3 && received.chain_outcome.round == 2 && received.chain_outcome.pick == 2 &&
+          received.chain_outcome.tp == 203 && received.chain_outcome.gain == 65 && received.chain_outcome.ratio == 150 && received.chain_reactivation.round == 2);
+    mp_client_status(&st);
+    CHECK(!st.note[0]);
+    me.pos[0] = 4;
+    for (int i = 0; i < 10; i++) {   // rapid poses + concurrent views must never drop fresh peers via timestamp underflow
+        send_out(a, MP_POSE, &o);
+        mp_client_view(&v);
+    }
+    CHECK(view_until(&v, sees_alice) && v.peers[0].pose.pos[2] == 6);
+    MpLoot loot = {.map = 9, .item = 2001, .count = 1, .appearance = 2, .pos = {7, 1, -3}, .launch = {0.5f}};
+    CHECK(mp_client_loot_send(MP_LOOT_SPAWN, &loot) && expect(a, MP_LOOT_SPAWN));
+    MpIn loot_in = {rbuf, rbuf + rn, 0};
+    MpLoot orb;
+    CHECK(mp_loot_get(&orb, MP_LOOT_SPAWN, &loot_in) && orb.key && orb.item == 2001 && orb.pos[2] == -3 && orb.launch[0] == 0.5f);
+    CHECK(next_loot(&loot) == MP_LOOT_SPAWN && loot.key == orb.key && loot.appearance == 2);
+    orb.count = 2; // the native collector rolled one bonus unit
+    o = (MpOut){0};
+    mp_loot_put(&o, MP_LOOT_TAKE, &orb);
+    CHECK(send_out(a, MP_LOOT_TAKE, &o) && expect(a, MP_LOOT_TAKE));
+    CHECK(next_loot(&loot) == MP_LOOT_TAKE && loot.key == orb.key && loot.item == orb.item && loot.count == 2);
+    CHECK(mp_client_loot_send(MP_LOOT_TAKE, &orb)); // the other copy was picked up in the same frame
+    loot = (MpLoot){.map = 9, .flags = 1, .count = 337, .item = 31};
+    CHECK(mp_client_loot_send(MP_LOOT_SPAWN, &loot) && next_loot(&loot) == MP_LOOT_SPAWN && loot.key != orb.key);
+    CHECK(mp_client_loot_send(MP_LOOT_TAKE, &loot) && next_loot(&loot) == MP_LOOT_TAKE && loot.flags == 1 && loot.count == 337);
+    loot = (MpLoot){.map = 9, .count = 1, .item = 2031};
+    CHECK(mp_client_loot_send(MP_LOOT_SPAWN, &loot) && next_loot(&orb) == MP_LOOT_SPAWN);
+    MpEncounter event = {.kind = MP_REMATCH, .map = 9, .id = 421, .level = -1};
+    tutorial_actions(a, &v.party);
+    o = (MpOut){0};
+    mp_encounter_put(&o, &event);
+    send_out(a, MP_REMATCH, &o);
+    event = (MpEncounter){.kind = MP_DEFEAT, .map = 9, .id = 88, .nth = 2, .home = {1, -2, 3}};
+    o = (MpOut){0};
+    mp_encounter_put(&o, &event);
+    send_out(a, MP_DEFEAT, &o);
+    me.map = 3, o = (MpOut){0}, mp_pose_put(&o, &me), send_out(a, MP_POSE, &o);
+    CHECK(view_until(&v, alice_away));   // a party member's pose comes from any map
+    CHECK(expect(a, MP_LOOT_GONE));
+    loot_in = (MpIn){rbuf, rbuf + rn, 0};
+    CHECK(mp_loot_get(&loot, MP_LOOT_GONE, &loot_in) && loot.key == orb.key);
+    MpPose return_to_field = me;
+    return_to_field.map = orb.map;
+    MpOut return_pose = {0};
+    mp_pose_put(&return_pose, &return_to_field);
+    CHECK(send_out(a, MP_POSE, &return_pose) && expect(a, MP_LOOT_SPAWN));
+    loot_in = (MpIn){rbuf, rbuf + rn, 0};
+    CHECK(mp_loot_get(&loot, MP_LOOT_SPAWN, &loot_in) && loot.key == orb.key && loot.item == orb.item);
+    CHECK(send_out(a, MP_POSE, &o) && expect(a, MP_LOOT_GONE));
+    CHECK(mp_client_loot_send(MP_LOOT_TAKE, &orb) && next_loot(&loot) == MP_LOOT_TAKE && expect(a, MP_LOOT_TAKE));
+    loot_in = (MpIn){rbuf, rbuf + rn, 0};
+    CHECK(mp_loot_get(&loot, MP_LOOT_TAKE, &loot_in) && loot.key == orb.key && loot.count == 1);
+    CHECK(mp_client_encounter_head() == MP_REMATCH && !mp_client_encounter_take(&event, 1));
+    CHECK(mp_client_encounter_take(&event, 0) && event.kind == MP_REMATCH && event.level == -1 && event.id == 421 && !strcmp(event.from, "Alice"));
+    CHECK(mp_client_encounter_take(&event, 1) && event.kind == MP_DEFEAT && event.home[1] == -2 && event.nth == 2 && event.map == 9 && event.id == 88);
+    CHECK(!mp_client_encounter_head() && !mp_client_encounter_take(&event, 0));
+    MpOut absent = {0};
+    mp_pose_put(&absent, &(MpPose){0});
+    send_out(a, MP_POSE, &absent);
+    uint64_t unloaded = plat_now_ns();
+    CHECK(view_until(&v, no_peers) && plat_now_ns() - unloaded < 1000000000ull);
+    send_out(a, MP_POSE, &o);
+    CHECK(view_until(&v, alice_away));
+    // all-zero first build from Dana must still be transmitted (builds_sent)
+    static uint8_t zero_build[MP_BUILD_DATA];
+    int dana_slot = -1;
+    for (int s = 0; s < MP_BUILDS; s++)
+        if (v.party.owner[s] == 1) { dana_slot = s; break; }
+    CHECK(dana_slot >= 0);
+    mp_client_build(dana_slot, dana_slot + 1, zero_build, 0);
+    CHECK(expect(a, MP_BUILD) && rn == MP_BUILD_HDR + MP_BUILD_DATA && rbuf[0] == dana_slot && rbuf[1] == dana_slot + 1 && rbuf[2] == 0);
+    // build delivery (Noah + crafted tail + Hero slot 6 with chr_id=28), rearm after load/restore, and cache purge when ownership changes
+    static uint8_t build[MP_BUILD_HDR + MP_BUILD_DATA], got[MP_BUILD_DATA];
+    uint8_t chr = 0;
+    build[0] = NOAH, build[1] = 1, build[2] = 99, build[MP_BUILD_HDR + MP_BUILD_BYTES] = 0x05;
+    mp_send(a, MP_BUILD, build, sizeof build);
+    CHECK(view_until(&v, build_arrived));
+    CHECK(!mp_client_build_take(NOAH, "Alice", &chr, got));
+    mp_client_build_rearm();
+    CHECK(!mp_client_build_take(NOAH, "Dana", &chr, got));
+    CHECK(mp_client_build_take(NOAH, "Alice", &chr, got) && chr == 1 && got[0] == 99 && got[MP_BUILD_BYTES] == 0x05);
+    if (v.party.owner[HERO] == 0) {
+        build[0] = HERO, build[1] = 28, build[2] = 77;
+        mp_send(a, MP_BUILD, build, sizeof build);
+        CHECK(view_until(&v, hero_build_arrived));
+    }
+    // Alice gifts NOAH to Dana: stale cached build for NOAH must be purged so rearm never re-applies Alice's build
+    mp_client_send_trade(MP_TRADE, NULL, NOAH, -1);
+    CHECK(expect(a, MP_OFFER));
+    o = (MpOut){0}, mp_put_str(&o, "Dana"), mp_put_u8(&o, NOAH), mp_put_u8(&o, -1);
+    send_out(a, MP_TRADE_OK, &o);
+    MpParty gone;
+    CHECK(party_msg(a, &gone) && gone.n == 2 && gone.owner[NOAH] == 1);
+    CHECK(view_until(&v, noah_is_danas));
+    mp_client_build_rearm();
+    CHECK(!mp_client_build_take(NOAH, "Alice", &chr, got));
+    // Alice offers trade for NOAH, then Alice loses NOAH from has: Dana's pending offer must auto-clear
+    trade(a, NOAH, -1);
+    CHECK(view_until(&v, offer_shown));
+    mp_client_send_trade(MP_OFFER, "Alice", NOAH, -1);
+    CHECK(expect(a, MP_REFUSED) && rn == strlen("Dana declined your trade") && !memcmp(rbuf, "Dana declined your trade", rn));
+    CHECK(view_until(&v, offer_gone));
+    trade(a, NOAH, -1);
+    CHECK(view_until(&v, offer_shown));
+    state_ex(a, MIO, 0, ALL & ~(1 << NOAH));
+    CHECK(party_msg(a, &gone) && gone.n == 2);
+    CHECK(view_until(&v, offer_gone));
+    state_ex(a, MIO, 0, ALL);
+    CHECK(party_msg(a, &gone) && gone.n == 2);
+    // item pickup duplication: Alice -> Dana via client queue, and Dana -> Alice via mp_client_send_item
+    o = (MpOut){0};
+    mp_put_u8(&o, MP_ITEM_BAG), mp_put_u8(&o, 2001 & 0xff), mp_put_u8(&o, 2001 >> 8);
+    mp_put_u8(&o, 3), mp_put_u8(&o, 0), mp_put_u8(&o, 0), mp_put_u8(&o, 0);
+    send_out(a, MP_ITEM, &o);
+    CHECK(view_until(&v, item_arrived));
+    // A paused recipient keeps every pickup until gameplay returns.
+    for (int batch = 0; batch < 5; batch++) {
+        for (int item = 0; item < 16; item++) {
+            o.b[1] = (uint8_t)(batch * 16 + item);
+            send_out(a, MP_ITEM, &o);
+        }
+        trade(a, NOAH, -1);
+        CHECK(view_until(&v, offer_shown));
+        mp_client_send_trade(MP_OFFER, "Alice", NOAH, -1);
+        CHECK(expect(a, MP_REFUSED) && view_until(&v, offer_gone));
+    }
+    MpItem pickup;
+    for (int item = 0; item < 80; item++)
+        CHECK(mp_client_item_take(&pickup) && pickup.item_id == ((2001 & 0xff00) + item) && pickup.count == 3);
+    CHECK(!mp_client_item_take(&pickup));
+    mp_client_send_item(MP_ITEM_GOLD, 0, 500);
+    CHECK(expect(a, MP_ITEM) && rn == 12 && !memcmp(rbuf + 1, "Dana", 4) && rbuf[5] == MP_ITEM_GOLD &&
+          (rbuf[8] | (rbuf[9] << 8)) == 500);
+    // A peer entering a field after several battles receives the entire drop list in roll order.
+    loot = (MpLoot){.map = 9, .count = 1, .item = 2031};
+    uint32_t keys[100];
+    for (int i = 0; i < 100; i++) {
+        CHECK(mp_client_loot_send(MP_LOOT_SPAWN, &loot) && next_loot(&orb) == MP_LOOT_SPAWN);
+        keys[i] = orb.key;
+    }
+    CHECK(send_out(a, MP_POSE, &return_pose) && received_loot(a, MP_LOOT_SPAWN, keys, 100));
+    mp_client_send(MP_LEAVE, NULL);
+    CHECK(received_loot(a, MP_LOOT_GONE, keys, 100) && party_msg(a, &gone) && gone.n == 0);
+    for (int i = 0; i < 100; i++) CHECK(next_loot(&loot) == MP_LOOT_GONE && loot.key == keys[i]);
+    // PEER_NS (8 s) must actually expire silent peers
+    CHECK(view_until(&v, no_peers));
+    CHECK(!mp_client_loot_send(MP_LOOT_TAKE, &orb));
+    // switching mode reconnects Dana in Future Redeemed
+    uint32_t mode_gen = mp_client_gen();
+    mp_client_mode(MP_MODE_FR);
+    CHECK(view_until(&v, dana_is_fr) && mp_client_gen() != mode_gen);
+    // runtime disconnect -> reconnect with a different name and host-stop-host lifecycle
+    uint32_t gen0 = mp_client_gen();
+    mp_client_disconnect();
+    mp_client_status(&st);
+    CHECK(st.link == 0 && mp_client_active() == 0 && mp_client_gen() != gen0);
+    // bad password gets rejected, then in-game connect with valid password recovers without restart
+    CHECK(mp_client_connect("Dana2", server, port, "wrongpw", 0));
+    for (int i = 0; i < 300; i++, plat_sleep_ms(10)) {
+        mp_client_status(&st);
+        if (st.link == MP_LINK_REJECTED) break;
+    }
+    CHECK(st.link == MP_LINK_REJECTED && st.note[0] != 0);
+    CHECK(mp_client_connect("Dana2", server, port, "pw", 0));
+    for (int i = 0; i < 300; i++, plat_sleep_ms(10)) {
+        mp_client_status(&st);
+        if (st.link == MP_LINK_UP) break;
+    }
+    CHECK(st.link == MP_LINK_UP && !strcmp(mp_client_name(), "Dana2"));
+    PlatSock joining = plat_tcp_connect("localhost", port);
+    int accepted = 0;
+    PlatSock ready = connect_as(port, "Ready", "pw", &accepted);
+    CHECK(joining != PLAT_SOCK_NONE && accepted);
+    uint32_t before_loss = mp_client_gen();
+    mp_relay_stop();
+    CHECK(mp_relay_start(port, "pw"));
+    CHECK(mp_recv(joining, &rbuf, &rcap, &rn) < 0);
+    plat_tcp_close(joining);
+    plat_tcp_close(ready);
+    for (int i = 0; i < 700; i++, plat_sleep_ms(10)) {
+        mp_client_status(&st);
+        if (mp_client_gen() != before_loss && st.link == MP_LINK_UP && st.online_n == 1) break;
+    }
+    CHECK(mp_client_gen() != before_loss && st.link == MP_LINK_UP && st.online_n == 1 && !strcmp(st.name, "Dana2"));
+    mp_client_disconnect();
+}
+
+static void relay(void) {
+    uint16_t port = 41000;
+    while (port < 41100 && !mp_relay_start(port, "pw")) port++;
+    CHECK(port < 41100);
+    datagrams(port);
+    delayed_correction(port);
+    int ok;
+    PlatSock a = connect_as(port, "Alice", "pw", &ok);
+    CHECK(ok);
+    PlatSock x = connect_as(port, "ALICE", "pw", &ok);
+    CHECK(!ok);   // the name is taken
+    plat_tcp_close(x);
+    x = connect_as(port, "Eve", "guess", &ok);
+    CHECK(!ok);   // wrong password
+    plat_tcp_close(x);
+    // control characters and leading/trailing spaces rejected in player names
+    const char *bad_names[] = {" Alice", "Alice ", "A\tB", "A\x7f"};
+    for (size_t i = 0; i < sizeof bad_names / sizeof *bad_names; i++) {
+        x = connect_as(port, bad_names[i], "pw", &ok);
+        CHECK(!ok);
+        plat_tcp_close(x);
+    }
+    x = connect_full(port, MP_MODE_BASE, 221, 0, "OldVer", "pw", &ok);
+    CHECK(!ok);   // non-3.0.0 game version rejected
+    plat_tcp_close(x);
+    PlatSock dlc = connect_full(port, MP_MODE_BASE, MP_GAME_VERSION, 0xf, "DlcUser", "pw", &ok);
+    CHECK(ok);
+    named(a, MP_INVITE, "DlcUser");
+    CHECK(expect(a, MP_REFUSED));   // mismatched add-on packs refused
+    plat_tcp_close(dlc);
+    CHECK(expect(a, MP_ONLINE));
+    PlatSock b = connect_as(port, "Bob", "pw", &ok), c = connect_as(port, "Carol", "pw", &ok);
+    state(a, NOAH), state(b, LANZ);
+    CHECK(expect(a, MP_PING) && rn == 8);
+    CHECK(expect(b, MP_PING) && rn == 8);
+
+    named(a, MP_INVITE, "bob");
+    CHECK(expect(b, MP_INVITED) && rn == 6 && !memcmp(rbuf + 1, "Alice", 5));
+    named(b, MP_ACCEPT, "Alice");
+    MpParty p;
+    CHECK(party_msg(b, &p) && p.n == 2 && !strcmp(holders(&p), "AAAABBB"));
+    CHECK(party_msg(a, &p) && p.n == 2);
+    named(b, MP_INVITE, "Carol");
+    CHECK(expect(b, MP_REFUSED));   // only the leader invites
+
+    trade(b, MIO, SENA);   // Bob asks Alice for Mio, for Sena
+    CHECK(expect(a, MP_OFFER));
+    MpOut o = {0};
+    mp_put_str(&o, "Carol"), mp_put_u8(&o, MIO), mp_put_u8(&o, SENA);
+    send_out(a, MP_TRADE_OK, &o);
+    CHECK(expect(a, MP_REFUSED));   // nobody named Carol asked
+    // trade refused immediately when either party is in a battle
+    state_ex(a, NOAH, 1, ALL);
+    CHECK(party_msg(b, &p) && p.m[0].busy == 1);
+    trade(b, MIO, SENA);
+    CHECK(expect(b, MP_REFUSED));
+    state_ex(a, NOAH, 0, ALL);
+    CHECK(party_msg(b, &p) && p.m[0].busy == 0);
+    trade(b, MIO, SENA);
+    CHECK(expect(a, MP_OFFER));
+    o = (MpOut){0};
+    mp_put_str(&o, "Bob"), mp_put_u8(&o, MIO), mp_put_u8(&o, SENA);
+    send_out(a, MP_TRADE_OK, &o);
+    CHECK(party_msg(a, &p) && !strcmp(holders(&p), "ABAABAB"));
+    static uint8_t build[MP_BUILD_HDR + MP_BUILD_DATA];   // a member's build of a character they hold goes to the others; of another's, nowhere
+    build[0] = MIO, build[1] = 2, build[2] = 41, mp_send(a, MP_BUILD, build, sizeof build);
+    build[0] = NOAH, build[1] = 1, build[2] = 42, mp_send(a, MP_BUILD, build, sizeof build);
+    CHECK(expect(b, MP_BUILD) && rn == sizeof build && rbuf[0] == NOAH && rbuf[1] == 1 && rbuf[2] == 42);
+    build[0] = HERO, build[1] = 28, build[2] = 55, mp_send(b, MP_BUILD, build, sizeof build);
+    CHECK(expect(a, MP_BUILD) && rn == sizeof build && rbuf[0] == HERO && rbuf[1] == 28 && rbuf[2] == 55);
+    // WAN HOL isolation: stalled peer on same map never blocks active party peers' poses or item broadcasts
+    PlatSock stalled = connect_as(port, "LagPeer", "pw", &ok);
+    CHECK(ok);
+    MpPose sp = {.map = 5, .pos = {1, 2, 3}, .chr = NOAH};
+    o = (MpOut){0}, mp_pose_put(&o, &sp);
+    send_out(stalled, MP_POSE, &o);
+    send_out(a, MP_POSE, &o);
+    send_out(b, MP_POSE, &o);
+    uint64_t hol_t0 = plat_now_ns();
+    for (int k = 0; k < 80; k++) {
+        sp.pos[0] = (float)k;
+        o = (MpOut){0}, mp_pose_put(&o, &sp);
+        send_out(a, MP_POSE, &o);
+    }
+    o = (MpOut){0};
+    mp_put_u8(&o, MP_ITEM_FR_CYL), mp_put_u8(&o, 0), mp_put_u8(&o, 0), mp_put_u8(&o, 2), mp_put_u8(&o, 0), mp_put_u8(&o, 0), mp_put_u8(&o, 0);
+    send_out(a, MP_ITEM, &o);
+    CHECK(expect(b, MP_ITEM) && (plat_now_ns() - hol_t0) < 1000000000ull);
+    plat_tcp_close(stalled);
+    named(a, MP_INVITE, "Carol");
+    CHECK(expect(c, MP_INVITED));
+    named(c, MP_ACCEPT, "Alice");
+    CHECK(party_msg(c, &p) && p.n == 3);
+    CHECK(party_msg(a, &p) && p.n == 3);
+
+    plat_tcp_close(b);   // Bob drops: his characters go to the others at once
+    CHECK(party_msg(a, &p) && p.n == 2 && p.owner[MIO] >= 0 && p.owner[LANZ] >= 0 && mp_party_find(&p, "Bob") < 0);
+    mp_send(c, MP_LEAVE, NULL, 0);
+    CHECK(party_msg(a, &p) && p.n == 0);   // a party of one ends
+
+    // stale outgoing invite cleared when inviter joins another party (non-leader) or when 2-player party ends
+    PlatSock d = connect_as(port, "Temp", "pw", &ok);
+    CHECK(ok);
+    named(d, MP_INVITE, "Carol");
+    CHECK(expect(c, MP_INVITED));
+    named(a, MP_INVITE, "Temp");
+    CHECK(expect(d, MP_INVITED));
+    named(d, MP_ACCEPT, "Alice");
+    CHECK(party_msg(d, &p) && p.n == 2);
+    CHECK(party_msg(a, &p) && p.n == 2);
+    CHECK(expect(c, MP_INVITED) && rn == 1 && !rbuf[0]);
+    named(c, MP_ACCEPT, "Temp");
+    CHECK(expect(c, MP_REFUSED));
+    // malformed MP_LEAVE with extra trailing byte must be ignored
+    uint8_t junk = 1;
+    mp_send(d, MP_LEAVE, &junk, 1);
+    // leader Alice invites Carol, then Temp leaves (2-player party dissolves): Alice's stale invite cleared
+    named(a, MP_INVITE, "Carol");
+    CHECK(expect(c, MP_INVITED));
+    mp_send(d, MP_LEAVE, NULL, 0);
+    CHECK(party_msg(a, &p) && p.n == 0);
+    CHECK(expect(c, MP_INVITED) && rn == 1 && !rbuf[0]);
+    named(c, MP_ACCEPT, "Alice");
+    CHECK(expect(c, MP_REFUSED));
+    plat_tcp_close(d);
+    CHECK(expect(c, MP_ONLINE));
+
+    // stale invite cleared when inviter disconnects (prevents name-reuse hijack)
+    d = connect_as(port, "Temp", "pw", &ok);
+    CHECK(ok);
+    named(d, MP_INVITE, "Carol");
+    CHECK(expect(c, MP_INVITED));
+    plat_tcp_close(d);
+    CHECK(expect(c, MP_ONLINE));   // wait until relay processes Temp's disconnect
+    d = connect_as(port, "Temp", "pw", &ok);
+    CHECK(ok);
+    named(c, MP_ACCEPT, "Temp");
+    CHECK(expect(c, MP_REFUSED));
+    plat_tcp_close(d);
+    CHECK(expect(c, MP_ONLINE));
+
+    // pose with map == 0 updates stored map so player stops receiving poses from old map
+    MpPose here = {.map = 7, .pos = {1, 2, 3}, .chr = NOAH};   // poses go to the same mode & map only
+    MpOut carol_pose = {0};
+    mp_pose_put(&carol_pose, &here), send_out(c, MP_POSE, &carol_pose);
+    named(c, MP_INVITE, "nobody");
+    CHECK(expect(c, MP_REFUSED));
+    PlatSock fr = connect_mode(port, MP_MODE_FR, "Matthew", "pw", &ok);
+    CHECK(ok);
+    o = (MpOut){0}, mp_pose_put(&o, &here), send_out(fr, MP_POSE, &o);   // FR pose on same map 7 must not reach Base client c
+    here.map = 8, o = (MpOut){0}, mp_pose_put(&o, &here), send_out(a, MP_POSE, &o);
+    named(a, MP_INVITE, "nobody");
+    CHECK(expect(a, MP_REFUSED));
+    here.map = 7, o = (MpOut){0}, mp_pose_put(&o, &here), send_out(a, MP_POSE, &o);
+    // Alice must see stationary Carol on entry, before Carol publishes another sample.
+    named(a, MP_INVITE, "nobody");
+    int snapshot = 0, type;
+    while ((type = mp_recv(a, &rbuf, &rcap, &rn)) > 0 && type != MP_REFUSED) {
+        if (type == MP_PEER && rn == 6 + carol_pose.n && rbuf[0] == 5 && !memcmp(rbuf + 1, "Carol", 5) &&
+            !memcmp(rbuf + 6, carol_pose.b, carol_pose.n)) snapshot = 1;
+    }
+    CHECK(type == MP_REFUSED && snapshot);
+    CHECK(expect(c, MP_PEER) && rbuf[0] == 5 && !memcmp(rbuf + 1, "Alice", 5) && rbuf[6] == 7);
+    here.map = 8, o = (MpOut){0}, mp_pose_put(&o, &here), send_out(a, MP_POSE, &o);
+    CHECK(expect(c, MP_PEER) && rbuf[0] == 5 && !memcmp(rbuf + 1, "Alice", 5) && rbuf[6] == 0);
+    plat_tcp_close(fr);
+    CHECK(expect(c, MP_ONLINE));
+    // leave map 7 (map == 0): sync c's reader thread before a sends pose so test never races on lock order
+    MpPose zero_map = {.map = 0};
+    o = (MpOut){0}, mp_pose_put(&o, &zero_map), send_out(c, MP_POSE, &o);
+    named(c, MP_INVITE, "nobody");
+    CHECK(expect(c, MP_REFUSED));
+    here.map = 7, o = (MpOut){0}, mp_pose_put(&o, &here), send_out(a, MP_POSE, &o);
+    named(a, MP_INVITE, "Carol");   // sent after the pose: if pose reached c it would arrive before MP_INVITED
+    CHECK(mp_recv(c, &rbuf, &rcap, &rn) == MP_INVITED);
+
+    client(port, a);
+    plat_tcp_close(a);
+    plat_tcp_close(c);
+    mp_relay_stop();
+}
+
+int main(void) {
+    party();
+    wire();
+    motion_wire();
+    pending_motion_wire();
+    motion_clock();
+    motion();
+    mmo();
+    relay();
+    printf(fails ? "mp_check: %d failed\n" : "mp_check: ok\n", fails);
+    return fails != 0;
+}
