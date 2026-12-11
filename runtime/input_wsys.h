@@ -7,8 +7,10 @@
 int ikb_foreground(void);                     // the game window is in front: keys count
 int ikb_down(int key);                        // key id (input_map.h KEY_*) held, mouse buttons included
 int ikb_escape(void);                         // Esc held (no key id: it belongs to the menu)
-int ikb_captured(void);                       // the cursor is captured for the mouse camera
+int ikb_captured(void);                       // the cursor is captured for the mouse camera (world drag)
+int ikb_world_mouse_mask(void);               // bit 0: LMB held in 3D world, bit 1: RMB held in 3D world
 void ikb_mouse_take(int32_t *dx, int32_t *dy);   // raw mouse motion since the last call, in counts
+float ikb_wheel_take(void);                   // world camera wheel notches, including partial notches
 void ikb_cursor_update(void);                 // what input_cursor_allowed says may have changed
 void ikb_menu_closed(void);                   // the menu closed: a capture that Esc gave up comes back
 

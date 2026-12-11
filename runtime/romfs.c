@@ -742,8 +742,18 @@ uint32_t romfs_mount(const char *name) {
         return FS_R_INVALID;
     plat_mutex_lock(&lock);
     if (*mount_name && strcmp(name, mount_name)) rt_fatal("second RomFS mount %s (%s is mounted)", name, mount_name);
+    int first = !*mount_name;
     strcpy(mount_name, name);
     plat_mutex_unlock(&lock);
+    if (first) {
+        char path[64];
+        snprintf(path, sizeof path, "%s:/bf3.ard", name);
+        uint64_t handle;
+        if (!romfs_open(&handle, path, FS_OPEN_READ)) {
+            prompts_load_status(handle);
+            romfs_close(handle);
+        }
+    }
     rt_log("fs mount %s: -> RomFS", name);
     return 0;
 }

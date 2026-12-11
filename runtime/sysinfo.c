@@ -53,6 +53,7 @@ static void put(Out *o, const char *fmt, ...) {
 }
 
 static void put_setting(const char *key, const char *value, int from_env, void *ctx) {
+    if (!strcmp(key, "MP_PASSWORD") && *value) value = "<redacted>";
     put(ctx, from_env ? "  XC3_%s=%s (environment)\n" : "  %s = %s\n", key, value);
 }
 

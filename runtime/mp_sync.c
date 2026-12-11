@@ -1,0 +1,1039 @@
+// Multiplayer story events, tutorials, character builds and save protection (mp_game.h).
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cfg.h"
+#include "host.h"
+#include "input.h"
+#include "input_map.h"
+#include "layout.h"
+#include "mp_game.h"
+#include "platform/platform.h"
+#include "world.h"
+
+#define BUILD_OUT_NS    250000000ull    // rate-limit outbound build scans to ~4 Hz unless roster changed
+#define JOIN_TIMEOUT_NS 5000000000ull   // max wait for a peer's event to start in our story before reverting
+
+typedef struct {
+    uint8_t ask[0x400];
+    uint8_t before[FLAGS_END - FLAGS_1BIT];
+    uint8_t played, presses, done, with_joined, join_active, join_restore, skipping;
+    struct { char name[MP_NAME]; uint32_t event; } seen[MP_SEEN];
+    char with[MP_NAME], last[MP_NAME];
+    uint16_t point, last_point, was_btn, replay_buttons;
+    uint16_t ring[MP_STORY_RING];
+    float pre_pos[3], pre_yaw;
+    uint8_t has_pre;
+    float join_pos[3], join_prev_pos[3], join_prev_yaw;
+    uint32_t join_map, join_body, last_id;
+    uint64_t wait_at, join_at, entered_at, previous_exit;
+    struct { uint32_t id; uint64_t ns; } finished[MP_STORY_RING];
+    uint8_t finishes;
+    uint32_t set;
+    int ticks, tut_fought, tut_asked;
+    uint32_t tutorial_handoff_map;
+    int tutorial_battle;
+} StoryState;
+
+typedef struct {
+    uint8_t got[MP_BUILD_DATA];
+    MpParty last;
+    int again;
+    uint64_t last_out_ns, hero_rebuild_ns;
+    char owner_name[MP_BUILDS][MP_NAME];
+} BuildsState;
+
+static StoryState story;
+static BuildsState builds;
+
+static PlatMutex story_hud_lock = PLAT_MUTEX_INIT;
+static int story_wait_hud;
+static char story_wait_event[MP_NAME];
+
+static PlatMutex build_lock = PLAT_MUTEX_INIT;
+static uint8_t own[MP_BUILDS][MP_BUILD_BYTES], own_chr[MP_BUILDS], swapped;
+static _Alignas(16) uint8_t peer_craft[MP_BUILDS][MP_CRAFT_SLOTS][MP_CRAFT_BYTES];
+static uint8_t peer_craft_mask[MP_BUILDS];
+static int own_hero, mirrored_hero;
+static uint64_t build_data;
+static int hero_swapped, hero_locked_flag;
+static int saving, rewarding, builds_out, party_out, restore_pending;
+
+static void story_hud_set(int waiting, const char *ev) {
+    plat_mutex_lock(&story_hud_lock);
+    story_wait_hud = waiting;
+    snprintf(story_wait_event, sizeof story_wait_event, "%s", waiting && ev ? ev : "");
+    plat_mutex_unlock(&story_hud_lock);
+}
+
+int mp_game_story_wait(char event_out[MP_NAME]) {
+    plat_mutex_lock(&story_hud_lock);
+    int w = story_wait_hud;
+    if (event_out) memcpy(event_out, story_wait_event, MP_NAME);
+    plat_mutex_unlock(&story_hud_lock);
+    return w;
+}
+
+// ---- tutorials
+
+static uint64_t active_lesson(uint64_t g, uint16_t *id, uint16_t *step) {
+    uint64_t manager = mp_game_system(g, SYS_TUTORIAL);
+    uint64_t lesson = manager ? world_rd64(manager + 0x38) : 0;
+    if (!lesson || !plat_mem_read(manager + 0x40, id, sizeof *id) || !plat_mem_read(lesson + 0x58, step, sizeof *step)) return 0;
+    return lesson;
+}
+
+// Match XC3's encounter by enemy type, home and ordinal. A support Art can target an ally.
+static void lesson_target(MpTutorialAction *action, const Enemy *enemy) {
+    action->enemy = enemy->type;
+    action->nth = enemy->nth;
+    memcpy(action->home, enemy->home, sizeof action->home);
+}
+
+static int lesson_enemy(Cpu *c, uint64_t g, MpTutorialAction *action, uint32_t target) {
+    Enemy enemies[ENEMY_MAX];
+    int count = mp_enemies(g, enemies, ENEMY_MAX), found = -1;
+    for (int i = 0; i < count; i++) {
+        const Enemy *e = &enemies[i];
+        if (!mp_actor_in_player_battle(mp_battle_actor(c, e->handle))) continue;
+        if (found < 0 || e->handle == target) found = i;
+        if (e->handle == target) break;
+    }
+    if (found < 0) return 0;
+    lesson_target(action, &enemies[found]);
+    return 1;
+}
+
+void mp_tutorial_action(Cpu *c) {
+    if (!mp_on) return;
+    uint32_t type = 0, handle = 0, target = 0;
+    uint64_t actor = c->x[19], report = c->x[1];
+    if (!report || !plat_mem_read(report + 8, &type, 4) || type < 10000 || type > 10003) return;
+    uint64_t battle = world_rd64(world_rd64(MOD_MAIN_BASE + BATTLE));
+    uint64_t world = battle ? world_rd64(battle + 8) : 0;
+    if (!world || !actor || !plat_mem_read(actor + 0xd0, &handle, 4) || !handle) return;
+    Cpu native = *c;
+    c = &native;
+    uint64_t g = world - 0x208;
+    MpTutorialAction action = {.type = (uint16_t)type};
+    if (!mp_in_battle_now(g) || !active_lesson(g, &action.tutorial, &action.step) ||
+        mp_leader_handle(g) != handle || mp_battle_actor(c, handle) != actor) return;
+    MpStatus status;
+    mp_client_status(&status);
+    int mine = mp_me_in(&status.party), slot = 0;
+    if (mine < 0 || status.party.n < 2) return;
+    while (slot < MP_CHARS && (status.party.owner[slot] != mine || mp_body_of(g, slot) != handle)) slot++;
+    if (slot == MP_CHARS) return;
+    uint64_t map = world_rd64(world_rd64(g + 0x1a8) + 0x4c8);
+    if (!map || !plat_mem_read(map + 0xb8, &action.map, 4) || !action.map || !plat_mem_read(actor + TARGET, &target, 4) ||
+        !lesson_enemy(c, g, &action, target)) return;
+    action.slot = (uint8_t)slot;
+    action.story = (uint16_t)rt_call(c, MOD_MAIN_BASE + FN_STORY, 1, world);
+    static const uint8_t sizes[] = {0, 1, 5, 6};
+    if (sizes[type - 10000] && !plat_mem_read(report + 12, action.payload, sizes[type - 10000])) return;
+    MpOut out = {0};
+    mp_tutorial_action_put(&out, &action);
+    mp_client_send(MP_TUTORIAL_ACTION, &out);
+}
+
+static uint16_t accepted_art_step(uint64_t lesson, uint16_t step) {
+    uint64_t steps = world_rd64(lesson + 0x38), end = world_rd64(lesson + 0x40);
+    if (!steps || end <= steps || (end - steps) / 8 > UINT16_MAX || step >= (end - steps) / 8) return step;
+    uint64_t objective = world_rd64(steps + 8u * step), methods = world_rd64(objective);
+    // This predicate accepts either a full Talent Art gauge or an Art already accepted by the battle system.
+    if (!methods || world_rd64(methods + 0x10) != MOD_MAIN_BASE + 0xe5e7d4 || world_rd64(methods + 0x58) != MOD_MAIN_BASE + 0xdb8984) return step;
+    uint64_t counter = world_rd64(objective + 0x80);
+    for (unsigned i = step + 1; counter && i < (end - steps) / 8; i++) {
+        objective = world_rd64(steps + 8u * i);
+        methods = world_rd64(objective);
+        if (!methods || world_rd64(methods + 0x10) != MOD_MAIN_BASE + 0xe5e7d4) continue;
+        if (world_rd64(objective + 0x80) == counter || world_rd64(objective + 0x88) == counter || world_rd64(objective + 0x90) == counter) return (uint16_t)i;
+        break;
+    }
+    return step;
+}
+
+int mp_tutorial_handoff(uint32_t map) {
+    return map && map == story.tutorial_handoff_map;
+}
+
+static void lesson_receive(Cpu *c, uint64_t g, const MpPose *me, int staged) {
+    int battle = (me->flags & MP_POSE_BATTLE) != 0;
+    if (!battle && story.tutorial_battle) mp_client_tutorial_take(NULL, 0, 0, 0, 0, NULL, 0);
+    story.tutorial_battle = battle;
+    if (battle || story.tutorial_handoff_map != me->map) story.tutorial_handoff_map = 0;
+    if (!mp_client_tutorial_pending()) return;
+    uint16_t id = 0, step = 0;
+    uint64_t lesson = active_lesson(g, &id, &step);
+    if (!battle) {
+        if (staged || story.played) story.tutorial_handoff_map = me->map;
+        if (!lesson && !mp_tutorial_handoff(me->map)) mp_client_tutorial_take(NULL, 0, 0, 0, 0, NULL, 0);
+        return;
+    }
+    if (!lesson) return;
+    uint16_t point = (uint16_t)rt_call(c, MOD_MAIN_BASE + FN_STORY, 1, g + 0x208);
+    uint16_t accepted = accepted_art_step(lesson, step);
+    Enemy enemies[ENEMY_MAX];
+    int count = mp_enemies(g, enemies, ENEMY_MAX);
+    for (int i = 0; i < count; i++) {
+        if (!mp_actor_in_player_battle(mp_battle_actor(c, enemies[i].handle))) continue;
+        MpTutorialAction target = {0}, action;
+        lesson_target(&target, &enemies[i]);
+        while (mp_client_tutorial_take(&action, me->map, point, id, step, &target, accepted)) {
+            // Only the local lesson hears the report. The native battle never executes the hit a second time.
+            struct { uint64_t vtable; uint32_t type; uint8_t payload[12]; } report = {
+                .vtable = world_rd64(MOD_MAIN_BASE + 0x1b4c9c0) + 0x10, .type = action.type
+            };
+            memcpy(report.payload, action.payload, sizeof action.payload);
+            rt_call(c, world_rd64(world_rd64(lesson) + 0x18), 2, lesson, (uint64_t)(uintptr_t)&report);
+        }
+    }
+}
+
+void mp_tutorials_tick(Cpu *c, uint64_t g, const MpPose *me, int staged) {
+    lesson_receive(c, g, me, staged);
+    const char *test = cfg_get("XC3_MP_TUTORIAL");
+    if (!test || story.tut_asked || !(me->flags & MP_POSE_BATTLE) || ++story.tut_fought < 600) return;
+    uint64_t arg = (uint64_t)(uintptr_t)rt_patch_page() + ARGS, world = g + 0x208;
+    memcpy((void *)(uintptr_t)arg, &world, 8);
+    uint64_t manager = rt_call(c, MOD_MAIN_BASE + FN_TUTORIALS, 1, arg);
+    if (!manager) return;
+    uint32_t id[4] = {(uint32_t)atoi(test)};
+    memcpy((void *)(uintptr_t)arg, id, sizeof id);
+    rt_call(c, MOD_MAIN_BASE + FN_TUTORIAL, 4, manager, arg, arg + 8, (uint64_t)1);
+    story.tut_asked = 1;
+    rt_log("mp: asked for tutorial %u", id[0]);
+}
+
+// ---- shared story events
+
+static void story_press(uint16_t buttons) {
+    if (buttons) story.ring[story.presses++ % MP_STORY_RING] = buttons;
+}
+
+// main+d67b00 tests this task type before starting an Event Theater replay.
+static int event_theater(Cpu *c, uint64_t g) {
+    uint8_t initialized = 0;
+    uint32_t type = 0;
+    if (!plat_mem_read(world_rd64(MOD_MAIN_BASE + 0x1b64a90), &initialized, 1) || !(initialized & 1)) return 0;
+    uint64_t tasks = mp_game_system(g, 0x1b517e8);
+    return tasks && plat_mem_read(world_rd64(MOD_MAIN_BASE + 0x1b64a98), &type, sizeof type) &&
+           (rt_call(c, MOD_MAIN_BASE + 0xd22464, 3, tasks, (uint64_t)type, (uint64_t)1) & 1);
+}
+
+void mp_story_cancel_join(void) {
+    if (story.join_active) {
+        story.join_active = 0;
+        story.with[0] = 0;
+    }
+}
+
+void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_on, uint64_t *take_buttons) {
+    uint64_t now_ns = plat_now_ns();
+    const char *test = cfg_get("XC3_MP_EVENT"), *play = ++story.ticks == 900 ? test : NULL;
+    uint64_t arg = (uint64_t)(uintptr_t)rt_patch_page() + ARGS, world = g + 0x208;
+    memcpy((void *)(uintptr_t)arg, &world, 8);
+    uint64_t events = rt_call(c, MOD_MAIN_BASE + FN_EVENTS, 1, arg);
+    uint64_t end = events ? world_rd64(events + 0xb48 + 0x60) : 0;
+    uint16_t now = (uint16_t)rt_call(c, MOD_MAIN_BASE + FN_STORY, 1, world);
+    uint32_t ev_id = world_event();
+    if (ev_id && event_theater(c, g)) {
+        me->flags |= MP_POSE_PAUSED;
+        ev_id = 0;
+    }
+    int playing = ev_id != 0, mine = mp_me_in(&v->party);
+    int field = !playing && !(me->flags & (MP_POSE_BATTLE | MP_POSE_PAUSED));
+    int new_event = playing && (!story.played || ev_id != story.last_id);
+    if (story.played && story.last_id != ev_id) {
+        unsigned slot = story.finishes++ % MP_STORY_RING;
+        story.finished[slot].id = story.last_id;
+        story.finished[slot].ns = now_ns;
+    }
+    me->event_id = ev_id;
+    if (!playing) {
+        story.point = now;
+        if (!(me->flags & MP_POSE_PAUSED)) {
+            memcpy(story.pre_pos, me->pos, sizeof story.pre_pos);
+            story.pre_yaw = me->yaw;
+            story.has_pre = 1;
+        }
+    } else {
+        if ((!story.has_pre && !story.played) || (new_event && story.played)) story.point = now;
+        if (story.has_pre) {
+            // Other players join at the trigger, even when the cutscene uses an off-map stage.
+            memcpy(me->pos, story.pre_pos, 12);
+            me->yaw = story.pre_yaw;
+        }
+    }
+    me->story = story.point;
+
+    uint64_t data = mp_game_system(g, SYS_DATA);
+    if (data) {
+        const uint8_t *flags = (const uint8_t *)(uintptr_t)(data + FLAGS_1BIT);
+        if (playing && !story.played) memcpy(story.before, flags, sizeof story.before);
+        if (!playing && story.played) {
+            uint32_t h = 2166136261u;
+            for (uint32_t i = 0; i < sizeof story.before; i++)
+                if (flags[i] != story.before[i]) h = (h ^ i ^ (uint32_t)flags[i] << 24) * 16777619u;
+            story.set = h;
+        }
+    }
+    story.played = (uint8_t)playing;
+    if (playing) story.set = 0;
+    me->set = story.set;
+
+    if (playing && events && end > 8 && end != world_rd64(events + 0xb48 + 0x58)) {
+        uint64_t item = world_rd64(end - 8);
+        if (item) {
+            const char *ev = (const char *)(uintptr_t)rt_call(c, MOD_MAIN_BASE + FN_EVENT_NAME, 1, item);
+            if (ev) snprintf(me->event, sizeof me->event, "%s", ev);
+        }
+    }
+    if (playing && !me->event[0]) {
+        if (!new_event && story.last[0]) snprintf(me->event, sizeof me->event, "%s", story.last);
+        else snprintf(me->event, sizeof me->event, "#%u", ev_id);
+    }
+    uint64_t held = input_held();
+    uint16_t btn = (uint16_t)(held & 0xffffu);
+    if (held & (1ull << B_SL_LEFT)) btn |= (uint16_t)(1u << B_LEFT);
+    if (held & (1ull << B_SL_UP)) btn |= (uint16_t)(1u << B_UP);
+    if (held & (1ull << B_SL_RIGHT)) btn |= (uint16_t)(1u << B_RIGHT);
+    if (held & (1ull << B_SL_DOWN)) btn |= (uint16_t)(1u << B_DOWN);
+    uint16_t edge = (uint16_t)(btn & ~story.was_btn);
+    story.was_btn = btn;
+    if (new_event) {
+        story.entered_at = now_ns;
+        story.previous_exit = 0;
+        for (int k = 0; k < MP_STORY_RING; k++)
+            if (story.finished[k].id == ev_id && story.finished[k].ns > story.previous_exit) story.previous_exit = story.finished[k].ns;
+        story.last_point = story.point;
+        story.last_id = ev_id;
+        story.presses = story.done = 0;
+        story.replay_buttons = story.skipping = 0;
+        memset(story.ring, 0, sizeof story.ring);
+    }
+    if (playing && me->event[0]) {
+        snprintf(story.last, sizeof story.last, "%s", me->event);
+        story.wait_at = 0;
+        story.join_active = 0;
+    }
+    if (!playing) story.replay_buttons = story.skipping = 0;
+
+    // Simultaneous local triggers elect the earliest party member still driving their own scene.
+    for (int member = 0; playing && !*story.with && member < mine; member++) {
+        const MpPose *peer = mp_find_party_peer(v, me->map, me->pos, member);
+        if (peer && peer->event_id == ev_id && !peer->event_follower) {
+            snprintf(story.with, sizeof story.with, "%s", v->party.m[member].name);
+        }
+    }
+
+    int wait = 0, with_here = 0, my_slot = mp_slot_of(me->chr);
+    // A starter can finish several movies while a follower is still loading the first one.
+    for (int k = 0; playing && mine >= 0 && k < MP_STORY_RING; k++) {
+        const MpStorySkip *skip = &v->skipped[k];
+        if (skip->event != ev_id || skip->map != me->map || skip->started <= story.previous_exit ||
+            mp_elapsed_ns(now_ns, skip->ns) >= 3 * EVENT_WAIT_NS) continue;
+        int starter = mp_party_find(&v->party, skip->name);
+        if (starter < 0 || (*story.with ? !mp_name_eq(story.with, skip->name) : starter >= mine && skip->ns >= story.entered_at)) continue;
+        const MpPose *peer = mp_find_party_peer(v, me->map, me->pos, starter);
+        if (peer && peer->event_id == ev_id) continue;
+        snprintf(story.with, sizeof story.with, "%s", skip->name);
+        with_here = story.with_joined = story.skipping = 1;
+        edge = 0;
+        *take_on = 1;
+        *take_buttons = btn = 1u << B_X;
+        break;
+    }
+    int can_join = field && mine >= 0 && my_slot >= 0 && v->party.owner[my_slot] == mine;
+    if (!field && !playing) mp_story_cancel_join();
+    for (int t = 0; t < MP_SEEN; t++) {
+        if (!story.seen[t].name[0]) continue;
+        int live = 0;
+        for (int k = 0; k < v->peers_n; k++) live |= mp_name_eq(story.seen[t].name, v->peers[k].name);
+        if (!live) story.seen[t].name[0] = 0;
+    }
+    for (int k = 0; k < v->peers_n; k++) {
+        const MpPose *p = &v->peers[k].pose;
+        const char *name = v->peers[k].name, *event = p->event;
+        int mate = mine >= 0 && p->map == me->map && mp_in_range(me->pos, p->pos) && mp_party_find(&v->party, name) >= 0;
+        int idx = -1, free_idx = -1;
+        for (int t = 0; t < MP_SEEN; t++) {
+            if (story.seen[t].name[0] && mp_name_eq(story.seen[t].name, name)) { idx = t; break; }
+            if (!story.seen[t].name[0] && free_idx < 0) free_idx = t;
+        }
+        if (idx < 0 && free_idx >= 0) {
+            idx = free_idx;
+            story.seen[idx].event = 0;
+        }
+        int starts = can_join && !*story.with && mate && !p->event_follower && p->event_id && p->event_id != story.last_id &&
+                     (idx < 0 || story.seen[idx].event != p->event_id);
+        if (starts && p->story != story.point) {
+            rt_log("mp: %s plays the story event %s from point %u of the story; this game is at %u and does not",
+                   name, event, p->story, story.point);
+        } else if (starts) {
+            story.join_map = me->map;
+            story.join_body = mp_body_of(g, my_slot);
+            if (!story.join_body) continue;
+            memcpy(story.join_prev_pos, me->pos, 12);
+            story.join_prev_yaw = me->yaw;
+            memcpy(story.join_pos, p->pos, 12);
+            story.join_at = now_ns;
+            story.join_active = story.join_restore = 1;
+            mp_entity_place(c, g, story.join_body, p->pos, p->yaw, 1, 1);
+            story.replay_buttons = 0;
+            story.with_joined = 0;
+            snprintf(story.with, sizeof story.with, "%s", name);
+            rt_log("mp: %s plays the story event %s from this point of the story; you are moved there, where this game's story starts it",
+                   name, event);
+        }
+        if (mate && *story.with && mp_name_eq(story.with, name)) {
+            with_here = 1;
+            if (playing && p->event_id == ev_id) {
+                edge = 0;
+                story.join_active = 0;
+                story.with_joined = 1;
+                story.skipping = (p->event_held & (1u << B_X)) != 0;
+                uint64_t held = input_guest_held();
+                if (story.replay_buttons && (held & story.replay_buttons) == story.replay_buttons) {
+                    story_press(story.replay_buttons);
+                    story.replay_buttons = 0;
+                }
+                if (!story.replay_buttons && story.done != p->presses) {
+                    uint8_t diff = (uint8_t)(p->presses - story.done);
+                    if (diff > MP_STORY_RING) story.done = (uint8_t)(p->presses - MP_STORY_RING);
+                    uint16_t next = p->press_ring[story.done % MP_STORY_RING];
+                    if (!(held & next)) {
+                        story.replay_buttons = next;
+                        story.done++;
+                    }
+                }
+                *take_on = 1;
+                *take_buttons = story.replay_buttons | (story.done == p->presses ? p->event_held : 0);
+                btn = (uint16_t)*take_buttons;
+            } else if (playing && story.skipping) {
+                // The starter can finish the hold before this client's next movie frame.
+                edge = 0;
+                *take_on = 1;
+                *take_buttons = btn = 1u << B_X;
+            } else if (!playing && story.join_active && *event && can_join && mp_body_of(g, my_slot) == story.join_body) {
+                // Keep the native Talk prompt available. A blind interact can open an unrelated camp or container.
+                if (held || (story.join_at != now_ns && mp_dist2(me->pos, story.join_pos) > 0.25f)) story.join_restore = 0;
+                with_here = mp_elapsed_ns(now_ns, story.join_at) < JOIN_TIMEOUT_NS;
+            } else if (!*event && !playing) {
+                if (story.with_joined) {
+                    if (p->story != now)
+                        rt_log("mp: story point mismatch with %s: local %u, remote %u", name, now, p->story);
+                    else if (p->set != story.set)
+                        rt_log("mp: story flags differ from %s at point %u", name, now);
+                }
+                with_here = 0;
+            } else if (!playing && story.join_active) {
+                with_here = 0;
+            }
+        }
+        wait |= mate && field && story.last_id && p->event_id == story.last_id && p->story == story.last_point;
+        if (idx >= 0) {
+            snprintf(story.seen[idx].name, MP_NAME, "%s", name);
+            story.seen[idx].event = mate && (playing || can_join) ? p->event_id : 0;
+        }
+    }
+    if (*story.with && !with_here) {
+        if (story.join_active && story.join_restore && field && !held && me->map == story.join_map && mp_dist2(me->pos, story.join_pos) <= 0.25f &&
+            my_slot >= 0 && mp_body_of(g, my_slot) == story.join_body)
+            mp_entity_place(c, g, story.join_body, story.join_prev_pos, story.join_prev_yaw, 1, 1);
+        story.with[0] = 0;
+        story.with_joined = 0;
+        story.join_active = 0;
+        story.replay_buttons = story.skipping = 0;
+    }
+
+    if (wait && !story.wait_at) story.wait_at = now_ns;
+    int hud_wait = wait && mp_elapsed_ns(now_ns, story.wait_at) < EVENT_WAIT_NS;
+    if (hud_wait) {
+        *take_on = 1;
+        *take_buttons = 0;
+    } else if (!playing) {
+        story.last[0] = 0;
+        story.last_id = 0;
+        story.wait_at = 0;
+    }
+    story_hud_set(hud_wait, story.last);
+    if (playing) {
+        story_press(edge);
+        me->event_held = btn;
+        me->event_follower = *story.with != 0;
+    }
+    me->presses = story.presses;
+    memcpy(me->press_ring, story.ring, sizeof story.ring);
+    if (!play || !events || playing) return;
+    rt_call(c, MOD_MAIN_BASE + FN_ASK_NEW, 1, (uint64_t)(uintptr_t)story.ask);
+    rt_call(c, MOD_MAIN_BASE + FN_ASK_NAME, 2, (uint64_t)(uintptr_t)story.ask, (uint64_t)(uintptr_t)play);
+    rt_call(c, MOD_MAIN_BASE + FN_ASK, 2, events, (uint64_t)(uintptr_t)story.ask);
+    rt_log("mp: plays the story event %s for the test tool, from point %u of the story", play, story.point);
+}
+
+// ---- shared drops and pickups
+
+#define SHARED_LOOT_TAG 0xba771e01u
+
+// main+0xbd7e5c takes a resolved orb with a process-local map placement ID.
+typedef struct {
+    float pos[3], pad, launch[11];
+    uint32_t count, placement;
+    uint16_t item, appearance;
+    uint8_t flags;
+} DropSpec;
+
+typedef struct LocalLoot {
+    struct LocalLoot *next;
+    uint32_t key, handle, map;
+    int claimed;
+} LocalLoot;
+
+static LocalLoot *field_loot, *creating_loot;
+static uint64_t loot_reap_at;
+
+int mp_loot_publish(const void *native, uint32_t map) {
+    const DropSpec *spec = native;
+    MpLoot drop = {.map = map, .flags = spec->flags, .count = spec->count, .item = spec->item, .appearance = spec->appearance};
+    memcpy(drop.pos, spec->pos, sizeof drop.pos);
+    memcpy(drop.launch, spec->launch, sizeof drop.launch);
+    return mp_client_loot_send(MP_LOOT_SPAWN, &drop);
+}
+
+int mp_loot_pick(uint64_t object, uint32_t count) {
+    LocalLoot *loot = creating_loot;
+    if (object) {
+        // Native destruction can finish after a pickup confirmation or party change.
+        if ((*(const uint8_t *)(uintptr_t)(object + 0x108) & 4) || *(const uint32_t *)(uintptr_t)(object + 0x100) != SHARED_LOOT_TAG) return 0;
+        uint32_t handle = *(const uint32_t *)(uintptr_t)(object + 0x34);
+        loot = field_loot;
+        while (loot && loot->handle != handle) loot = loot->next;
+    }
+    if (!loot) return object != 0;
+    if (loot->key && !loot->claimed) {
+        MpLoot claim = {.key = loot->key, .count = count};
+        loot->claimed = mp_client_loot_send(MP_LOOT_TAKE, &claim);
+    }
+    return 1;
+}
+
+static void spawn_loot(Cpu *c, uint64_t world, const MpLoot *drop) {
+    DropSpec spec = {.count = drop->count, .placement = SHARED_LOOT_TAG, .item = drop->item, .appearance = drop->appearance, .flags = drop->flags & ~4u};
+    memcpy(spec.pos, drop->pos, sizeof spec.pos);
+    memcpy(spec.launch, drop->launch, sizeof spec.launch);
+    LocalLoot *loot = malloc(sizeof *loot);
+    if (!loot) {
+        mp_client_loot_send(MP_LOOT_GONE, drop);
+        return;
+    }
+    *loot = (LocalLoot){.next = field_loot, .key = drop->key, .map = drop->map};
+    field_loot = creating_loot = loot;
+    loot->handle = (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_LOOT_SPAWN, 2, world, (uint64_t)(uintptr_t)&spec);
+    creating_loot = NULL;
+    if (!loot->handle && !loot->claimed) {
+        mp_client_loot_send(MP_LOOT_GONE, drop);
+        field_loot = loot->next;
+        free(loot);
+    }
+}
+
+static int remove_loot(Cpu *c, uint64_t g, uint32_t map, LocalLoot **link) {
+    LocalLoot *loot = *link;
+    int claimed = loot->claimed;
+    if (!claimed && c && (!map || map == loot->map) && mp_alive(c, g, loot->handle)) {
+        rt_call(c, MOD_MAIN_BASE + FN_REMOVE, 2, g + 0x208, (uint64_t)loot->handle);
+        if (map) {
+            loot->key = 0;
+            return 0;
+        }
+    }
+    *link = loot->next;
+    free(loot);
+    return claimed;
+}
+
+void mp_game_item_picked(uint8_t kind, uint16_t item_id, uint32_t count) {
+    if (!mp_on || !count) return;
+    mp_client_send_item(kind, item_id, count);
+}
+
+void mp_items_tick(Cpu *c, uint64_t g, uint32_t map) {
+    MpItem it;
+    uint64_t world = g + 0x208;
+    MpLoot drop;
+    for (;;) {
+        int type = mp_client_loot_take(&drop);
+        int claimed_here = 0;
+        if (type == MP_LOOT_SPAWN) {
+            if (drop.map == map) spawn_loot(c, world, &drop);
+            continue;
+        }
+        if (type) {
+            LocalLoot **link = &field_loot;
+            while (*link && (*link)->key != drop.key) link = &(*link)->next;
+            if (*link) claimed_here = remove_loot(c, g, map, link);
+            if (type == MP_LOOT_GONE) continue;
+            it = (MpItem){.kind = drop.flags & 1 ? MP_ITEM_GOLD : MP_ITEM_BAG, .item_id = drop.item, .count = drop.count};
+            memcpy(it.from, "enemy drop", sizeof "enemy drop");
+        } else if (!mp_client_item_take(&it)) break;
+        if (it.kind == MP_ITEM_BAG) {
+            uint64_t box = rt_call(c, MOD_MAIN_BASE + FN_ITEM_BOX, 1, world);
+            if (box) {
+                rt_call(c, MOD_MAIN_BASE + FN_ADD_ITEM, 5, box, (uint64_t)it.item_id, (uint64_t)it.count, (uint64_t)1, (uint64_t)0);
+            }
+        } else if (it.kind == MP_ITEM_GOLD) {
+            rt_call(c, MOD_MAIN_BASE + FN_ADD_MONEY, 3, world, (uint64_t)it.count, (uint64_t)0);
+            if (!claimed_here) rt_call(c, MOD_MAIN_BASE + FN_GOLD_TOAST, 2, world, (uint64_t)it.count);
+        } else if (it.kind == MP_ITEM_FR_CYL) {
+            rt_call(c, MOD_MAIN_BASE + FN_ADD_FR_CYL, 2, world, (uint64_t)it.count);
+        }
+    }
+    uint64_t now = plat_now_ns();
+    if (field_loot && now >= loot_reap_at) {
+        loot_reap_at = now + 500000000ull;
+        for (LocalLoot **link = &field_loot; *link;) {
+            LocalLoot *loot = *link;
+            if (loot->map != map || (!loot->claimed && !mp_alive(c, g, loot->handle))) {
+                if (loot->key && loot->map == map) {
+                    MpLoot gone = {.key = loot->key};
+                    mp_client_loot_send(MP_LOOT_GONE, &gone);
+                }
+                remove_loot(NULL, 0, 0, link);
+            } else {
+                if (!loot->key) rt_call(c, MOD_MAIN_BASE + FN_REMOVE, 2, world, (uint64_t)loot->handle);
+                link = &loot->next;
+            }
+        }
+    }
+}
+
+// ---- character builds, Hero slot 6 identity, non-holder XP/CP & save protection
+
+static void build_move(uint8_t *rec, uint64_t data, int in) {
+    if (!in) {
+        // Never transmit raw heap cache pointers (ClassEntry +0x88, +0x90) across processes.
+        for (int k = 0; k < 64; k++) memset(rec + 0x10 + k * 0xc0 + 0x88, 0, 16);
+    }
+    for (int o = 0; o < MP_BUILD_BYTES; o += 8) {
+        if (o == 0x3010) continue;   // stats_obj vtable (MOD_MAIN_BASE)
+        uint64_t w;
+        memcpy(&w, rec + o, 8);
+        if (in) {
+            uint64_t off = w & 0xffffffffffffull;
+            if (w >> 48 == BUILD_MARK && off < DATA_SIZE) w = data + off;
+        } else if (w - data < DATA_SIZE) {
+            w = (uint64_t)BUILD_MARK << 48 | (w - data);
+        }
+        memcpy(rec + o, &w, 8);
+    }
+}
+
+static int party_roster_changed(const MpParty *a, const MpParty *b) {
+    if (a->n != b->n || a->mode != b->mode || memcmp(a->owner, b->owner, sizeof a->owner)) return 1;
+    for (int i = 0; i < a->n; i++)
+        if (!mp_name_eq(a->m[i].name, b->m[i].name)) return 1;
+    return 0;
+}
+
+static uint8_t *build_rec_ptr(uint64_t data, int chr_id) {
+    if (!data || chr_id <= 0 || chr_id > 64) return NULL;
+    return (uint8_t *)(uintptr_t)(data + BUILDS + (uint64_t)(chr_id - 1) * BUILD_STEP);
+}
+
+static int build_look_changed(const uint8_t *a, const uint8_t *b) {
+    return a[0x08] != b[0x08] || memcmp(a + 0x30f0, b + 0x30f0, 0x0e) != 0;
+}
+
+// Synthetic high serial range (0xf000..0xf01b) maps remote peers' Masha Wave 3 crafted accessories to peer_craft[].
+enum { PEER_CRAFT_SERIAL_BASE = 0xf000u };
+
+uint64_t mp_game_find_crafted(uint64_t handle_u48) {
+    uint16_t serial = (uint16_t)((handle_u48 >> 16) & 0xffffu);
+    if (serial < PEER_CRAFT_SERIAL_BASE || serial >= PEER_CRAFT_SERIAL_BASE + MP_BUILDS * 4u) return 0;
+    uint32_t off = (uint32_t)(serial - PEER_CRAFT_SERIAL_BASE);
+    uint32_t s = off / 4u, idx = off % 4u;
+    if (s >= MP_BUILDS || idx >= MP_CRAFT_SLOTS) return 0;
+    uint8_t mask = __atomic_load_n(&peer_craft_mask[s], __ATOMIC_ACQUIRE);
+    return (mask & (1u << idx)) ? (uint64_t)(uintptr_t)peer_craft[s][idx] : 0;
+}
+
+static size_t active_acc_off(Cpu *c, const uint8_t *rec) {
+    uint8_t cls = rec[0x08];
+    if (cls && (rt_call(c, MOD_MAIN_BASE + FN_CLASS_DUAL, 1, (uint64_t)cls) & 1)) cls = rec[0x09];
+    return cls >= 1 && cls <= 64 ? (size_t)(cls - 1) * 0xc0u + 0x7au : 0;
+}
+
+static void craft_pack(Cpu *c, uint64_t g, const uint8_t *rec, uint8_t out[MP_BUILD_CRAFT]) {
+    memset(out, 0, MP_BUILD_CRAFT);
+    size_t base = active_acc_off(c, rec);
+    if (!base || base + MP_CRAFT_SLOTS * 6u > MP_BUILD_BYTES) return;
+    uint64_t box = rt_call(c, MOD_MAIN_BASE + FN_ITEM_BOX, 1, g + 0x208);
+    if (!box) return;
+    uint8_t mask = 0;
+    for (int idx = 0; idx < MP_CRAFT_SLOTS; idx++) {
+        const uint8_t *h = rec + base + (size_t)idx * 6u;
+        if (h[4] != 5) continue;
+        uint32_t lo = 0;
+        uint16_t hi = 0;
+        memcpy(&lo, h, 4);
+        memcpy(&hi, h + 4, 2);
+        uint64_t h48 = (uint64_t)lo | ((uint64_t)hi << 32);
+        uint64_t cd = rt_call(c, MOD_MAIN_BASE + FN_FIND_CRAFTED, 2, box, h48);
+        if (cd && plat_mem_read(cd, out + 1 + idx * MP_CRAFT_BYTES, MP_CRAFT_BYTES))
+            mask |= (uint8_t)(1u << idx);
+    }
+    out[0] = mask;
+}
+
+static int craft_apply(Cpu *c, int slot, uint8_t *rec, const uint8_t in[MP_BUILD_CRAFT]) {
+    int changed = 0;
+    uint8_t mask = in[0] & ((1u << MP_CRAFT_SLOTS) - 1u);
+    uint8_t prev_mask = __atomic_load_n(&peer_craft_mask[slot], __ATOMIC_RELAXED);
+    if (mask != prev_mask || (mask && memcmp(peer_craft[slot], in + 1, MP_CRAFT_SLOTS * MP_CRAFT_BYTES))) {
+        memcpy(peer_craft[slot], in + 1, MP_CRAFT_SLOTS * MP_CRAFT_BYTES);
+        __atomic_store_n(&peer_craft_mask[slot], mask, __ATOMIC_RELEASE);
+        changed = 1;
+    }
+    if (!mask) return changed;
+    size_t base = active_acc_off(c, rec);
+    if (!base || base + MP_CRAFT_SLOTS * 6u > MP_BUILD_BYTES) return changed;
+    for (int idx = 0; idx < MP_CRAFT_SLOTS; idx++) {
+        if (!(mask & (1u << idx))) continue;
+        uint16_t syn = (uint16_t)(PEER_CRAFT_SERIAL_BASE + (uint32_t)slot * 4u + (uint32_t)idx);
+        memcpy(rec + base + (size_t)idx * 6u + 2u, &syn, 2);
+    }
+    return changed;
+}
+
+static int hero_is_unlocked(uint64_t data, int chr_id) {
+    if (!data || chr_id <= 6 || chr_id > 64) return 0;
+    uint64_t j = 0, p = 0, g = 0;
+    plat_mem_read(data + PC_JOINED_BITS, &j, 8);
+    plat_mem_read(data + PC_HERO_BITS, &p, 8);
+    plat_mem_read(data + PC_GUEST_BITS, &g, 8);
+    return (((j | p | g) >> (chr_id - 1)) & 1ull) != 0;
+}
+
+static void build_refresh_model(Cpu *c, uint64_t g, int slot, int chr_id) {
+    uint32_t h = mp_member_of(g, slot);
+    // FN_PC_MODEL + FN_PC_SWAP apply to PcObject (base PCs 1..6 and FR PCs 36..41), not HeroObject (7..35).
+    int is_pc = (chr_id >= 1 && chr_id <= 6) || (chr_id >= 36 && chr_id <= 41);
+    if (!h || !is_pc) return;
+    uint64_t world = g + 0x208;
+    uint64_t obj = rt_call(c, MOD_MAIN_BASE + FN_OBJ, 2, world, (uint64_t)h);
+    if (!obj) return;
+    uint32_t mh = (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_PC_MODEL, 5, world, (uint64_t)(chr_id == 1 ? 4 : 0),
+                                    (uint64_t)chr_id, (uint64_t)0, (uint64_t)1);
+    if (mh) {
+        rt_call(c, MOD_MAIN_BASE + FN_PC_SWAP, 5, obj, (uint64_t)1, (uint64_t)mh, (uint64_t)1, (uint64_t)0);
+        rt_call(c, MOD_MAIN_BASE + FN_MODEL_STATE, 3, world, (uint64_t)mh, (uint64_t)9);
+    }
+}
+
+// Enqueues XC3's native Party Rebuild Task (main+0x86f124..0x86f2dc) so old Hero teardown, model streaming, HUD
+// portraits, and SYS_PARTY registration happen asynchronously without dangling Behavior references.
+static void hero_entity_swap(Cpu *c, uint64_t g, uint64_t data, int target_chr) {
+    if (!c || !g || !data || mp_mode_fr) return;
+    uint8_t *page = (uint8_t *)rt_patch_page();
+    uint64_t world = g + 0x208;
+    memcpy(page + ARGS, &world, 8);
+    uint64_t tsys = rt_call(c, MOD_MAIN_BASE + FN_TASK_SYS, 1, (uint64_t)(uintptr_t)(page + ARGS));
+    uint64_t mgr = tsys ? rt_call(c, MOD_MAIN_BASE + FN_TASK_MGR, 1, tsys) : 0;
+    if (!mgr) return;
+    uint64_t alloc = rt_call(c, MOD_MAIN_BASE + FN_ALLOC, 1, (uint64_t)4);
+    uint64_t task = alloc ? rt_call(c, MOD_MAIN_BASE + FN_MEM_ALLOC, 5, (uint64_t)0x6d0, alloc, (uint64_t)0x10,
+                                    MOD_MAIN_BASE + STR_TASK_TAG, (uint64_t)0) : 0;
+    if (!task) return;
+    uint8_t *param = page + REBUILD_PARAM;
+    memset(param, 0, 0x1d8);
+    uint64_t neg1 = 0xffffffffull;
+    memcpy(param + 0x00, &neg1, 8);
+    uint64_t vptr = world_rd64(MOD_MAIN_BASE + VEC3_ZERO_PTR);
+    uint32_t v3[3] = {0, 0, 0};
+    if (vptr) plat_mem_read(vptr, v3, 12);
+    for (int k = 0; k < 14; k++) memcpy(param + 0x10 + k * 0x20, v3, 12);
+    uint32_t mode8 = 8;
+    memcpy(param + 0x1d0, &mode8, 4);
+    rt_call(c, MOD_MAIN_BASE + FN_REBUILD_NEW, 2, task, (uint64_t)(uintptr_t)param);
+    rt_call(c, MOD_MAIN_BASE + FN_TASK_ATTACH, 2, mgr, task);
+    rt_call(c, MOD_MAIN_BASE + FN_TASK_PREP, 1, mgr);
+    int32_t pri = 0;
+    uint64_t buckets = world_rd64(mgr + 0x50);
+    if (!buckets || !plat_mem_read(mgr + 0x70, &pri, 4) || pri < 0) return;
+    uint64_t bucket = buckets + ((uint64_t)(int64_t)pri << 5);
+    rt_call(c, MOD_MAIN_BASE + FN_LIST_APPEND, 2, task + 8, bucket);
+    uint32_t cnt = 0;
+    if (plat_mem_read(bucket + 0x10, &cnt, 4)) {
+        cnt++;
+        memcpy((void *)(uintptr_t)(bucket + 0x10), &cnt, 4);
+    }
+    uint64_t on_enq = world_rd64(world_rd64(task) + 0x18);
+    if (on_enq) rt_call(c, on_enq, 1, task);
+    builds.hero_rebuild_ns = plat_now_ns();
+    rt_log("mp: mirrored Hero slot 6 entity to chr %d (queued party rebuild)", target_chr);
+}
+
+int mp_game_hero_locked(void) { return __atomic_load_n(&hero_locked_flag, __ATOMIC_RELAXED); }
+
+static void builds_swap_locked(void) {
+    if (!build_data || !swapped) return;
+    for (int s = 0; s < MP_BUILDS; s++) {
+        if (!(swapped >> s & 1)) continue;
+        uint8_t *rec = build_rec_ptr(build_data, own_chr[s]), *mine = own[s];
+        if (!rec) continue;
+        for (int o = 0; o < MP_BUILD_BYTES; o++) {
+            uint8_t t = rec[o];
+            rec[o] = mine[o];
+            mine[o] = t;
+        }
+    }
+}
+
+// Swap only the Hero. Quests and story events can change the rest of the party while a peer holds this slot.
+static int party_hero_locked(int target) {
+    uint16_t *ids = (uint16_t *)(uintptr_t)(build_data + PC_PARTY_IDS);
+    uint64_t *count = (uint64_t *)(uintptr_t)(build_data + PC_PARTY_CNT);
+    if (*count > 16) return -1;
+    uint64_t index = 0;
+    while (index < *count && ids[index] <= 6) index++;
+    int previous = index < *count ? ids[index] : 0;
+    if (target < 0 || target == previous) return previous;
+    if (target) {
+        if (index == 16) return -1;
+        ids[index] = (uint16_t)target;
+        if (index == *count) (*count)++;
+    }
+    else {
+        memmove(ids + index, ids + index + 1, (*count - index - 1) * sizeof *ids);
+        ids[--(*count)] = 0;
+    }
+    return previous;
+}
+
+// A story command can replace or remove the mirrored Hero immediately before an autosave.
+static void check_story_hero_locked(void) {
+    if (!hero_swapped || party_out) return;
+    int current = party_hero_locked(-1);
+    if (current >= 0 && current != mirrored_hero) hero_swapped = 0;
+}
+
+int mp_own_party_has(uint64_t data, int slots) {
+    plat_mutex_lock(&build_lock);
+    if (data == build_data) check_story_hero_locked();
+    if (hero_swapped && data == build_data) {
+        int hero = party_out ? party_hero_locked(-1) : own_hero;
+        if (hero >= 0) slots = (slots & ~(1 << 6)) | ((hero != 0) << 6);
+    }
+    plat_mutex_unlock(&build_lock);
+    return slots;
+}
+
+static void party_ids_swap_locked(void) {
+    int previous = party_hero_locked(own_hero);
+    if (previous >= 0) own_hero = previous;
+}
+
+static void sync_scope_locked(void) {
+    check_story_hero_locked();
+    int want_builds = (saving > 0 || rewarding > 0) && swapped != 0;
+    int unlocked_hero = rewarding && hero_swapped && hero_is_unlocked(build_data, party_out ? own_hero : party_hero_locked(-1));
+    // During save: always restore local party IDs. During reward: keep holder's Hero in slot 6 only if unlocked here.
+    int want_party = hero_swapped && (saving > 0 || (rewarding > 0 && !unlocked_hero));
+    if (want_builds != builds_out) {
+        builds_swap_locked();
+        builds_out = want_builds;
+    }
+    if (want_party != party_out) {
+        party_ids_swap_locked();
+        party_out = want_party;
+    }
+}
+
+void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
+    int i = v->party.mode == (mp_mode_fr ? MP_MODE_FR : MP_MODE_BASE) ? mp_me_in(&v->party) : -1;
+    int hero_lock = v->party.n > 0 && v->party.mode == MP_MODE_BASE && i >= 0 && v->party.owner[6] >= 0 &&
+                    v->party.owner[6] != i;
+    __atomic_store_n(&hero_locked_flag, hero_lock, __ATOMIC_RELAXED);
+    builds.again |= party_roster_changed(&builds.last, &v->party);
+    builds.last = v->party;
+    if (i < 0 && !swapped && !hero_swapped) return;
+    uint64_t data = mp_game_system(g, SYS_DATA);
+    if (!data || (me->flags & MP_POSE_PAUSED) || mp_in_chain()) return;
+    int in_battle = (me->flags & MP_POSE_BATTLE) != 0;
+
+    int local_chr[MP_BUILDS];
+    for (int s = 0; s < MP_BUILDS; s++) local_chr[s] = mp_slot_chr(g, s);
+    uint8_t refresh_chr[MP_BUILDS] = {0};
+    uint8_t rebuild_enh[MP_BUILDS] = {0};
+    int want_hero_entity = -1;   // -1 no change, 0 remove, >6 spawn this Hero
+
+    uint64_t now = plat_now_ns();
+    int send_due = builds.again || !builds.last_out_ns || mp_elapsed_ns(now, builds.last_out_ns) >= BUILD_OUT_NS;
+    plat_mutex_lock(&build_lock);
+    if (saving || rewarding || restore_pending) {
+        plat_mutex_unlock(&build_lock);
+        return;
+    }
+    if (build_data && build_data != data) {
+        swapped = 0;
+        hero_swapped = 0;
+        builds_out = party_out = 0;
+        memset(own_chr, 0, sizeof own_chr);
+        memset(peer_craft_mask, 0, sizeof peer_craft_mask);
+        memset(builds.owner_name, 0, sizeof builds.owner_name);
+    }
+    build_data = data;
+    check_story_hero_locked();
+    // IsHeroSwapLocked (main+310c00) reads this story flag relative to the party record.
+    int story_hero_locked = (*(const uint8_t *)(uintptr_t)(data + PC_PARTY_IDS + 0xc58bc) & 4) != 0;
+    for (int s = 0; s < MP_BUILDS; s++) {
+        int holder = i < 0 ? -1 : v->party.owner[s], bit = 1 << s;
+        const char *holder_name = holder >= 0 && holder != i ? v->party.m[holder].name : "";
+        // If ownership moved away (to us, unowned, or Peer A -> Peer B), restore own[s] first.
+        if ((swapped & bit) && (!*holder_name || !mp_name_eq(builds.owner_name[s], holder_name))) {
+            uint8_t *old_rec = build_rec_ptr(data, own_chr[s]);
+            if (old_rec) {
+                if (!in_battle && build_look_changed(old_rec, own[s]) && own_chr[s] == local_chr[s])
+                    refresh_chr[s] = own_chr[s];
+                memcpy(old_rec, own[s], MP_BUILD_BYTES);
+                if (in_battle) rebuild_enh[s] = 1;
+            }
+            swapped &= (uint8_t)~bit;
+            own_chr[s] = 0;
+            __atomic_store_n(&peer_craft_mask[s], 0, __ATOMIC_RELEASE);
+            builds.owner_name[s][0] = 0;
+        }
+        if (s == 6 && hero_swapped && (!*holder_name || story_hero_locked) && !in_battle) {
+            int previous = party_hero_locked(own_hero);
+            if (previous >= 0) {
+                if (previous != own_hero) want_hero_entity = own_hero;
+                local_chr[6] = own_hero;
+                hero_swapped = 0;
+            }
+        }
+        if (holder < 0) continue;
+        if (holder == i) {
+            uint8_t *rec = build_rec_ptr(data, local_chr[s]);
+            if (send_due && rec && !in_battle) {
+                memcpy(builds.got, rec, MP_BUILD_BYTES);
+                craft_pack(c, g, rec, builds.got + MP_BUILD_BYTES);
+                build_move(builds.got, data, 0);
+                mp_client_build(s, local_chr[s], builds.got, builds.again);
+            }
+        } else {
+            uint8_t peer_chr = 0;
+            if (!mp_client_build_take(s, holder_name, &peer_chr, builds.got) || mp_slot_of(peer_chr) != s) continue;
+            uint8_t *rec = build_rec_ptr(data, peer_chr);
+            if (!rec) continue;
+            if ((swapped & bit) && own_chr[s] != peer_chr) {
+                uint8_t *prev = build_rec_ptr(data, own_chr[s]);
+                if (prev) memcpy(prev, own[s], MP_BUILD_BYTES);
+                swapped &= (uint8_t)~bit;
+                own_chr[s] = 0;
+            }
+            if (!(swapped & bit)) {
+                memcpy(own[s], rec, MP_BUILD_BYTES);
+                own_chr[s] = peer_chr;
+                swapped |= (uint8_t)bit;
+            }
+            if (!mp_name_eq(builds.owner_name[s], holder_name)) {
+                snprintf(builds.owner_name[s], MP_NAME, "%s", holder_name);
+                rt_log("mp: %s (chr %u) has %s's build", mp_char_name(v->party.mode, s), peer_chr, holder_name);
+            }
+            build_move(builds.got, data, 1);
+            int craft_chg = craft_apply(c, s, builds.got, builds.got + MP_BUILD_BYTES);
+            // Preserve local stats_obj vtable at +0x3010; copy the rest of the holder's PcRecord.
+            memcpy(builds.got + 0x3010, rec + 0x3010, 8);
+            int rec_chg = memcmp(rec, builds.got, MP_BUILD_BYTES) != 0;
+            if (rec_chg) {
+                int look = build_look_changed(rec, builds.got);
+                memcpy(rec, builds.got, MP_BUILD_BYTES);
+                if (!in_battle && look && local_chr[s] == peer_chr) refresh_chr[s] = peer_chr;
+            }
+            if (in_battle && (rec_chg || craft_chg)) rebuild_enh[s] = 1;
+        }
+    }
+    if (hero_lock && !story_hero_locked && (swapped & (1 << 6)) && !in_battle &&
+        (!builds.hero_rebuild_ns || mp_elapsed_ns(now, builds.hero_rebuild_ns) >= 1500000000ull)) {
+        int target = own_chr[6], previous = party_hero_locked(target);
+        if (previous >= 0 && previous != target) {
+            if (!hero_swapped) own_hero = previous;
+            mirrored_hero = target;
+            hero_swapped = 1;
+            want_hero_entity = target;
+        }
+    }
+    plat_mutex_unlock(&build_lock);
+    if (want_hero_entity >= 0) hero_entity_swap(c, g, data, want_hero_entity);
+    for (int s = 0; s < MP_BUILDS; s++) {
+        if (refresh_chr[s]) build_refresh_model(c, g, s, refresh_chr[s]);
+        if (rebuild_enh[s]) {
+            uint64_t st = mp_statuses(c, mp_body_of(g, s));
+            if (st) rt_call(c, MOD_MAIN_BASE + FN_REBUILD_ENH, 2, st, (uint64_t)1);
+        }
+    }
+    if (send_due && !in_battle) {
+        builds.last_out_ns = now;
+        builds.again = 0;
+    }
+}
+
+static void build_scope(int *depth, int begin) {
+    plat_mutex_lock(&build_lock);
+    if (begin) (*depth)++;
+    else if (*depth > 0) (*depth)--;
+    if (saving || rewarding || !restore_pending)
+        sync_scope_locked();
+    plat_mutex_unlock(&build_lock);
+}
+
+void mp_game_save(int begin) {
+    build_scope(&saving, begin);
+}
+
+void mp_game_reward(int begin) {
+    build_scope(&rewarding, begin);
+}
+
+void mp_builds_restore(Cpu *c, uint64_t g, int force) {
+    if (!force && !__atomic_load_n(&restore_pending, __ATOMIC_ACQUIRE)) return;
+    int rearm = 0, restore_hero_ent = -1;
+    uint64_t data = g ? mp_game_system(g, SYS_DATA) : 0;
+    plat_mutex_lock(&build_lock);
+    if (data == build_data) check_story_hero_locked();
+    if (swapped || hero_swapped) {
+        if (data && data == build_data && (saving || rewarding)) {
+            __atomic_store_n(&restore_pending, 1, __ATOMIC_RELEASE);
+        } else {
+            if (data && data == build_data) {
+                if (!builds_out) builds_swap_locked();
+                if (hero_swapped) {
+                    if (party_out) restore_hero_ent = party_hero_locked(-1);
+                    else if (party_hero_locked(own_hero) >= 0) restore_hero_ent = own_hero;
+                }
+            }
+            swapped = 0;
+            hero_swapped = 0;
+            builds_out = party_out = 0;
+            memset(own_chr, 0, sizeof own_chr);
+            memset(peer_craft_mask, 0, sizeof peer_craft_mask);
+            __atomic_store_n(&restore_pending, 0, __ATOMIC_RELEASE);
+            rearm = 1;
+        }
+    }
+    plat_mutex_unlock(&build_lock);
+    if (c && g && data && restore_hero_ent >= 0) hero_entity_swap(c, g, data, restore_hero_ent);
+    if (rearm) mp_client_build_rearm();
+}
+
+void mp_sync_reset(Cpu *c, uint64_t g) {
+    mp_client_tutorial_take(NULL, 0, 0, 0, 0, NULL, 0);
+    while (field_loot) remove_loot(c, g, 0, &field_loot);
+    __atomic_store_n(&hero_locked_flag, 0, __ATOMIC_RELAXED);
+    mp_builds_restore(c, g, 1);
+    story_hud_set(0, "");
+    memset(&story, 0, sizeof story);
+    memset(&builds, 0, sizeof builds);
+}

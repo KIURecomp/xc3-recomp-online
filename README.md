@@ -28,6 +28,7 @@ Report problems as issues, following [CONTRIBUTING.md](CONTRIBUTING.md).
 - XC3-Setup: builds the game from your own NSP files and `prod.keys`
 - In-game settings menu (F1) and performance overlay (F10)
 - Keyboard, mouse and gamepad, with Xbox or PlayStation button prompts, and MMO-style keyboard and mouse (`kbm_style`)
+- Online multiplayer (3.0.0, in progress): shared world and co-op parties for up to seven players, each in their own game, over a relay (`xc3.exe --relay` or `mp_host = 1`; [docs/multiplayer.md](docs/multiplayer.md))
 - 60 fps and above (`fps_limit` up to 360 or the display's rate)
 - Any game resolution and aspect ratio, including ultrawide 21:9 and 32:9 (`output_res`, `ui_fit`)
 - Upscaling and anti-aliasing (`upscaler`): NVIDIA DLSS and DLAA on RTX cards, AMD FSR 3 on any GPU, each in place of

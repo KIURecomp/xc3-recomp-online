@@ -1,0 +1,4063 @@
+// Multiplayer combat and battle actor callbacks.
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "cfg.h"
+#include "host.h"
+#include "input.h"
+#include "input_map.h"
+#include "layout.h"
+#include "mp_game.h"
+#include "platform/platform.h"
+#include "prompts.h"
+#include "ui_mouse.h"
+#include "world.h"
+
+#define CHAIN_FACE_MASK ((1u << B_A) | (1u << B_B) | (1u << B_X) | (1u << B_Y))
+#define CHAIN_ART_MASK  ((1u << B_X) | (1u << B_Y) | (1u << B_B))
+#define CHAIN_BARRIER_NS (5 * SEC_NS)
+#define CHAIN_TP_REMOTE (UINT64_C(1) << 63)
+#define CHAIN_TP_READY (UINT64_C(1) << 62)
+#define CHAIN_TP_CUE (UINT64_C(1) << 61)
+#define CHAIN_TP_LOCAL (UINT64_C(1) << 60)
+
+enum { CHAIN_NONE = 0, CHAIN_PENDING = 1, CHAIN_ACTIVE = 2 };
+
+// Hit flags at Hit+0x5a (56-bit little-endian bitfield verified in main+0x1d6398 / main+0x2095f8).
+#define HF_HEAL      (1ull << 0)
+#define HF_REVIVE    (1ull << 1)
+#define HF_OFFENSIVE (1ull << 8)
+#define HF_DOT       (1ull << 16)
+#define HF_DISPEL    (1ull << 18)
+#define HF_SMASH     (1ull << 34)
+#define MP_MATE_INCAP 4u
+#define MP_MATE_REACTION 8u
+
+typedef struct {
+    uint32_t handle, direct_dealt, shield_dealt;
+    uint8_t runs, remote_smash, was_sleeping;
+    uint8_t react_seq, react_ev, react_kb, react_applier;
+    uint8_t dispel_seq, wake_seq;
+    uint64_t react_at_ns;
+} FoeHit;
+
+typedef struct {
+    uint32_t handle, type, hp, dealt, shield_dealt, owner_hp;
+    float home[3];
+    int ran, had_owner;
+    char owner[MP_NAME];
+    uint8_t defeated;
+    uint8_t nth, owner_react_init, owner_react_seq, last_combo;
+    uint64_t last_combo_ns, chain_grace_ns, local_status_rows, reaction_sample_ns;
+    uint64_t local_st_grace[MP_STATUS_ROW_MAX + 1];
+} Copy;
+
+typedef struct {
+    char name[MP_NAME];
+    uint32_t handle;
+    MpFoe foe;
+    uint8_t seen;
+    uint64_t last_seen_ns;
+} Taken;
+
+typedef struct { uint32_t handle, type, max_hp; float home[3]; uint8_t nth, level, elite, ready, seen; uint64_t spawn_ns; } SpawnedFoe;
+typedef struct { uint32_t type; float home[3]; uint8_t nth; uint64_t at_ns; uint32_t handle; int ran; } DeadFoe;
+typedef struct { MpEncounter event; uint32_t handle, remaining; uint16_t story; uint64_t received; uint8_t handoff, entered; } PendingDefeat;
+typedef struct { uint32_t handle; MpBattleAction action; } MyFoeAct;
+typedef struct {
+    uint32_t handle, version;
+    uint8_t initialized, pending, member, index, issued, playing;
+    uint8_t issued_seq;
+    MpBattleAction action;
+    int8_t form;
+} RemoteAction;
+typedef struct { char name[MP_NAME]; uint32_t baseline, foes[MP_FOES]; } ActionSource;
+typedef struct { uint32_t handle; MpSmooth sm; MpAnimation animation; uint64_t idle_actor; uint8_t seen; char owner[MP_NAME]; } FoeSmooth;
+typedef struct { MpGrant g; uint64_t at_ns; } OutGrant;
+typedef struct { uint8_t n, valid; MpEffect st[MP_STATUS_MAX]; } MateSnap;
+typedef struct {
+    char name[MP_NAME];
+    uint32_t healed[MP_CHARS];
+    uint8_t revive_seq[MP_CHARS], cleanse_seq[MP_CHARS], grant_last_seq;
+} SupportSeen;
+
+typedef struct {
+    uint8_t in_party_multi, fighting_mates;
+    uint32_t slot_h[MP_CHARS][3];      // [0] human, [1] active body, [2] recent un-interlinked Ouroboros
+    uint64_t slot_old_until[MP_CHARS];
+    int16_t slot_actor_idx[MP_CHARS];
+    MpSmooth mate_sm[MP_CHARS];
+    uint8_t mate_of[MP_CHARS];
+    char mate_holder[MP_CHARS][MP_NAME];
+    MpAnimation mate_animation[MP_CHARS];
+    uint32_t mate_handle[MP_CHARS], mate_body[MP_CHARS];
+    uint32_t muted_body[MP_CHARS];
+    MateSnap mate_snap[MP_CHARS];
+    uint64_t mate_grant_grace[MP_CHARS][MP_STATUS_ROW_MAX + 1];
+    MpBattleAction my_act[MP_CHARS];
+    RemoteAction remote_act[MP_CHARS], remote_foe_act[MP_FOES];
+    ActionSource action_source[MP_PLAYERS];
+    MyFoeAct my_foe_act[MP_FOES];
+    int remote_foe_act_n;
+    FoeSmooth foe_sm[MP_FOES * 2];
+    struct { uint64_t comp; uint32_t body; } led[MP_CHARS];
+    uint32_t healed[MP_CHARS], revive_hp[MP_CHARS], revive_fix_hp[MP_CHARS];
+    uint8_t revive_seq[MP_CHARS], revive_buff[MP_CHARS], revive_fix_ticks[MP_CHARS], cleanse_seq[MP_CHARS], grant_seq;
+    uint8_t in_status_mirror;
+    OutGrant out_grants[MP_GRANTS];
+    int out_grants_n;
+    SupportSeen support_seen[MP_SEEN];
+    FoeHit foe_hit[MP_FOES * 2];
+    int foe_hit_n;
+    uint32_t foe_handles[MP_FOES];
+    int foe_handles_n;
+    Enemy held_foes[ENEMY_MAX];
+    uint32_t held_n;
+    uint32_t watch_handle[ENEMY_MAX];
+    uint64_t watch_actor[ENEMY_MAX];
+    uint32_t watch_n;
+    Copy last[MP_FOES];
+    int last_n;
+    uint32_t map;
+    uint8_t was_chain;
+    Taken taken[ENEMY_MAX];
+    int taken_n;
+    SpawnedFoe spawned[MP_FOES];
+    int spawned_n;
+    DeadFoe dead[MP_FOES * 2];
+    int dead_n;
+    PendingDefeat pending[MP_FOES * 2];
+    int pending_n;
+    struct { uint64_t st; uint8_t row; uint64_t until_ns; } ail_cd[64];
+    int ail_cd_next;
+} CombatState;
+
+typedef struct {
+    uint8_t joined, chained, round, was, picks, chose, chose_mine, last, tested, aborted;
+    uint8_t rev_sync_round, scored, checked, ended, wait_finish, offer, remote_flow, order_confirmed, order_selected;
+    uint32_t session, finished_session;
+    uint32_t score, art_gain;
+    uint16_t held_face, auto_face, replay_buttons;
+    uint8_t replay_cursor, replay_down;
+    int fought;
+    uint64_t pending_at, shown_at, barrier_at, replay_at, finisher_at, roster_at;
+    uint8_t finisher_ready;
+    uint8_t roster_set;
+    char starter[MP_NAME], picker[MP_NAME];
+    MpPick made[MP_PICKS];
+    uint8_t offers[2][MP_ORDERS];
+    uint8_t pair[2];
+    uint8_t terminal[offsetof(MpPose, story) - offsetof(MpPose, round)];
+} ChainState;
+
+typedef struct {
+    uint32_t session, local_damage, other_damage;
+    MpChainOutcome outcome, received;
+    MpChainReactivation reactivation, received_reactivation;
+    uint8_t pair_waiting, pair_replay, pair_closed;
+    uint32_t hit[MP_FOES], hp[MP_FOES];
+    int hit_count;
+    uint16_t hp_mask;
+    uint8_t wait_result;
+    int controller; // 1 local, -1 remote, 0 outside shared playback
+    struct { char name[MP_NAME]; uint32_t damage; } peers[MP_PLAYERS];
+} ChainResult;
+
+typedef struct {
+    int active, seconds, mine;
+    char picker[MP_NAME];
+} ChainHud;
+
+static CombatState combat = {
+    .slot_actor_idx = {-1, -1, -1, -1, -1, -1, -1},
+};
+static _Thread_local uint64_t sCombatWorld;
+static uint8_t sLinkHolder[3]; // initiating half (1/2) for the duration of each Interlink
+static uint16_t sMirroredHeat[3]; // last authoritative level plus one
+static PlatMutex action_lock = PLAT_MUTEX_INIT;
+static uint64_t callback_world;
+
+static void release_links(void) {
+    for (int pair = 0; pair < 3; pair++) {
+        __atomic_store_n(&sLinkHolder[pair], 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&sMirroredHeat[pair], 0, __ATOMIC_RELEASE);
+    }
+}
+
+// The game thread rebuilds actor handles at frame start. Worker callbacks may use them until its next update.
+void mp_combat_actions_open(int open) {
+    plat_mutex_lock(&action_lock);
+    callback_world = open ? sCombatWorld : 0;
+    plat_mutex_unlock(&action_lock);
+}
+static ChainState ch = {.last = MP_CHARS};
+static ChainResult chain_result;
+static _Thread_local const uint32_t *sChainArtReply;
+// HUD commands carry the round/pick above a local session ID or a remote grade's TP.
+static uint64_t sChainDisplayTp, sChainGradeTp;
+static uint16_t sChainShownGrade;
+static uint64_t sChainTally, sChainPeerTally; // order TP and Art TP from the same HUD update
+static PlatMutex chain_hud_lock = PLAT_MUTEX_INIT;
+static ChainHud chain_hud;
+static PlatMutex foe_hud_lock = PLAT_MUTEX_INIT;
+static MpFoeHud foe_hud[MP_FOES];
+static int foe_hud_n;
+static uint32_t foe_target_req;
+int mp_in_chain_now;
+
+static int status_read_list(uint64_t st, MpEffect *out, int max, int only_local, uint8_t cat_mask);
+static uint16_t quantize_sec(float sec);
+static uint64_t react_block(Cpu *c, uint64_t st);
+static void send_defeat(uint32_t map, uint32_t type, uint8_t nth, const float home[3]);
+
+int mp_game_foes_hud(MpFoeHud out[MP_FOES]) {
+    plat_mutex_lock(&foe_hud_lock);
+    int n = mp_game_foes_hud_count();
+    if (n) memcpy(out, foe_hud, (size_t)n * sizeof *foe_hud);
+    plat_mutex_unlock(&foe_hud_lock);
+    return n;
+}
+
+int mp_game_foes_hud_count(void) { return __atomic_load_n(&foe_hud_n, __ATOMIC_RELAXED); }
+
+void mp_game_target_request(uint32_t handle) { __atomic_store_n(&foe_target_req, handle, __ATOMIC_RELEASE); }
+
+// Authoritative XC3 engaged-in-player-battle check (BattleActorManager::hasAnyEngagedEnemy, main+0x1f32f8):
+// excludes idle field mobs and wild enemy-vs-enemy skirmish mobs (bit 43 = isEngagedWithPlayerParty).
+int mp_actor_in_player_battle(uint64_t actor) {
+    if (!actor) return 0;
+    uint8_t team = 0;
+    uint64_t f0 = 0, f1 = 0;
+    if (!plat_mem_read(actor + 0x176, &team, 1) || !team) return 0;
+    if (!plat_mem_read(actor + 0x185, &f0, 8) || !plat_mem_read(actor + 0x18d, &f1, 8)) return 0;
+    if ((f0 & (1ull << 14)) || !(f0 & (1ull << 40)) || !(f0 & 0x10020000ull) || !(f0 & (1ull << 43)) || (f1 & (1ull << 8)))
+        return 0;
+    return world_rd64(actor + 0x38) != 0;
+}
+
+static void hud_effect(MpFoeHud *foe, int icon, uint16_t remaining) {
+    foe->effects[foe->effect_count].icon = (uint8_t)icon;
+    foe->effects[foe->effect_count++].remaining = remaining;
+}
+
+void mp_foes_hud_tick(Cpu *c, uint64_t g, const uint8_t *state) {
+    uint32_t req = __atomic_exchange_n(&foe_target_req, 0, __ATOMIC_ACQ_REL);
+    int battle = world_loaded(state) && mp_in_battle_now(g) && !mp_in_chain() && !world_staged(g, state);
+    if (!battle) {
+        __atomic_store_n(&foe_hud_n, 0, __ATOMIC_RELAXED);
+        return;
+    }
+    if (req && mp_alive(c, g, req) && mp_battle_actor(c, req))
+        rt_call(c, MOD_MAIN_BASE + FN_TARGET_SET, 2, g + 0x208, (uint64_t)req);
+
+    uint32_t cur_tgt = 0;
+    uint32_t lead_h = mp_leader_handle(g);
+    if (lead_h) {
+        uint64_t pside = mp_side_of(c, g, lead_h);
+        if (pside) plat_mem_read(pside + 0x10, &cur_tgt, 4);
+        if (!cur_tgt) {
+            uint64_t pa = mp_battle_actor(c, lead_h);
+            if (pa) plat_mem_read(pa + TARGET, &cur_tgt, 4);
+        }
+    }
+
+    Enemy e[ENEMY_MAX];
+    int en = mp_enemies(g, e, ENEMY_MAX);
+    uint64_t data = mp_game_system(g, SYS_DATA);
+    MpFoeHud raw[MP_FOES];
+    int rn = 0;
+    for (int i = 0; i < en && rn < MP_FOES; i++) {
+        uint64_t actor = mp_battle_actor(c, e[i].handle);
+        if (!mp_actor_in_player_battle(actor)) continue;
+        uint32_t hp = 0, max_hp = 0, lv = 0;
+        uint8_t elite = 0;
+        uint64_t side = mp_side_of(c, g, e[i].handle);
+        if (side) {
+            uint8_t el = 0;
+            if (plat_mem_read(side + 0xcc, &el, 1)) elite = el & 1;
+            uint64_t fst = rt_call(c, world_rd64(world_rd64(side) + 0x38), 1, side);
+            if (fst) {
+                plat_mem_read(fst + HP, &hp, 4);
+                plat_mem_read(fst + HP_MAX, &max_hp, 4);
+                plat_mem_read(fst + 0x08, &lv, 4);
+            }
+        }
+        if (!hp) continue;
+        MpFoeHud *h = &raw[rn++];
+        memset(h, 0, sizeof *h);
+        h->handle = e[i].handle;
+        h->hp = hp;
+        h->max_hp = max_hp > hp ? max_hp : hp;
+        h->level = (uint8_t)(lv < 255 ? lv : 255);
+        h->elite = elite;
+        h->is_target = (uint8_t)(e[i].handle == cur_tgt);
+        uint8_t r_full = 0, r_combo = 0;
+        plat_mem_read(actor + 0x1e5, &r_full, 1);
+        uint64_t st = world_rd64(actor + 0x38);
+        if (st) {
+            static const uint8_t reaction_icons[] = {STATUS_KNOCKBACK, STATUS_BLOWDOWN, STATUS_BREAK, STATUS_TOPPLE, STATUS_LAUNCH, STATUS_SMASH, STATUS_DAZE, STATUS_BURST};
+            uint64_t rb = react_block(c, st);
+            plat_mem_read(rb, &r_combo, 1);
+            int combo = r_combo >= 1 && r_combo <= 6;
+            int reaction = combo ? r_combo + 2 : r_full;
+            if (reaction >= 1 && reaction <= 8) {
+                float remaining = -1.0f;
+                if (combo) plat_mem_read(rb + 0x0c, &remaining, sizeof remaining);
+                hud_effect(h, reaction_icons[reaction - 1], remaining > 0.0f ? quantize_sec(remaining / 30.0f) : UINT16_MAX);
+            }
+            if (world_rd64(st) == MOD_MAIN_BASE + ENEMY_ST_VTABLE) {
+                uint8_t eb = 0;
+                float calm = 0.0f;
+                plat_mem_read(st + 0x1c80, &eb, 1);
+                plat_mem_read(st + 0x1c1c, &calm, 4);
+                h->enraged = (uint8_t)((eb & 0x04) != 0 && !(calm > 0.0f));
+                if (h->enraged) hud_effect(h, STATUS_ENRAGE, UINT16_MAX);
+                else if (calm > 0.0f) hud_effect(h, STATUS_CALM, quantize_sec(calm));
+            }
+            MpEffect effects[ST_SLOT_MAX];
+            int count = status_read_list(st, effects, ST_SLOT_MAX, 0, 0);
+            for (int index = 0; index < count; index++) {
+                int icon = mp_buff_icon(data, effects[index].row);
+                hud_effect(h, icon >= 0 && icon < STATUS_BREAK ? icon : STATUS_UNKNOWN, effects[index].rem_q);
+            }
+        }
+        mp_foe_name(g, e[i].type, h->name);
+    }
+
+    // Compact surviving rows in their previous order, then append newly engaged enemies.
+    plat_mutex_lock(&foe_hud_lock);
+    int previous = mp_game_foes_hud_count(), count = 0;
+    for (int index = 0; index < previous; index++) {
+        for (int jndex = 0; jndex < rn; jndex++) {
+            if (raw[jndex].handle == foe_hud[index].handle) {
+                foe_hud[count++] = raw[jndex];
+                raw[jndex].handle = 0;
+                break;
+            }
+        }
+    }
+    for (int index = 0; index < rn; index++) {
+        if (raw[index].handle) foe_hud[count++] = raw[index];
+    }
+    __atomic_store_n(&foe_hud_n, count, __ATOMIC_RELAXED);
+    plat_mutex_unlock(&foe_hud_lock);
+}
+
+static void chain_hud_set(int active, int seconds, int mine, const char *picker) {
+    plat_mutex_lock(&chain_hud_lock);
+    chain_hud.active = active;
+    chain_hud.seconds = seconds;
+    chain_hud.mine = mine;
+    snprintf(chain_hud.picker, sizeof chain_hud.picker, "%s", picker ? picker : "");
+    plat_mutex_unlock(&chain_hud_lock);
+}
+
+int mp_game_chain_hud(int *seconds_out, int *my_turn_out, char picker[MP_NAME]) {
+    plat_mutex_lock(&chain_hud_lock);
+    int active = chain_hud.active;
+    if (seconds_out) *seconds_out = chain_hud.seconds;
+    if (my_turn_out) *my_turn_out = chain_hud.mine;
+    if (picker) memcpy(picker, chain_hud.picker, MP_NAME);
+    plat_mutex_unlock(&chain_hud_lock);
+    return active;
+}
+
+void mp_combat_clear_transient(void) {
+    sCombatWorld = 0;
+    chain_result.hp_mask = 0;
+    if (!ch.session || ch.aborted) {
+        chain_result.controller = 0;
+        __atomic_store_n(&sChainDisplayTp, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&mp_in_chain_now, 0, __ATOMIC_RELAXED);
+    }
+    memset(combat.led, 0, sizeof combat.led);
+    chain_hud_set(0, 0, 0, "");
+}
+
+static void mute_collision(Cpu *c, uint64_t g, int slot, uint32_t body) {
+    uint32_t old = combat.muted_body[slot];
+    if (old && old != body) {
+        uint64_t physics = mp_component(c, mp_entity(c, g, old), PHYS_TYPE);
+        if (physics) rt_call(c, world_rd64(world_rd64(physics) + 0x18), 2, physics, (uint64_t)1);
+        combat.muted_body[slot] = 0;
+    }
+    if (body) {
+        uint64_t physics = mp_component(c, mp_entity(c, g, body), PHYS_TYPE);
+        uint8_t enabled = 0;
+        if (physics && plat_mem_read(physics + 0x30, &enabled, 1) && (enabled & 1)) {
+            rt_call(c, world_rd64(world_rd64(physics) + 0x18), 2, physics, (uint64_t)0);
+            combat.muted_body[slot] = body;
+        }
+    }
+}
+
+static void release_mate(Cpu *c, uint64_t g, int slot) {
+    mute_collision(c, g, slot, 0);
+    mp_anim_release(c, g, combat.mate_body[slot], &combat.mate_animation[slot]);
+}
+
+void mp_mates_release(Cpu *c, uint64_t g) {
+    combat.fighting_mates = 0;
+    for (int slot = 0; slot < MP_CHARS; slot++) {
+        if (combat.mate_of[slot]) {
+            release_mate(c, g, slot);
+            combat.mate_of[slot] = 0;
+            combat.led[slot].comp = 0;
+        }
+    }
+}
+
+static void mute_enemy_ai(Cpu *c, uint64_t g, Enemy *enemy, int mute) {
+    if (!mute && !enemy->ai_muted) return;
+    uint64_t ai = mp_entity_part(mp_entity(c, g, enemy->handle), ENEMY_AI_VTABLE);
+    uint8_t flags = 0;
+    if (ai && plat_mem_read(ai + 0x30, &flags, 1) && (flags & 1) == mute) {
+        rt_call(c, world_rd64(world_rd64(ai) + 0x18), 2, ai, (uint64_t)!mute);
+        enemy->ai_muted = (uint8_t)mute;
+    }
+    if (!mute) enemy->ai_muted = 0;
+}
+
+void mp_combat_suspend(Cpu *c, uint64_t g) {
+    sCombatWorld = 0;
+    // Native cutscenes can retain the same Interlink and its initiating player.
+    for (int pair = 0; pair < 3; pair++) __atomic_store_n(&sMirroredHeat[pair], 0, __ATOMIC_RELEASE);
+    combat.in_party_multi = 0;
+    __atomic_store_n(&combat.watch_n, 0, __ATOMIC_RELEASE);
+    mp_mates_release(c, g);
+    for (uint32_t index = 0; index < combat.held_n; index++) {
+        uint32_t handle = combat.held_foes[index].handle;
+        mp_entity_fade(mp_entity(c, g, handle), 1);
+        mute_enemy_ai(c, g, &combat.held_foes[index], 0);
+    }
+    for (int index = 0; index < MP_FOES * 2; index++) {
+        FoeSmooth* foe = &combat.foe_sm[index];
+        if (foe->handle) {
+            mp_anim_release(c, g, foe->handle, &foe->animation);
+            *foe = (FoeSmooth){0};
+        }
+    }
+    combat.held_n = 0;
+    combat.last_n = 0;
+    mp_foes_clear();
+}
+
+void mp_combat_reset(Cpu *c, uint64_t g) {
+    if (c && g) {
+        mp_combat_suspend(c, g);
+        for (int i = 0; i < combat.spawned_n; i++)
+            if (mp_alive(c, g, combat.spawned[i].handle))
+                rt_call(c, MOD_MAIN_BASE + FN_REMOVE, 2, g + 0x208, (uint64_t)combat.spawned[i].handle);
+    }
+    __atomic_store_n(&combat.watch_n, 0, __ATOMIC_RELEASE);
+    release_links();
+    memset(&combat, 0, sizeof combat);
+    for (int s = 0; s < MP_CHARS; s++) combat.slot_actor_idx[s] = -1;
+
+    memset(&ch, 0, sizeof ch);
+    ch.last = MP_CHARS;
+    chain_result = (ChainResult){0};
+    mp_combat_clear_transient();
+}
+
+int mp_mate_is_remote(int slot) { return slot >= 0 && slot < MP_CHARS && combat.mate_of[slot]; }
+
+static int remote_fighter(int slot) {
+    return slot >= 0 && slot < MP_CHARS && (combat.fighting_mates & (1u << slot));
+}
+
+// ---- party handle authority, hit filtering, and status/reaction helpers
+
+static int slot_of_handle(uint32_t h) {
+    if (!h) return -1;
+    for (int s = 0; s < MP_CHARS; s++)
+        if (h == combat.slot_h[s][1]) return s;
+    for (int s = 0; s < MP_CHARS; s++)
+        if (h == combat.slot_h[s][0]) return s;
+    // Catch a newly spawned Ouroboros body before the next handle refresh.
+    uint64_t links = __atomic_load_n(&mp_mode_fr, __ATOMIC_ACQUIRE) ? 0 : world_rd64(world_rd64(MOD_MAIN_BASE + LINKS));
+    if (links) {
+        for (int p = 0; p < 3; p++) {
+            uint64_t at = links + (uint64_t)p * LINK;
+            uint32_t bh = 0;
+            if (plat_mem_read(at + LINK_BODY, &bh, 4) && bh == h) {
+                int owner = mp_fused(p, &at);
+                if (owner >= 0) return owner;
+            }
+        }
+    }
+    for (int s = 0; s < MP_CHARS; s++)
+        if (h == combat.slot_h[s][2]) return s;
+    return -1;
+}
+
+static uint8_t slot_of_actor_idx(int idx) {
+    if (idx < 0 || idx > 0xbd) return 0xff;
+    for (int s = 0; s < MP_CHARS; s++)
+        if (combat.slot_actor_idx[s] == idx) return (uint8_t)s;
+    return 0xff;
+}
+
+static FoeHit *foe_hit_find(uint32_t handle) {
+    if (!handle) return NULL;
+    for (int i = 0; i < combat.foe_hit_n; i++)
+        if (combat.foe_hit[i].handle == handle) return &combat.foe_hit[i];
+    return NULL;
+}
+
+void mp_follower_damage(Cpu *c) {
+    int32_t delta = (int32_t)c->x[1];
+    if (!mp_on || delta >= 0 || __atomic_load_n(&mp_in_chain_now, __ATOMIC_RELAXED)) return;
+    // main+0x1d69cc keeps the verified HitResult at sp+0x40. Its +0x10 is HP before this hit.
+    uint64_t result = *(uint64_t *)(uintptr_t)(c->sp + 0x40);
+    uint32_t hp = *(uint32_t *)(uintptr_t)(result + 0x10);
+    if (!hp || hp > 0u - (uint32_t)delta) return;
+    plat_mutex_lock(&action_lock);
+    if ((callback_world || sCombatWorld) && combat.in_party_multi) {
+        FoeHit *foe = foe_hit_find(*(uint32_t *)(uintptr_t)(c->x[2] + 0xd0));
+        if (foe && !foe->runs) c->x[1] = 1u - hp;
+    }
+    plat_mutex_unlock(&action_lock);
+}
+
+static FoeHit *foe_hit_get(uint32_t handle) {
+    FoeHit *fh = foe_hit_find(handle);
+    if (fh) return fh;
+    if (combat.foe_hit_n >= MP_FOES * 2) return NULL;
+    fh = &combat.foe_hit[combat.foe_hit_n++];
+    memset(fh, 0, sizeof *fh);
+    fh->handle = handle;
+    fh->runs = 1;
+    fh->react_applier = 0xff;
+    return fh;
+}
+
+// Keep hits mapped to the same slot across interlink transitions.
+void mp_party_handles_refresh(Cpu *c, uint64_t g, const MpView *v) {
+    sCombatWorld = 0;
+    uint64_t now_ns = plat_now_ns();
+    int me_idx = mp_me_in(&v->party);
+    combat.in_party_multi = (uint8_t)(me_idx >= 0 && v->party.n > 1);
+    for (int s = 0; s < MP_CHARS; s++) {
+        uint32_t h = mp_member_of(g, s);
+        uint32_t body = h ? mp_body_of(g, s) : 0;
+        uint32_t prev_body = combat.slot_h[s][1];
+        if (prev_body && prev_body != body && prev_body != h) {
+            combat.slot_h[s][2] = prev_body;
+            combat.slot_old_until[s] = now_ns + 10 * SEC_NS;
+        } else if (combat.slot_h[s][2] && now_ns >= combat.slot_old_until[s]) {
+            combat.slot_h[s][2] = 0;
+        }
+        combat.slot_h[s][0] = h;
+        combat.slot_h[s][1] = body;
+        int16_t aidx = -1;
+        uint64_t actor = body ? mp_battle_actor(c, body) : 0;
+        if (actor && plat_mem_read(actor + ACTOR_IDX, &aidx, 2) && aidx >= 0 && aidx <= 0xbd)
+            combat.slot_actor_idx[s] = aidx;
+        else
+            combat.slot_actor_idx[s] = -1;
+    }
+}
+
+// push_hook (world.c): steers characters held by other members toward their holder's position.
+const float *mp_game_lead(uint64_t body) {
+    static const float stopped[3];
+    if (!mp_on || !body || __atomic_load_n(&mp_in_chain_now, __ATOMIC_RELAXED)) return NULL;
+    for (int s = 0; s < MP_CHARS; s++)
+        if (combat.led[s].comp == body) return stopped;
+    return NULL;
+}
+
+// hit_hook (world.c, main+0x209064): enforces single-owner combat authority across party members, enemies, DoTs, Smash,
+// and enemy self-damage so every character, DoT, and reaction applies once regardless of party size. Zero syscalls.
+static int filter_hit(uint64_t target_actor, uint64_t hit) {
+    uint32_t by = *(uint32_t *)(uintptr_t)(hit + 0x20);
+    uint32_t tgt = *(uint32_t *)(uintptr_t)(hit + 0x24);
+    if (!tgt && target_actor) tgt = *(uint32_t *)(uintptr_t)(target_actor + 0xd0);
+
+    uint32_t wn = __atomic_load_n(&combat.watch_n, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; i < wn; i++)
+        if ((target_actor && target_actor == combat.watch_actor[i]) || (by && by == combat.watch_handle[i])) return 1;
+
+    if (__atomic_load_n(&mp_in_chain_now, __ATOMIC_RELAXED) || !combat.in_party_multi) return 0;
+
+    uint64_t hf = 0;
+    memcpy(&hf, (const void *)(uintptr_t)(hit + 0x5a), 7);
+    int by_slot = by ? slot_of_handle(by) : -1;
+    int tgt_slot = tgt ? slot_of_handle(tgt) : -1;
+    int by_remote = remote_fighter(by_slot);
+    int by_local = by_slot >= 0 && !by_remote;
+
+    if (tgt_slot >= 0) {
+        if (remote_fighter(tgt_slot)) {
+            if (by_local && ((hf & (HF_HEAL | HF_REVIVE | HF_DISPEL)) || !(hf & HF_OFFENSIVE))) return 0;
+            if (!by && (hf & HF_REVIVE)) return 0;
+            return 1;
+        }
+        return by_remote ? 1 : 0;
+    }
+
+    // Target is an enemy.
+    FoeHit *fh = foe_hit_find(tgt);
+    if (fh && !fh->runs) {
+        // Non-owner enemy: DoTs tick ONLY on owner; remote mates, enemy self-damage/fall/heal and orphaned by==0 drop.
+        if (by_remote || (hf & HF_DOT) || !by || by == tgt) return 1;
+        if ((hf & HF_SMASH) && !by_local) return 1;
+        return 0;
+    }
+    // Local-owned enemy: allow DoT ticks (1x authoritative on owner, even when inflicted by a remote ally),
+    // but drop all other hits from remote-held party members and any orphaned remote Smash.
+    if (hf & HF_DOT) return 0;
+    if (by_remote) return 1;
+    if (!by && (hf & HF_SMASH) && fh && fh->remote_smash) return 1;
+    return 0;
+}
+
+int mp_game_hit(uint64_t target_actor, uint64_t hit) {
+    if (!mp_on || !hit) return 0;
+    plat_mutex_lock(&action_lock);
+    int drop = (callback_world || sCombatWorld) && filter_hit(target_actor, hit);
+    plat_mutex_unlock(&action_lock);
+    return drop;
+}
+
+static int status_has_row(uint64_t st, int row);
+
+static void publish_foe_hit(Cpu *c, uint64_t actor, uint32_t handle, const FoeHit *pending, int lethal) {
+    int index = 0;
+    while (index < combat.last_n && combat.last[index].handle != handle) index++;
+    if (index == combat.last_n && (!lethal || !pending || !pending->runs)) return;
+    // Read the same stats as the native hit calculation (main+0x1d9530).
+    uint64_t status = world_rd64(actor + 0x38);
+    uint64_t get_stats = status ? world_rd64(world_rd64(status) + 0x70) : 0;
+    uint64_t stats = get_stats ? rt_call(c, get_stats, 1, status) : 0;
+    uint32_t hp;
+    if (!stats || !plat_mem_read(stats + HP, &hp, sizeof hp)) return;
+    if (index == combat.last_n) {
+        // A single hit can finish the fight before the first battle snapshot.
+        uint64_t world = sCombatWorld ? sCombatWorld : callback_world;
+        if (hp || !world) return;
+        Enemy enemies[ENEMY_MAX];
+        int count = mp_enemies(world, enemies, ENEMY_MAX);
+        for (int k = 0; k < count; k++) {
+            if (enemies[k].handle == handle) {
+                send_defeat(combat.map, enemies[k].type, enemies[k].nth, enemies[k].home);
+                break;
+            }
+        }
+        return;
+    }
+    Copy *copy = &combat.last[index];
+    if (copy->ran && copy->hp && !hp) {
+        send_defeat(combat.map, copy->type, copy->nth, copy->home);
+        copy->hp = 0;
+    }
+    MpFoe hit = {.type = copy->type, .nth = copy->nth, .runs = (uint8_t)copy->ran, .hp = hp};
+    if (!copy->ran) {
+        hit.dealt = copy->dealt + (pending ? pending->direct_dealt : 0);
+        hit.shield_dealt = copy->shield_dealt + (pending ? pending->shield_dealt : 0);
+    }
+    if (pending && pending->react_seq) {
+        hit.react_seq = pending->react_seq;
+        hit.react_ev = pending->react_ev;
+        hit.react_kb = pending->react_kb;
+        hit.react_applier = pending->react_applier;
+        uint64_t block = react_block(c, status);
+        if (block && *(uint8_t *)(uintptr_t)block + 2 == pending->react_ev) {
+            hit.react = pending->react_ev;
+            hit.react_rem_q = quantize_sec(*(float *)(uintptr_t)(block + 0xc));
+            hit.react_max_q = quantize_sec(*(float *)(uintptr_t)(block + 0x10));
+        }
+    }
+    memcpy(hit.home, copy->home, sizeof hit.home);
+    mp_client_foe_hit(combat.map, index, &hit);
+}
+
+// hit_hook post-callback: records exact post-mitigation HP/shield damage, heals, revives, cleanses, and reactions.
+static void capture_hit(Cpu *c, uint64_t target_actor, uint64_t hit, uint64_t result) {
+    if (!mp_on || !hit || !result || !combat.in_party_multi || __atomic_load_n(&mp_in_chain_now, __ATOMIC_RELAXED)) return;
+    uint32_t by = *(uint32_t *)(uintptr_t)(hit + 0x20);
+    uint32_t tgt = *(uint32_t *)(uintptr_t)(hit + 0x24);
+    if (!tgt && target_actor) tgt = *(uint32_t *)(uintptr_t)(target_actor + 0xd0);
+    if (!tgt) return;
+
+    uint64_t hf = 0;
+    memcpy(&hf, (const void *)(uintptr_t)(hit + 0x5a), 7);
+    uint32_t delta = *(uint32_t *)(uintptr_t)(result + 0x00);
+    uint32_t sh_abs = *(uint32_t *)(uintptr_t)(result + 0x04);
+    uint8_t r_id = *(uint8_t *)(uintptr_t)(result + 0x14);
+    uint8_t r_res = *(uint8_t *)(uintptr_t)(result + 0x15);
+
+    int by_slot = by ? slot_of_handle(by) : -1;
+    int tgt_slot = slot_of_handle(tgt);
+    int by_local = by_slot >= 0 && !remote_fighter(by_slot);
+
+    if (tgt_slot >= 0) {
+        if (!remote_fighter(tgt_slot)) return;
+        int revive = (hf & HF_REVIVE) && (by_local || !by);
+        int heal = (hf & HF_HEAL) && by_local && delta;
+        int cleanse = (hf & HF_DISPEL) && by_local;
+        if (!revive && !heal && !cleanse) return;
+        if (revive) {
+            if (!++combat.revive_seq[tgt_slot]) combat.revive_seq[tgt_slot] = 1;
+            combat.revive_hp[tgt_slot] = delta > 0 ? delta : 1;
+            uint64_t tst = target_actor ? world_rd64(target_actor + 0x38) : 0;
+            // Prayer Necklace (Eff 241) grants Armor Veil (row 4) via FN_REVIVE w2; carry it to target's holder.
+            combat.revive_buff[tgt_slot] = (tst && status_has_row(tst, 4)) ? 4 : 0;
+        } else if (heal) {
+            combat.healed[tgt_slot] += delta;
+        }
+        if (cleanse) {
+            if (!++combat.cleanse_seq[tgt_slot]) combat.cleanse_seq[tgt_slot] = 1;
+        }
+        mp_client_support(combat.map, mp_support_read);
+        return;
+    }
+
+    if (!by_local) {
+        if (delta || sh_abs) publish_foe_hit(c, target_actor, tgt, foe_hit_find(tgt), 0);
+        return;
+    }
+    FoeHit *fh = foe_hit_get(tgt);
+    if (!fh) return;
+    if (!(hf & (HF_HEAL | HF_DOT))) {
+        if (delta > 0) {
+            fh->direct_dealt += delta;
+            if (fh->was_sleeping) {
+                // Only wake owner if Sleep (row 26) actually ended here (preserves Divining / Four Sea Hairgrips Eff 185/186).
+                uint64_t tst = target_actor ? world_rd64(target_actor + 0x38) : 0;
+                if (!tst || !status_has_row(tst, 26)) {
+                    if (!++fh->wake_seq) fh->wake_seq = 1;
+                    fh->was_sleeping = 0;
+                }
+            }
+        }
+        if (sh_abs > 0) fh->shield_dealt += sh_abs;
+    }
+    if (hf & HF_DISPEL) {
+        if (!++fh->dispel_seq) fh->dispel_seq = 1;
+    }
+    int reaction = r_id >= 1 && r_id <= 8 && !r_res;
+    if (reaction) {
+        if (!++fh->react_seq) fh->react_seq = 1;
+        fh->react_ev = r_id;
+        fh->react_kb = *(uint8_t *)(uintptr_t)(hit + 0x4a);
+        fh->react_applier = (uint8_t)by_slot;
+        fh->react_at_ns = plat_now_ns();
+        if (r_id == 6) fh->remote_smash = 0;
+    }
+    if (delta || sh_abs || reaction) {
+        uint32_t hp_before = *(uint32_t *)(uintptr_t)(result + 0x10);
+        publish_foe_hit(c, target_actor, tgt, fh, !(hf & HF_HEAL) && hp_before && delta >= hp_before);
+    }
+}
+
+void mp_game_hit_after(Cpu *c, uint64_t actor, uint64_t hit, uint64_t result) {
+    if (!mp_on) return;
+    plat_mutex_lock(&action_lock);
+    if (sCombatWorld || callback_world) capture_hit(c, actor, hit, result);
+    plat_mutex_unlock(&action_lock);
+}
+
+static uint8_t action_target(uint32_t handle, int enemy) {
+    if (!handle) return MP_NO_TARGET;
+    for (int index = 0; index < combat.foe_handles_n; index++) {
+        if (combat.foe_handles[index] == handle) return (uint8_t)(index | (enemy ? MP_ACTION_ALLY : 0));
+    }
+    int slot = slot_of_handle(handle);
+    return slot < 0 ? MP_NO_TARGET : (uint8_t)(slot | (enemy ? 0 : MP_ACTION_ALLY));
+}
+
+static void read_action(MpBattleAction *state, uint64_t actor, int enemy, int committed) {
+    MpBattleAction action = {.seq = state->seq, .kind = 2, .slot = 0x10, .fusion = 0x10, .target = MP_NO_TARGET};
+    if (actor) {
+        uint8_t *data = (uint8_t *)(uintptr_t)actor;
+        uint8_t kind = data[0x3b7];
+        if (enemy && *(uint16_t *)(data + 0x16c) == 0x14) kind = 3;
+        if (kind < 2 || (enemy && kind == 3)) {
+            action.kind = kind;
+            action.slot = kind == 0 ? data[0x3bf] : kind == 1 ? data[0x3b8] : 0;
+            if (kind == 1 && !enemy) action.fusion = data[0x3b9];
+            action.target = action_target(*(uint32_t *)(data + 0x70), enemy);
+            if (kind == 1 && action.target == MP_NO_TARGET) action.target = action_target(*(uint32_t *)(data + 0x140), enemy);
+            if (action.target == MP_NO_TARGET) action.target = action_target(*(uint32_t *)(data + 0xd4), enemy);
+            if (committed || kind != state->kind || action.slot != state->slot || action.fusion != state->fusion) action.seq++;
+        }
+    }
+    *state = action;
+}
+
+static RemoteAction *remote_foe_act_for(uint32_t handle, int create) {
+    for (int i = 0; i < combat.remote_foe_act_n; i++)
+        if (combat.remote_foe_act[i].handle == handle) return &combat.remote_foe_act[i];
+    if (!create || combat.remote_foe_act_n >= MP_FOES) return NULL;
+    RemoteAction *a = &combat.remote_foe_act[combat.remote_foe_act_n++];
+    memset(a, 0, sizeof *a);
+    a->handle = handle;
+    return a;
+}
+
+static void confirm_action(RemoteAction *remote, const uint8_t *data, int enemy) {
+    uint8_t kind = data[0x3b7];
+    remote->playing = remote->issued && remote->issued_seq == remote->action.seq && kind == remote->action.kind &&
+        ((kind == 0 && data[0x3bf] == remote->action.slot) ||
+         (kind == 1 && data[0x3b8] == remote->action.slot && (enemy || data[0x3b9] == remote->action.fusion)));
+    if (remote->playing) remote->issued = 0;
+}
+
+static void capture_action(Cpu *c) {
+    uint64_t actor = c->x[19];
+    uint32_t handle = *(uint32_t *)(uintptr_t)(actor + 0xd0);
+    int slot = slot_of_handle(handle);
+    if (slot >= 0) {
+        if (handle != combat.slot_h[slot][1]) return;
+        if (remote_fighter(slot)) {
+            RemoteAction *remote = &combat.remote_act[slot];
+            if (handle != remote->handle || (remote->form >= 0 && remote->form != mp_link_form(slot))) return;
+            confirm_action(remote, (const uint8_t *)(uintptr_t)actor, 0);
+            return;
+        }
+        if (combat.my_act[slot].kind == 2 && *(uint8_t *)(uintptr_t)(actor + 0x3b7) == 2) return;
+        read_action(&combat.my_act[slot], actor, 0, 1);
+        mp_client_commit_action(combat.map, slot, 0, &combat.my_act[slot], mp_link_form(slot));
+        return;
+    }
+    RemoteAction *remote = remote_foe_act_for(handle, 0);
+    if (remote) {
+        confirm_action(remote, (const uint8_t *)(uintptr_t)actor, 1);
+        return;
+    }
+    for (int index = 0; index < combat.last_n; index++) {
+        MyFoeAct *foe = &combat.my_foe_act[index];
+        if (combat.last[index].ran && combat.last[index].handle == handle && foe->handle == handle) {
+            if (foe->action.kind >= 2 && *(uint8_t *)(uintptr_t)(actor + 0x3b7) == 2) return;
+            read_action(&foe->action, actor, 1, 1);
+            mp_client_commit_action(combat.map, index, 1, &foe->action, 0);
+            break;
+        }
+    }
+}
+
+void mp_game_action_committed(Cpu *c) {
+    if (!mp_on) return;
+    plat_mutex_lock(&action_lock);
+    if (callback_world && combat.in_party_multi && __atomic_load_n(&mp_party_fight, __ATOMIC_RELAXED) && !__atomic_load_n(&mp_in_chain_now, __ATOMIC_RELAXED)) capture_action(c);
+    plat_mutex_unlock(&action_lock);
+}
+
+static void observe_action(RemoteAction *remote, MpBattleAction action) {
+    // An idle or interrupted actor can retire its move before this game's next battle update.
+    if (action.kind != 0 && action.kind != 1 && action.kind != 3) remote->pending = 0;
+    else if (!remote->initialized || remote->action.seq != action.seq) remote->pending = 1;
+    if (remote->action.seq != action.seq || action.kind == 2) remote->playing = remote->issued = 0;
+    remote->initialized = 1;
+    remote->action = action;
+}
+
+// decide_action_hook (world.c, main+0x1bcba8): silences autonomous AI on remote-held party members AND non-owner
+// enemies, injecting the owner's exact Art, Fusion Art, Talent Art, Auto-Attack, or Enemy Enrage Roar into BattleActor.
+static void inject_action(uint64_t actor, uint8_t kind, uint8_t aslot, uint8_t fus, uint32_t tgt, int is_enemy) {
+    if (!tgt) plat_mem_read(actor + 0xd4, &tgt, 4);
+    if (tgt) {
+        memcpy((void *)(uintptr_t)(actor + 0xd4), &tgt, 4);
+        memcpy((void *)(uintptr_t)(actor + 0x140), &tgt, 4);
+    }
+    if (kind == 1 && aslot < 16) {
+        uint32_t s32 = aslot, f32 = (!is_enemy && fus < 16) ? fus : 0x10;
+        float zero = 0.0f;
+        uint8_t fl = 0;
+        plat_mem_read(actor + 0x189, &fl, 1);
+        uint16_t aid = (!is_enemy && aslot == 0xe && !(fl & 0x20)) ? 0x1du : (uint16_t)(0x2710u + aslot);
+        memcpy((void *)(uintptr_t)(actor + 0x138), &s32, 4);
+        memcpy((void *)(uintptr_t)(actor + 0x134), &f32, 4);
+        memcpy((void *)(uintptr_t)(actor + 0x13c), &zero, 4);
+        memcpy((void *)(uintptr_t)(actor + 0x16c), &aid, 2);
+    } else if (kind == 0) {
+        uint64_t status = world_rd64(actor + 0x38);
+        uint64_t entry = status && aslot < 3 ? status + 0xa8 + aslot * 0x30 : 0; // main+0x1951d4
+        uint8_t aid8 = 0;
+        uint16_t aid = (entry && plat_mem_read(entry + 0x2c, &aid8, 1) && aid8) ? aid8 : (uint16_t)(0xb + (aslot % 3));
+        uint32_t idx32 = aslot;
+        memcpy((void *)(uintptr_t)(actor + 0x128), &idx32, 4);
+        memcpy((void *)(uintptr_t)(actor + 0x16c), &aid, 2);
+    } else if (kind == 3 && is_enemy) {
+        uint16_t aid = 0x14u;   // Enemy Enrage Roar
+        memcpy((void *)(uintptr_t)(actor + 0x16c), &aid, 2);
+    }
+}
+
+void mp_combat_take_defeats(Cpu *c, uint64_t g) {
+    if (!g || g != sCombatWorld || !combat.in_party_multi || mp_client_encounter_head() != MP_DEFEAT ||
+        __atomic_load_n(&mp_in_chain_now, __ATOMIC_RELAXED) || mp_in_chain()) return;
+    MpEncounter event;
+    while (mp_client_encounter_take(&event, 1)) {
+        if (event.map == combat.map) mp_enemy_defeated(c, g, &event);
+    }
+}
+
+static void replay_action(uint64_t actor, RemoteAction *remote, int enemy) {
+    ActionSource *source = &combat.action_source[remote->member];
+    MpBattleAction action;
+    int form = enemy || remote->form < 0 ? remote->form : mp_link_form(remote->index);
+    if (form != remote->form) return;
+    int changed = mp_client_read_action(source->name, combat.map, source->baseline, remote->index, enemy, &remote->version, &action, form);
+    if (changed < 0 && (remote->pending || remote->issued)) {
+        remote->initialized = remote->pending = remote->issued = 0;
+    }
+    if (changed > 0) observe_action(remote, action);
+    // XC3 clears refused requests (0xffff). Retry a still-active owner move until native acceptance or cancellation.
+    int retry = remote->issued && !remote->playing && remote->issued_seq == remote->action.seq && *(uint16_t *)(uintptr_t)(actor + 0x16c) == UINT16_MAX;
+    if (!remote->pending && !retry) return;
+    action = remote->action;
+    int index = action.target & ~MP_ACTION_ALLY;
+    uint32_t target = 0;
+    if (action.target != MP_NO_TARGET) {
+        if (!!(action.target & MP_ACTION_ALLY) == enemy) {
+            if (index < MP_FOES) target = source->foes[index];
+        } else if (index < MP_CHARS) target = combat.slot_h[index][1];
+        if (!target) return;
+    }
+    remote->pending = 0;
+    remote->issued = action.kind < 2; // Enrage is a one-shot request outside the Art/auto commit path.
+    remote->issued_seq = action.seq;
+    inject_action(actor, action.kind, action.slot, action.fusion, target, enemy);
+}
+
+static int replay_actor(uint64_t actor) {
+    uint32_t h = 0;
+    if (!plat_mem_read(actor + 0xd0, &h, 4) || !h) return 0;
+    int s = slot_of_handle(h);
+    if (remote_fighter(s)) {
+        if (combat.remote_act[s].handle == h && h == combat.slot_h[s][1]) replay_action(actor, &combat.remote_act[s], 0);
+        return 1;
+    }
+    RemoteAction *foe = remote_foe_act_for(h, 0);
+    if (foe) replay_action(actor, foe, 1);
+    return foe != NULL;
+}
+
+int mp_game_decide_action(Cpu *c, uint64_t actor) {
+    if (!mp_on || !actor || __atomic_load_n(&mp_in_chain_now, __ATOMIC_RELAXED)) return 0;
+    mp_combat_take_defeats(c, sCombatWorld);
+    plat_mutex_lock(&action_lock);
+    int replayed = callback_world && combat.in_party_multi && __atomic_load_n(&mp_party_fight, __ATOMIC_RELAXED) && replay_actor(actor);
+    plat_mutex_unlock(&action_lock);
+    return replayed;
+}
+
+// ---- BTL_BuffDebuff slot & reaction block helpers (XC3 3.0.0 BattleStatusHolder)
+
+static uint64_t react_block(Cpu *c, uint64_t st) {
+    if (!st) return 0;
+    uint64_t vt = world_rd64(st);
+    uint64_t rb = vt ? rt_call(c, world_rd64(vt + 0x590), 1, st) : 0;
+    return rb ? rb : st + REACT;
+}
+
+static int react_can_transition(int cur, int next) {
+    if (next == 1 || next == 2) return 1;
+    switch (next) {
+        case 3: return cur == 0 || cur == 1 || cur == 2 || cur == 6 || cur == 8;   // Break
+        case 4: return cur == 3;                                                    // Topple
+        case 5: case 7: return cur == 4;                                            // Launch or Daze
+        case 6: return cur == 5;                                                    // Smash
+        case 8: return cur == 7;                                                    // Burst
+        default: return 0;
+    }
+}
+
+static uint64_t status_slot_find(uint64_t st, int row) {
+    uint64_t cnt = 0;
+    if (!st || row < 1 || row > MP_STATUS_ROW_MAX || !plat_mem_read(st + ST_COUNT, &cnt, 8)) return 0;
+    if (cnt > ST_SLOT_MAX) cnt = ST_SLOT_MAX;
+    for (uint64_t i = 0; i < cnt; i++) {
+        uint64_t addr = st + ST_SLOTS + i * ST_SLOT_SIZE;
+        uint64_t hdr = 0;
+        if (plat_mem_read(addr, &hdr, 8) && (int)(hdr & 0x3ffu) == row) return addr;
+    }
+    return 0;
+}
+
+static int status_has_row(uint64_t st, int row) { return status_slot_find(st, row) != 0; }
+
+static uint16_t quantize_sec(float sec) {
+    if (!isfinite(sec) || sec < 0.0f) return 0xffffu;
+    float q = sec * 10.0f + 0.5f;
+    if (q < 1.0f) return 1;
+    return q >= 65534.0f ? 65534u : (uint16_t)q;
+}
+
+static int status_read_list(uint64_t st, MpEffect *out, int max, int only_local, uint8_t cat_mask) {
+    uint64_t cnt = 0;
+    if (!st || max <= 0 || !plat_mem_read(st + ST_COUNT, &cnt, 8)) return 0;
+    if (cnt > ST_SLOT_MAX) cnt = ST_SLOT_MAX;
+    int n = 0;
+    for (uint64_t i = 0; i < cnt && n < max; i++) {
+        uint64_t addr = st + ST_SLOTS + i * ST_SLOT_SIZE;
+        struct {
+            uint32_t header, flags, param0, param1, param2, reserved[2];
+            float initial, remaining;
+        } slot;
+        if (!plat_mem_read(addr, &slot, sizeof slot)) continue;
+        int row = (int)(slot.header & 0x3ffu);
+        int cat = (int)((slot.header >> 10) & 0xfu);
+        int aidx = (int)((slot.header >> 18) & 0xffu);
+        if (row < 1 || row > MP_STATUS_ROW_MAX) continue;
+        if (cat_mask && !((cat_mask >> cat) & 1)) continue;
+        uint8_t app = slot_of_actor_idx(aidx);
+        if (only_local && (app >= MP_CHARS || remote_fighter(app))) continue;
+
+        if ((row == 4 || row == 18) && (!slot.param0 || slot.remaining == 0.0f)) continue;   // depleted Armor Veil awaiting removal
+        if (row == 5 || row == 15 || row == 16) {
+            uint8_t stk = 0;
+            uint64_t off = row == 5 ? ST_ANCHOR : row == 15 ? ST_DECOY : ST_BARRIER;
+            if (plat_mem_read(st + off, &stk, 1)) slot.param0 = stk;
+            if (!slot.param0) continue;
+        } else if (row == 30) {
+            slot.param0 = slot_of_actor_idx((int)slot.param0);   // canonicalize Target Lock taunter to party slot 0..6 (or 0xff)
+        }
+        MpEffect *dst = &out[n++];
+        dst->row = (uint8_t)row;
+        dst->applier = app;
+        dst->rem_q = quantize_sec(slot.remaining);
+        dst->init_q = (isfinite(slot.initial) && slot.initial > 0.0f) ? quantize_sec(slot.initial) : 0;
+        dst->param0 = slot.param0;
+        dst->param1 = slot.param1;
+        dst->param2 = slot.param2;
+    }
+    return n;
+}
+
+static int ail_cd_ready(uint64_t st, uint8_t row, uint64_t now_ns) {
+    for (int i = 0; i < 64; i++)
+        if (combat.ail_cd[i].st == st && combat.ail_cd[i].row == row)
+            return now_ns >= combat.ail_cd[i].until_ns;
+    return 1;
+}
+
+static void ail_cd_set(uint64_t st, uint8_t row, uint64_t until_ns) {
+    for (int i = 0; i < 64; i++)
+        if (combat.ail_cd[i].st == st && combat.ail_cd[i].row == row) {
+            combat.ail_cd[i].until_ns = until_ns;
+            return;
+        }
+    int slot = combat.ail_cd_next++ & 63;
+    combat.ail_cd[slot].st = st;
+    combat.ail_cd[slot].row = row;
+    combat.ail_cd[slot].until_ns = until_ns;
+}
+
+static void status_apply_one(Cpu *c, uint64_t st, uint64_t target_actor, const MpEffect *s, int force_exact, int is_local_target) {
+    if (!st || s->row < 1 || s->row > MP_STATUS_ROW_MAX) return;
+    uint32_t p0_local = s->param0;
+    if (s->row == 30) {
+        if (s->param0 >= MP_CHARS || combat.slot_actor_idx[s->param0] < 0) return;
+        p0_local = (uint32_t)combat.slot_actor_idx[s->param0];
+    }
+    int app_idx = (s->applier < MP_CHARS && combat.slot_actor_idx[s->applier] >= 0) ? combat.slot_actor_idx[s->applier] : 0xbe;
+    if (is_local_target && (s->row == 49 || s->row == 50) && target_actor) {
+        // HoT on a local character: assign self as applier so Regenerate ticks pass mp_game_hit (1x on holder).
+        int16_t self_idx = -1;
+        if (plat_mem_read(target_actor + ACTOR_IDX, &self_idx, 2) && self_idx >= 0 && self_idx <= 0xbd) app_idx = self_idx;
+    }
+
+    uint64_t slot = status_slot_find(st, s->row);
+    int is_buff_row = (s->row >= 1 && s->row <= 18) || (s->row >= 45 && s->row <= 48);
+    int call_ail = !slot || (is_local_target && !force_exact && is_buff_row);
+    int added = 0;
+    if (call_ail) {
+        uint64_t now_ns = plat_now_ns();
+        if (!ail_cd_ready(st, s->row, now_ns)) {
+            if (!slot) return;
+        } else {
+            float v0 = 1.0f, v1 = 0.0f;
+            float rem_s = s->rem_q > 0 ? (float)s->rem_q * 0.1f : 0.1f;
+            float v2 = s->rem_q == 0xffffu ? 1.0f : (100000.0f + rem_s);
+            c->v[0] = c->v[1] = c->v[2] = 0;
+            if (s->row == 30) memcpy(&c->v[0], &p0_local, 4);
+            else memcpy(&c->v[0], &v0, 4);
+            memcpy(&c->v[1], &v1, 4);
+            memcpy(&c->v[2], &v2, 4);
+            rt_call(c, MOD_MAIN_BASE + FN_AIL, 4, st, (uint64_t)s->row, (uint64_t)(uint32_t)app_idx, (uint64_t)0);
+            slot = status_slot_find(st, s->row);
+            if (!slot || is_local_target) ail_cd_set(st, s->row, now_ns + (slot ? 50000000ull : SEC_NS));
+            if (!slot) return;
+            added = 1;
+        }
+    }
+
+    uint64_t hdr = 0;
+    uint32_t cur_p0 = 0, cur_p1 = 0;
+    float cur_rem = -1.0f, cur_max = 0.0f;
+    plat_mem_read(slot, &hdr, 8);
+    plat_mem_read(slot + 0x08, &cur_p0, 4);
+    plat_mem_read(slot + 0x0c, &cur_p1, 4);
+    plat_mem_read(slot + 0x18, &cur_max, 4);
+    plat_mem_read(slot + 0x20, &cur_rem, 4);
+    float want_rem = s->rem_q == 0xffffu ? -1.0f : (float)s->rem_q * 0.1f;
+
+    int do_write = added || force_exact;
+    if (!do_write && !is_local_target) {
+        // Native reapplication (main+0x1fa594) compares duration, then potency except for Target Lock and DoTs.
+        if (want_rem < cur_rem && s->rem_q != quantize_sec(cur_rem)) return;
+        if (s->row == 30 || (s->row >= 45 && s->row <= 48)) {
+            do_write = 1;
+        }
+        else if ((hdr >> 14) & 1) {
+            do_write = p0_local >= cur_p0;
+        }
+        else {
+            float old_value, new_value;
+            memcpy(&old_value, &cur_p0, sizeof old_value);
+            memcpy(&new_value, &p0_local, sizeof new_value);
+            do_write = new_value >= old_value;
+        }
+    }
+    else if (!do_write) {
+        if (s->rem_q == 0xffffu) {
+            if ((hdr >> 14) & 1) {
+                if (p0_local > cur_p0) do_write = 1;
+            } else {
+                float cf = 0, nf = 0;
+                memcpy(&cf, &cur_p0, 4);
+                memcpy(&nf, &p0_local, 4);
+                if (isfinite(nf) && (!isfinite(cf) || nf > cf)) do_write = 1;
+            }
+        } else if (s->row >= 45 && s->row <= 48) {
+            if (p0_local > cur_p0 || (p0_local == cur_p0 && want_rem > cur_rem + 0.25f)) do_write = 1;
+        } else if (s->row == 5 || s->row == 15 || s->row == 16) {
+            if (p0_local > cur_p0 || want_rem > cur_rem + 0.25f) {
+                if (cur_p0 > p0_local) p0_local = cur_p0;
+                if (cur_rem > want_rem) want_rem = cur_rem;
+                do_write = 1;
+            }
+        } else if (s->row == 10) {
+            if (s->param1 > cur_p1 || want_rem > cur_rem + 0.25f) do_write = 1;
+        } else if (s->row == 30) {
+            if (want_rem > cur_rem + 0.25f || (p0_local != cur_p0 && want_rem >= cur_rem - 0.5f)) do_write = 1;
+        } else if (want_rem > cur_rem + 0.25f) {
+            do_write = 1;
+        }
+    }
+    if (!do_write) return;
+
+    memcpy((void *)(uintptr_t)(slot + 0x08), &p0_local, 4);
+    memcpy((void *)(uintptr_t)(slot + 0x0c), &s->param1, 4);
+    memcpy((void *)(uintptr_t)(slot + 0x10), &s->param2, 4);
+    if (s->row == 5 || s->row == 15 || s->row == 16) {
+        uint8_t stk = (uint8_t)(p0_local > 255 ? 255 : p0_local);
+        uint64_t off = s->row == 5 ? ST_ANCHOR : s->row == 15 ? ST_DECOY : ST_BARRIER;
+        memcpy((void *)(uintptr_t)(st + off), &stk, 1);
+    }
+    uint64_t new_hdr = (hdr & ~(0xffull << 18)) | (((uint64_t)(uint8_t)app_idx) << 18);
+    memcpy((void *)(uintptr_t)slot, &new_hdr, 8);
+    if (s->rem_q == 0xffffu) {
+        float inf = -1.0f;
+        memcpy((void *)(uintptr_t)(slot + 0x20), &inf, 4);
+    } else {
+        float init_s = s->init_q > 0 ? (float)s->init_q * 0.1f : want_rem;
+        if (init_s < want_rem) init_s = want_rem;
+        if (cur_max < init_s) memcpy((void *)(uintptr_t)(slot + 0x18), &init_s, 4);
+        memcpy((void *)(uintptr_t)(slot + 0x1c), &init_s, 4);
+        if (added || !force_exact || fabsf(cur_rem - want_rem) > 0.35f)
+            memcpy((void *)(uintptr_t)(slot + 0x20), &want_rem, 4);
+    }
+}
+
+static void status_mirror(Cpu *c, uint64_t st, uint64_t target_actor, const MpEffect *want, int want_n,
+                          const uint64_t *grace_until, uint64_t now_ns) {
+    if (!st) return;
+    uint64_t want_mask = 0;
+    for (int i = 0; i < want_n; i++) {
+        if (want[i].row >= 1 && want[i].row <= MP_STATUS_ROW_MAX) want_mask |= 1ull << want[i].row;
+    }
+    // Free obsolete slots before adding replacements to a full native holder.
+    uint64_t cnt = 0;
+    if (!plat_mem_read(st + ST_COUNT, &cnt, 8)) return;
+    if (cnt > ST_SLOT_MAX) cnt = ST_SLOT_MAX;
+    uint8_t to_rem[ST_SLOT_MAX];
+    int rn = 0, spare = ST_SLOT_MAX - want_n;
+    for (uint64_t i = 0; i < cnt; i++) {
+        uint64_t hdr = 0;
+        if (!plat_mem_read(st + ST_SLOTS + i * ST_SLOT_SIZE, &hdr, 8)) continue;
+        int row = (int)(hdr & 0x3ffu);
+        if (row < 1 || row > MP_STATUS_ROW_MAX) continue;
+        if ((want_mask >> row) & 1) continue;
+        if (spare > 0 && grace_until && now_ns < grace_until[row]) {
+            spare--;
+            continue;
+        }
+        to_rem[rn++] = (uint8_t)row;
+    }
+    combat.in_status_mirror = 1;
+    for (int i = 0; i < rn; i++)
+        rt_call(c, MOD_MAIN_BASE + FN_AIL_REMOVE, 4, st, (uint64_t)to_rem[i], (uint64_t)0, (uint64_t)1);
+    for (int i = 0; i < want_n; i++) status_apply_one(c, st, target_actor, &want[i], 1, 0);
+    combat.in_status_mirror = 0;
+}
+
+static void grant_push(int target_slot, const MpEffect *s, uint64_t now_ns) {
+    if (target_slot < 0 || target_slot >= MP_CHARS) return;
+    if (!++combat.grant_seq) combat.grant_seq = 1;
+    if (combat.out_grants_n >= MP_GRANTS) {
+        memmove(&combat.out_grants[0], &combat.out_grants[1], (size_t)(MP_GRANTS - 1) * sizeof *combat.out_grants);
+        combat.out_grants_n = MP_GRANTS - 1;
+    }
+    combat.out_grants[combat.out_grants_n++] = (OutGrant){
+        .g = {.target = (uint8_t)target_slot, .seq = combat.grant_seq, .st = *s},
+        .at_ns = now_ns,
+    };
+}
+
+// onStatusAdded post-hook (main+0x1c5514): immediately forward equal- or shorter-duration local buff refreshes onto
+// remote-held party mates so Activity/Healing Amulet (Eff 183) fires on their holder.
+void mp_game_status_added(uint64_t actor, uint32_t row, uint32_t applier_idx) {
+    if (!mp_on || !actor || !combat.in_party_multi || combat.in_status_mirror ||
+        __atomic_load_n(&mp_in_chain_now, __ATOMIC_RELAXED))
+        return;
+    if (!((row >= 1 && row <= 18) || (row >= 45 && row <= 48))) return;
+    uint32_t h = 0;
+    if (!plat_mem_read(actor + 0xd0, &h, 4) || !h) return;
+    int ts = slot_of_handle(h);
+    uint8_t as = slot_of_actor_idx((int)applier_idx);
+    if (!remote_fighter(ts) || as >= MP_CHARS || remote_fighter(as) || as == (uint8_t)ts) return;
+    uint64_t st = world_rd64(actor + 0x38);
+    if (!st) return;
+    MpEffect list[MP_STATUS_MAX];
+    int n = status_read_list(st, list, MP_STATUS_MAX, 0, 9);
+    uint64_t now_ns = plat_now_ns();
+    for (int i = 0; i < n; i++) {
+        if (list[i].row == (uint8_t)row) {
+            list[i].applier = as;
+            grant_push(ts, &list[i], now_ns);
+            combat.mate_grant_grace[ts][row] = now_ns + SEC_NS;
+            if (sCombatWorld) mp_client_support(combat.map, mp_support_read);
+            break;
+        }
+    }
+}
+
+// HitManager::addAggro hook (main+0x20d9b8): suppress local periodic aggro broadcasts (e.g. Eff 82 Feather) for
+// remote-owned characters so enemy owners use their holder's exact synced aggro without oscillation.
+int mp_game_add_aggro_drop(uint64_t req_ptr) {
+    if (!mp_on || !req_ptr || !combat.in_party_multi || __atomic_load_n(&mp_in_chain_now, __ATOMIC_RELAXED)) return 0;
+    uint8_t src_idx = 0xff;
+    if (!plat_mem_read(req_ptr + 4, &src_idx, 1)) return 0;
+    uint8_t s = slot_of_actor_idx((int)src_idx);
+    return remote_fighter(s);
+}
+
+static float aggro_read_slot(uint64_t st, int actor_idx) {
+    if (!st || actor_idx < 0 || actor_idx >= 0xbe) return 0.0f;
+    uint64_t ent = world_rd64(st + ST_AGGRO_TBL + (uint64_t)actor_idx * 8ull);
+    float b[3] = {0, 0, 0};
+    if (!ent || !plat_mem_read(ent + 0x04, b, 12)) return 0.0f;
+    float sum = b[0] + b[1] + b[2];
+    return isfinite(sum) && sum > 0.0f ? sum : 0.0f;
+}
+
+static void aggro_write_slot(Cpu *c, uint64_t st, int actor_idx, float want) {
+    if (!st || actor_idx < 0 || actor_idx >= 0xbe || !isfinite(want) || want < 0.0f) return;
+    uint64_t ent = world_rd64(st + ST_AGGRO_TBL + (uint64_t)actor_idx * 8ull);
+    if (ent) {
+        float b[3] = {want, 0.0f, 0.0f};
+        memcpy((void *)(uintptr_t)(ent + 0x04), b, 12);
+    } else if (want > 1.0f) {
+        uint64_t vt = world_rd64(st);
+        uint64_t fn = vt ? world_rd64(vt + 0x398) : 0;
+        if (fn) {
+            c->v[0] = 0;
+            memcpy(&c->v[0], &want, 4);
+            rt_call(c, fn, 3, st, (uint64_t)(uint32_t)actor_idx, (uint64_t)0);
+        }
+    }
+}
+
+// ---- party mates, support (heals/revives/cleanses/buff grants) and party statuses
+
+static int match_foes(const MpPose *local, const MpPose *peer, int8_t matches[MP_FOES]);
+
+void mp_mates_read(Cpu *c, uint64_t g, const MpParty *party, MpPose *me) {
+    int i = mp_me_in(party);
+    int fights = (me->flags & MP_POSE_BATTLE) != 0;
+    for (int s = 0; i >= 0 && s < mp_chars(party->mode); s++) {
+        uint32_t h = party->owner[s] == i ? mp_member_of(g, s) : 0;
+        uint32_t body = h ? mp_body_of(g, s) : 0;
+        MpMate *m = &me->mates[me->mates_n];
+        if (!body || !mp_read_pos_yaw(c, g, body, m->pos, &m->yaw)) continue;
+        m->slot = (int8_t)s;
+        m->hp = mp_hp_get(c, g, h);
+        int drawn = 0;
+        mp_anim_read(c, g, body, &m->mot_hash, &m->mot_time_q, &m->move_speed_q, &drawn);
+        m->mot_flags = (uint8_t)((drawn ? 1 : 0) | (m->hp == 0 ? 2 : 0));
+        uint64_t actor = fights ? mp_battle_actor(c, body) : 0;
+        if (actor) {
+            uint8_t flags = 0;
+            if (plat_mem_read(actor + 0x189, &flags, 1) && (flags & 2)) m->mot_flags |= MP_MATE_INCAP;
+            if (*(uint8_t *)(uintptr_t)(actor + 0x1e5)) m->mot_flags |= MP_MATE_REACTION;
+            uint64_t status = world_rd64(actor + 0x38);
+            if (status) m->st_n = (uint8_t)status_read_list(status, m->st, MP_STATUS_MAX, 0, 0);
+        }
+        MpBattleAction *action = &combat.my_act[s];
+        read_action(action, actor, 0, 0);
+        m->action = *action;
+        me->mates_n++;
+    }
+}
+
+void mp_heals_take(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
+    int i = mp_me_in(&v->party);
+    int fights = (me->flags & MP_POSE_BATTLE) != 0;
+    for (int t = 0; t < MP_SEEN; t++) {
+        if (!combat.support_seen[t].name[0]) continue;
+        int live = 0;
+        for (int k = 0; i >= 0 && k < v->peers_n; k++) {
+            const MpPose *p = &v->peers[k].pose;
+            live |= p->map == me->map && mp_in_range(me->pos, p->pos) &&
+                    mp_party_find(&v->party, v->peers[k].name) >= 0 &&
+                    mp_name_eq(combat.support_seen[t].name, v->peers[k].name);
+        }
+        if (!live) memset(&combat.support_seen[t], 0, sizeof combat.support_seen[t]);
+    }
+    for (int k = 0; i >= 0 && k < v->peers_n; k++) {
+        const MpPose *p = &v->peers[k].pose;
+        const char *name = v->peers[k].name;
+        if (p->map != me->map || !mp_in_range(me->pos, p->pos) || mp_party_find(&v->party, name) < 0) continue;
+        int idx = -1, free_idx = -1;
+        for (int t = 0; t < MP_SEEN; t++) {
+            if (combat.support_seen[t].name[0] && mp_name_eq(combat.support_seen[t].name, name)) { idx = t; break; }
+            if (!combat.support_seen[t].name[0] && free_idx < 0) free_idx = t;
+        }
+        int known = idx >= 0;
+        if (idx < 0) idx = free_idx;
+        if (idx < 0) continue;
+        SupportSeen *seen = &combat.support_seen[idx];
+        if (!known) memset(seen, 0, sizeof *seen);
+        snprintf(seen->name, MP_NAME, "%s", name);
+
+        for (int s = 0; s < MP_CHARS; s++) {
+            uint32_t d = p->healed[s] - seen->healed[s];
+            seen->healed[s] = p->healed[s];
+            int new_rev = known && p->revive_seq[s] && p->revive_seq[s] != seen->revive_seq[s];
+            seen->revive_seq[s] = p->revive_seq[s];
+            int new_cln = known && p->cleanse_seq[s] && p->cleanse_seq[s] != seen->cleanse_seq[s];
+            seen->cleanse_seq[s] = p->cleanse_seq[s];
+            if (v->party.owner[s] != i) continue;
+
+            uint32_t h = mp_member_of(g, s);
+            uint32_t body = h ? mp_body_of(g, s) : 0;
+            uint64_t actor = body ? mp_battle_actor(c, body) : 0;
+            uint64_t st = actor ? world_rd64(actor + 0x38) : 0;
+            uint64_t stats = h ? mp_stats(c, g, h) : 0;
+            uint32_t hp = 0, max = 0;
+            if (stats) {
+                plat_mem_read(stats + HP, &hp, 4);
+                plat_mem_read(stats + HP_MAX, &max, 4);
+            }
+            if (new_rev && fights && actor && hp == 0) {
+                float ratio = max > 0 ? (float)p->revive_hp[s] / (float)max : 0.5f;
+                if (!isfinite(ratio) || ratio < 0.1f) ratio = 0.1f;
+                if (ratio > 1.0f) ratio = 1.0f;
+                c->v[0] = 0;
+                memcpy(&c->v[0], &ratio, 4);
+                rt_call(c, MOD_MAIN_BASE + FN_REVIVE, 3, actor, (uint64_t)0, (uint64_t)p->revive_buff[s]);
+                combat.revive_fix_hp[s] = p->revive_hp[s];
+                combat.revive_fix_ticks[s] = 15;
+            }
+            if (combat.revive_fix_ticks[s] > 0) {
+                if (hp > 0 && stats && max > 0) {
+                    // Match reviver's exact post-Eff-85 HP once the queued revive resolves (avoids double Eff 85 add).
+                    uint32_t want_hp = combat.revive_fix_hp[s] < max ? combat.revive_fix_hp[s] : max;
+                    if (want_hp > 0 && hp > want_hp) {
+                        memcpy((void *)(uintptr_t)(stats + HP), &want_hp, 4);
+                        hp = want_hp;
+                    }
+                    combat.revive_fix_ticks[s] = 0;
+                } else {
+                    combat.revive_fix_ticks[s]--;
+                }
+            }
+            if (known && d && d < 0x80000000u && stats && hp > 0 && hp < max && !(st && status_has_row(st, 28))) {
+                hp = d < max - hp ? hp + d : max;
+                memcpy((void *)(uintptr_t)(stats + HP), &hp, 4);
+            }
+            if (new_cln && fights && st) {
+                rt_call(c, MOD_MAIN_BASE + FN_AIL_CLEAR, 3, st, (uint64_t)6, (uint64_t)1);
+            }
+        }
+        // Apply Buff/HoT grants cast by this peer onto our locally-owned characters (arts, field rings, Resonant Flag).
+        if (!known || !fights) {
+            seen->grant_last_seq = p->grants_n ? p->grants[p->grants_n - 1].seq : 0;
+        }
+        else {
+            int first = 0;
+            for (int j = 0; j < p->grants_n; j++) {
+                if (p->grants[j].seq == seen->grant_last_seq) first = j + 1;
+            }
+            for (int j = first; j < p->grants_n; j++) {
+                const MpGrant *gr = &p->grants[j];
+                if (gr->target < MP_CHARS && v->party.owner[gr->target] == i) {
+                    uint32_t body = mp_body_of(g, gr->target);
+                    uint64_t actor = body ? mp_battle_actor(c, body) : 0;
+                    uint64_t st = actor ? world_rd64(actor + 0x38) : 0;
+                    uint8_t incap = 0;
+                    if (st && plat_mem_read(st + ST_INCAP_OFF, &incap, 1) && (incap & 0x40)) break;   // wait for queued revive
+                    if (st) status_apply_one(c, st, actor, &gr->st, 0, 1);
+                }
+                seen->grant_last_seq = gr->seq;
+            }
+        }
+    }
+}
+
+static void place_mate_motion(Cpu *c, uint64_t g, uint32_t body, const MpPeer *peer, const MpMate *mate, uint64_t now_ns, int move, float alpha) {
+    MpSmooth *sm = &combat.mate_sm[mate->slot];
+    if (!move) {
+        sm->target_ns = 0;
+        return;
+    }
+    mp_smooth_step(sm, mate->pos, mate->yaw, mate->mot_hash, peer->pose.baseline, peer->pose.sample_ms, peer->sample_ns, peer->ns, now_ns);
+    mp_entity_place(c, g, body, sm->pos, sm->yaw, alpha, 1);
+}
+
+static int newer_motion(const MpSmooth *sm, const MpPeer *peer) {
+    return sm->target_ns && (peer->pose.baseline != sm->baseline || (int32_t)(peer->pose.sample_ms - sm->sample_ms) > 0);
+}
+
+static void animate_mate(Cpu *c, uint64_t g, uint32_t body, const MpMate *mate, int play, int fights) {
+    int slot = mate->slot;
+    MpAnimation *animation = &combat.mate_animation[slot];
+    uint64_t object = rt_call(c, MOD_MAIN_BASE + FN_OBJ, 2, g + 0x208, (uint64_t)body);
+    uint32_t state = 0;
+    if (object && plat_mem_read(object + 0xb8, &state, sizeof state) && state == 5) {
+        mp_anim_release(c, g, body, animation);
+        return;
+    }
+    if (play && fights) {
+        uint64_t actor = mp_battle_actor(c, body);
+        plat_mutex_lock(&action_lock);
+        RemoteAction remote = combat.remote_act[slot];
+        plat_mutex_unlock(&action_lock);
+        int reacting = actor && *(uint8_t *)(uintptr_t)(actor + 0x1e5);
+        if (actor && !reacting && !(mate->mot_flags & (2 | MP_MATE_INCAP | MP_MATE_REACTION)) && remote.playing &&
+            remote.issued_seq == mate->action.seq && mate->action.kind == remote.action.kind) {
+            mp_anim_follow_combat(c, g, body, mate->mot_hash, mate->mot_time_q, MP_ANIM_ART, &combat.mate_sm[slot], animation);
+            return;
+        }
+        play = actor && !reacting && *(uint8_t *)(uintptr_t)(actor + 0x3b7) == 2 && (mate->action.kind == 2 || (mate->mot_flags & MP_MATE_REACTION)) && !remote.pending;
+        if (play) {
+            mp_anim_follow_combat(c, g, body, mate->mot_hash, mate->mot_time_q, mate->move_speed_q, &combat.mate_sm[slot], animation);
+            return;
+        }
+    }
+    if (play) {
+        mp_anim_apply(c, g, body, mate->mot_hash, mate->mot_time_q, mate->move_speed_q, mate->mot_flags & 1, &combat.mate_sm[slot], animation);
+    }
+    else if (animation->hash) {
+        mp_anim_release(c, g, body, animation);
+    }
+}
+
+static void apply_foe_motion(Cpu *c, uint64_t g, const MpPeer *peer, const MpPose *me, uint64_t now_ns);
+
+void mp_mates_motion_apply(Cpu *c, uint64_t g, const MpView *view, const MpPose *me) {
+    if (!combat.in_party_multi || sCombatWorld != g || me->map != combat.map) return;
+    uint64_t now_ns = plat_now_ns();
+    int field = !(me->flags & MP_POSE_BATTLE) && !mp_in_battle_now(g);
+    for (int index = 0; index < view->peers_n; index++) {
+        const MpPeer *peer = &view->peers[index];
+        const MpPose *p = &peer->pose;
+        if (p->map != me->map || p->event[0] || (p->flags & MP_POSE_PAUSED) || mp_pose_in_chain(p) || !mp_in_range(me->pos, p->pos)) continue;
+        int holder = mp_party_find(&view->party, peer->name);
+        if (holder < 0) continue;
+        for (int jndex = 0; jndex < p->mates_n; jndex++) {
+            const MpMate *mate = &p->mates[jndex];
+            int slot = mate->slot;
+            if (slot < 0 || slot >= MP_CHARS || !combat.led[slot].comp || !combat.mate_of[slot] || !newer_motion(&combat.mate_sm[slot], peer)) continue;
+            if (view->party.owner[slot] != holder || !mp_name_eq(combat.mate_holder[slot], peer->name)) continue;
+            if (view->party.mode == MP_MODE_BASE && !mp_link_pose_matches(slot, p)) continue;
+            uint32_t body = mp_body_of(g, slot);
+            if (!body || body != combat.led[slot].body || mp_component(c, mp_entity(c, g, body), TRANSFORM_TYPE) != combat.led[slot].comp) continue;
+            place_mate_motion(c, g, body, peer, mate, now_ns, 1, -1);
+            if (field && !(p->flags & MP_POSE_BATTLE)) animate_mate(c, g, body, mate, 1, 0);
+            if ((me->flags & p->flags & MP_POSE_BATTLE) && remote_fighter(slot)) animate_mate(c, g, body, mate, 1, 1);
+        }
+        if ((me->flags & MP_POSE_BATTLE) && (p->flags & MP_POSE_BATTLE) && p->foes_n) apply_foe_motion(c, g, peer, me, now_ns);
+    }
+}
+
+void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
+    uint8_t now[MP_CHARS] = {0};
+    uint8_t fighting_mates = 0;
+    char next_holder[MP_CHARS][MP_NAME] = {0};
+    int i = mp_me_in(&v->party);
+    int spectating = i >= 0 && (watch || mp_party_pick(&v->party, i, 0) < 0);
+    int fights = (me->flags & MP_POSE_BATTLE) != 0, chain = mp_in_chain(), my_slot = mp_slot_of(me->chr);
+    uint64_t now_ns = plat_now_ns();
+    for (int k = 0; k < v->peers_n; k++) {
+        const MpPose *p = &v->peers[k].pose;
+        const char *peer_name = v->peers[k].name;
+        int holder = mp_party_find(&v->party, peer_name);
+        if (holder < 0 || p->event[0] || p->map != me->map || !mp_in_range(me->pos, p->pos)) continue;
+        int8_t matches[MP_FOES];
+        if (fights && ((p->flags & (MP_POSE_BATTLE | MP_POSE_PAUSED)) != MP_POSE_BATTLE || !match_foes(me, p, matches))) continue;
+        for (int j = 0; j < p->mates_n; j++) {
+            const MpMate *m = &p->mates[j];
+            if (v->party.owner[m->slot] != holder || (!spectating && m->slot == my_slot)) continue;
+            uint32_t h = mp_member_of(g, m->slot);
+            if (!h) continue;
+            uint32_t body = mp_body_of(g, m->slot);
+            int hidden = v->party.mode == MP_MODE_BASE && !mp_link_pose_matches(m->slot, p);
+            int same_holder = combat.mate_of[m->slot] && combat.mate_handle[m->slot] == h && combat.mate_body[m->slot] == body && mp_name_eq(combat.mate_holder[m->slot], peer_name);
+            if (!same_holder) {
+                if (combat.mate_of[m->slot]) release_mate(c, g, m->slot);
+                memset(&combat.mate_sm[m->slot], 0, sizeof combat.mate_sm[m->slot]);
+                combat.mate_animation[m->slot] = (MpAnimation){.drawn = -1};
+                memset(&combat.remote_act[m->slot], 0, sizeof combat.remote_act[m->slot]);
+                memset(&combat.mate_snap[m->slot], 0, sizeof combat.mate_snap[m->slot]);
+                memset(combat.mate_grant_grace[m->slot], 0, sizeof combat.mate_grant_grace[m->slot]);
+            }
+            mute_collision(c, g, m->slot, !hidden && !(fights && (p->flags & MP_POSE_BATTLE)) ? body : 0);
+            if (!hidden) {
+                int peer_paused = (p->flags & MP_POSE_PAUSED) != 0;
+                uint64_t comp = mp_component(c, mp_entity(c, g, body), TRANSFORM_TYPE);
+                // Always zero local AI stick-push via push_hook (both field and battle) so local follower/battle AI
+                // never fights our velocity-smoothed remote pose.
+                combat.led[m->slot].comp = comp;
+                combat.led[m->slot].body = body;
+                int staged = chain || mp_pose_in_chain(p);
+                place_mate_motion(c, g, body, &v->peers[k], m, now_ns, !staged, 1);
+                // Field encounters wait on the native party AI even while another player drives this body.
+                animate_mate(c, g, body, m, !peer_paused && !staged, fights || (p->flags & MP_POSE_BATTLE));
+                if (fights && !staged) {
+                    RemoteAction *remote = &combat.remote_act[m->slot];
+                    int8_t form = v->party.mode == MP_MODE_BASE ? (int8_t)mp_pose_form(m->slot, p) : -1;
+                    if (remote->form != form) *remote = (RemoteAction){0};
+                    remote->form = form;
+                    remote->handle = body;
+                    remote->index = (uint8_t)m->slot;
+                    remote->member = (uint8_t)holder;
+                    observe_action(remote, m->action);
+                }
+                // Detect local Buff/HoT grants (including Resonant Flag & field rings), then mirror holder statuses.
+                if (fights && !chain) {
+                    uint64_t actor = mp_battle_actor(c, body);
+                    uint64_t st = actor ? world_rd64(actor + 0x38) : 0;
+                    if (actor && st) {
+                        if (combat.mate_snap[m->slot].valid) {
+                            MpEffect cur_bh[MP_STATUS_MAX];
+                            int cur_n = status_read_list(st, cur_bh, MP_STATUS_MAX, 0, 9 /*Buff|HoT*/);
+                            const MateSnap *snap = &combat.mate_snap[m->slot];
+                            for (int a = 0; a < cur_n; a++) {
+                                // Ignore self-applied buffs & system/Interlink Invincible on remote bodies.
+                                if (cur_bh[a].applier == (uint8_t)m->slot) continue;
+                                if ((cur_bh[a].row == 12 || cur_bh[a].row == 19) && cur_bh[a].applier == 0xff) continue;
+                                const MpEffect *prev = NULL;
+                                for (int b = 0; b < snap->n; b++)
+                                    if (snap->st[b].row == cur_bh[a].row) { prev = &snap->st[b]; break; }
+                                int is_new = !prev ||
+                                    (cur_bh[a].rem_q != 0xffffu && prev->rem_q != 0xffffu && cur_bh[a].rem_q > prev->rem_q + 5) ||
+                                    ((cur_bh[a].row == 4 || cur_bh[a].row == 18 || cur_bh[a].row == 5 ||
+                                      cur_bh[a].row == 15 || cur_bh[a].row == 16) && cur_bh[a].param0 > prev->param0) ||
+                                    (cur_bh[a].row == 10 && cur_bh[a].param1 > prev->param1);
+                                if (is_new) {
+                                    grant_push(m->slot, &cur_bh[a], now_ns);
+                                    combat.mate_grant_grace[m->slot][cur_bh[a].row] = now_ns + SEC_NS;
+                                }
+                            }
+                        }
+                        uint8_t fl89 = 0;
+                        if (plat_mem_read(actor + 0x189, &fl89, 1)) {
+                            uint8_t want_fl = (uint8_t)((fl89 & ~2u) | ((m->mot_flags & MP_MATE_INCAP) ? 2u : 0u));
+                            if (want_fl != fl89) memcpy((void *)(uintptr_t)(actor + 0x189), &want_fl, 1);
+                        }
+                        status_mirror(c, st, actor, m->st, m->st_n, combat.mate_grant_grace[m->slot], now_ns);
+                        combat.mate_snap[m->slot].n =
+                            (uint8_t)status_read_list(st, combat.mate_snap[m->slot].st, MP_STATUS_MAX, 0, 9);
+                        combat.mate_snap[m->slot].valid = 1;
+                    }
+                }
+            } else {
+                combat.remote_act[m->slot] = (RemoteAction){0};
+                combat.led[m->slot].comp = 0;
+                combat.mate_sm[m->slot].target_ns = 0;
+                mp_anim_release(c, g, body, &combat.mate_animation[m->slot]);
+            }
+            mp_hp_set(c, g, h, m->hp);
+            combat.mate_handle[m->slot] = h;
+            combat.mate_body[m->slot] = body;
+            now[m->slot] = 1;
+            if (fights) fighting_mates |= (uint8_t)(1u << m->slot);
+            snprintf(next_holder[m->slot], MP_NAME, "%s", peer_name);
+        }
+    }
+    for (int s = 0; s < MP_CHARS; s++) {
+        if (!now[s]) combat.led[s].comp = 0;
+        if (combat.mate_of[s] && !now[s]) {
+            release_mate(c, g, s);
+            combat.mate_animation[s] = (MpAnimation){.drawn = -1};
+            memset(&combat.remote_act[s], 0, sizeof combat.remote_act[s]);
+            memset(&combat.mate_snap[s], 0, sizeof combat.mate_snap[s]);
+        }
+    }
+    memcpy(combat.mate_of, now, sizeof now);
+    combat.fighting_mates = fighting_mates;
+    memcpy(combat.mate_holder, next_holder, sizeof next_holder);
+}
+
+void mp_support_read(MpPose *me) {
+    uint64_t now_ns = plat_now_ns();
+    memcpy(me->healed, combat.healed, sizeof combat.healed);
+    memcpy(me->revive_seq, combat.revive_seq, sizeof combat.revive_seq);
+    memcpy(me->revive_hp, combat.revive_hp, sizeof combat.revive_hp);
+    memcpy(me->revive_buff, combat.revive_buff, sizeof combat.revive_buff);
+    memcpy(me->cleanse_seq, combat.cleanse_seq, sizeof combat.cleanse_seq);
+    int gn = 0;
+    for (int k = 0; k < combat.out_grants_n; k++) {
+        if (mp_elapsed_ns(now_ns, combat.out_grants[k].at_ns) < 1500000000ull) {
+            combat.out_grants[gn] = combat.out_grants[k];
+            me->grants[gn] = combat.out_grants[k].g;
+            gn++;
+        }
+    }
+    combat.out_grants_n = gn;
+    me->grants_n = (uint8_t)gn;
+}
+
+// ---- interlinks and chain attacks
+
+int mp_fused(int pair, uint64_t* at) {
+    *at = 0;
+    if (__atomic_load_n(&mp_mode_fr, __ATOMIC_ACQUIRE) || (unsigned)pair >= 3) return -1;
+    uint64_t links = world_rd64(world_rd64(MOD_MAIN_BASE + LINKS));
+    if (links) *at = links + pair * LINK;
+    uint32_t body = 0;
+    if (!*at || !plat_mem_read(*at + LINK_BODY, &body, sizeof body) || !body) return -1;
+    int half = __atomic_load_n(&sLinkHolder[pair], __ATOMIC_ACQUIRE);
+    if (!half) half = *(uint8_t*)(uintptr_t)(*at + LINK_LEAD);
+    return half == 1 || half == 2 ? pair * 2 + half - 1 : -1;
+}
+
+int mp_link_form(int slot) {
+    if ((unsigned)slot >= 6) return 0;
+    uint64_t at;
+    int holder = mp_fused(slot / 2, &at);
+    if (!at) return 0;
+    const uint8_t* record = (const uint8_t*)(uintptr_t)at;
+    if (record[LINK_STEP] || (holder >= 0 && holder != slot)) return -1;
+    return holder < 0 ? 0 : record[LINK_FORM];
+}
+
+int mp_link_pose_matches(int slot, const MpPose* pose) {
+    int form = mp_link_form(slot);
+    return form >= 0 && form == mp_pose_form(slot, pose);
+}
+
+static void mirror_link_form(Cpu* c, uint8_t* record, int form) {
+    if (record[LINK_STEP] || record[LINK_FORM] == form) return;
+    uint32_t body;
+    memcpy(&body, record + LINK_BODY, sizeof body);
+    uint64_t actor = mp_battle_actor(c, body);
+    if (actor && (rt_call(c, MOD_MAIN_BASE + FN_LINK_SWAP_OK, 1, actor) & 1)) {
+        // Same request as the native form switch (main+22cbd0); XC3 keeps the heat and replaces the body.
+        record[LINK_LEAD] = (uint8_t)form;
+        record[LINK_STEP] = LINK_SWAP;
+        record[LINK_HOW] = 0;
+    }
+}
+
+static uint8_t link_heat(const uint8_t* record) {
+    float current, maximum;
+    memcpy(&current, record + LINK_HEAT, sizeof current);
+    memcpy(&maximum, record + LINK_HEAT + 4, sizeof maximum);
+    if (!(maximum > 0.0f) || !(current > 0.0f)) return 0;
+    if (record[LINK_OVERHEAT] && record[LINK_STEP] >= 100 && current >= maximum) return 255;
+    return (uint8_t)fminf(254.0f, floorf(255.0f * fminf(current / maximum, 1.0f) + 0.5f));
+}
+
+void mp_link_release_check(Cpu* c) {
+    uint64_t pair = c->x[22];
+    if (pair < 3 && __atomic_load_n(&sMirroredHeat[pair], __ATOMIC_ACQUIRE)) c->x[8] = 1;
+}
+
+static void mirror_link_heat(Cpu* c, uint64_t links, int pair, uint8_t* record, uint8_t heat) {
+    float fraction = heat / 255.0f;
+    if (heat < 255) rt_call(c, MOD_MAIN_BASE + FN_LINK_HOLD_HEAT, 2, links, (uint64_t)pair);
+    if (heat != link_heat(record)) {
+        memcpy(&c->v[0], &fraction, sizeof fraction);
+        rt_call(c, MOD_MAIN_BASE + FN_LINK_SET_HEAT, 2, links, (uint64_t)pair);
+    }
+    // XC3 emits actor event 11 on the rising 90% crossing (main+22adbc), subject to the battle event manager.
+    uint16_t previous = __atomic_exchange_n(&sMirroredHeat[pair], (uint16_t)(heat + 1), __ATOMIC_ACQ_REL);
+    if (previous && previous <= 230 && heat >= 230 && heat < 255) {
+        uint64_t events = world_rd64(world_rd64(MOD_MAIN_BASE + 0x1b4c868));
+        uint32_t body, bits;
+        memcpy(&body, record + LINK_BODY, sizeof body);
+        memcpy(&bits, &fraction, sizeof bits);
+        uint64_t actor = mp_battle_actor(c, body);
+        if (actor && events && !(rt_call(c, MOD_MAIN_BASE + FN_LINK_WARNING_BLOCK, 1, events) & 1)) {
+            rt_call(c, MOD_MAIN_BASE + FN_ACTOR_EVENT, 4, actor, (uint64_t)11, (uint64_t)bits, (uint64_t)0);
+        }
+    }
+    if (heat == 255 && record[LINK_STEP] < 100) {
+        record[LINK_STEP] = LINK_END;
+        memset(record + LINK_TIME, 0, sizeof(float));
+    }
+}
+
+void mp_links_share(Cpu* c, uint64_t g, const MpView* v, MpPose* me) {
+    int self = mp_me_in(&v->party);
+    if (self < 0 || v->party.mode != MP_MODE_BASE || __atomic_load_n(&mp_mode_fr, __ATOMIC_ACQUIRE)) {
+        release_links();
+        return;
+    }
+    uint64_t links = world_rd64(world_rd64(MOD_MAIN_BASE + LINKS));
+    if (!links) return;
+    const char* test = cfg_get("XC3_MP_LINK");
+    int test_slot = test ? atoi(test) : -1;
+    int battle = (me->flags & MP_POSE_BATTLE) && !mp_in_chain() && !me->event[0];
+    for (int pair = 0; pair < 3; pair++) {
+        uint8_t* record = (uint8_t*)(uintptr_t)(links + pair * LINK);
+        int half = __atomic_load_n(&sLinkHolder[pair], __ATOMIC_ACQUIRE);
+        if (!record[LINK_STEP] && !record[LINK_FORM]) half = 0;
+        else if (!half && record[LINK_LEAD] - 1u < 2) half = record[LINK_LEAD];
+        int first = 2 * pair, holder = half ? first + half - 1 : -1;
+        int want = holder >= 0 && v->party.owner[holder] == self ? holder : -1;
+        const MpPose* source = NULL;
+        int released = 0;
+        if (battle && want < 0 && test_slot >= first && test_slot < first + 2 && v->party.owner[test_slot] == self) {
+            want = test_slot;
+        }
+        for (int slot = first; battle && slot < first + 2; slot++) {
+            int owner = v->party.owner[slot];
+            if (owner < 0 || owner == self) continue;
+            const MpPose* peer = mp_find_party_peer(v, me->map, me->pos, owner);
+            if (!peer || (peer->flags & MP_POSE_PAUSED) || mp_pose_in_chain(peer) || peer->event[0]) continue;
+            if (slot == holder && !(peer->fused & (1 << slot))) released = 1;
+            if (!(peer->flags & MP_POSE_BATTLE) || !(peer->fused & (1 << slot)) || (want >= 0 && want <= slot)) continue;
+            int8_t matches[MP_FOES];
+            if (me->foes_n && peer->foes_n && !match_foes(me, peer, matches)) continue;
+            want = slot;
+            source = peer;
+        }
+        if (battle && want >= 0 && holder < 0 && !record[LINK_STEP] && (!source || source->fused_heat[pair] < 255)) {
+            uint64_t actor = mp_battle_actor(c, mp_member_of(g, want));
+            if (actor && rt_call(c, MOD_MAIN_BASE + FN_LINK_OK, 6, links, (uint64_t)pair, actor, (uint64_t)0, (uint64_t)0, (uint64_t)1)) {
+                record[LINK_LEAD] = (uint8_t)(1 + (want & 1));
+                record[LINK_CHR] = (uint8_t)(want + 1);
+                record[LINK_HOW] = 0;
+                record[LINK_STEP] = 1;
+                holder = want;
+            }
+        }
+        else if (source && holder >= 0) {
+            holder = want; // The lower initiating slot wins simultaneous split-pair requests.
+            if (record[LINK_FORM]) {
+                mirror_link_heat(c, links, pair, record, source->fused_heat[pair]);
+                mirror_link_form(c, record, 1 + ((source->fused_forms >> pair) & 1));
+            }
+        }
+        else if (released && want < 0 && record[LINK_FORM] && record[LINK_STEP] < 100) {
+            record[LINK_STEP] = LINK_END;
+            memset(record + LINK_TIME, 0, sizeof(float));
+        }
+        __atomic_store_n(&sLinkHolder[pair], holder < 0 ? 0 : 1 + (holder & 1), __ATOMIC_RELEASE);
+        if (!source || !record[LINK_FORM]) __atomic_store_n(&sMirroredHeat[pair], 0, __ATOMIC_RELEASE);
+        uint8_t heat = link_heat(record);
+        if (holder >= 0 && v->party.owner[holder] == self && (record[LINK_STEP] < 100 || (record[LINK_FORM] && heat == 255))) {
+            me->fused |= (uint8_t)(1 << holder);
+            if (record[LINK_LEAD] == 2) me->fused_forms |= (uint8_t)(1 << pair);
+            me->fused_heat[pair] = heat;
+        }
+    }
+}
+
+static int chain_fighter_slot(const uint8_t *state, int fidx) {
+    uint8_t n = state[CHAIN_FIGHTER_N];
+    if (n > MP_CHARS) n = MP_CHARS;
+    if (fidx < 0 || fidx >= n) return -1;
+    return mp_slot_of((int)state[CHAIN_FIGHTER_CHR + fidx * CHAIN_FIGHTER]);
+}
+
+// A substitute fighter can have an empty slot on both Art palettes (main+0x1b0aa4).
+static uint32_t chain_replay_art(Cpu *c, const uint8_t *state, int fighter, const MpPick *pick) {
+    uint32_t preferred = pick->art - 1u;
+    uint64_t registry = world_rd64(world_rd64(MOD_MAIN_BASE + ACTORS));
+    uint64_t actor = registry ? rt_call(c, MOD_MAIN_BASE + FN_CHAIN_FIGHTER, 2, registry, (uint64_t)state[CHAIN_FIGHTER_ACTOR + fighter * CHAIN_FIGHTER]) : 0;
+    uint64_t status = actor ? world_rd64(actor + 0x38) : 0;
+    for (uint32_t i = 0; status && i < 3; i++) {
+        uint32_t art = (preferred + i) % 3;
+        uint64_t row = status + 0x15a + art * 0x30;
+        if (*(uint16_t *)(uintptr_t)row || *(uint16_t *)(uintptr_t)(row + 3 * 0x30)) return art;
+    }
+    return preferred;
+}
+
+static int chain_find_fighter(const uint8_t *state, int party_slot) {
+    if (party_slot < 0 || party_slot >= MP_CHARS) return -1;
+    uint8_t n = state[CHAIN_FIGHTER_N];
+    if (n > MP_CHARS) n = MP_CHARS;
+    for (int i = 0; i < n; i++)
+        if (mp_slot_of((int)state[CHAIN_FIGHTER_CHR + i * CHAIN_FIGHTER]) == party_slot) return i;
+    return -1;
+}
+
+static uint32_t chain_actor_index(Cpu *c, uint64_t actors, uint8_t character, int form) {
+    if (!actors || !character) return 0xbe;
+    if (form) return (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_CHAIN_ACTOR_INDEX, 2, actors, (uint64_t)character);
+    return (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_CHAIN_BODY_INDEX, 3, actors, (uint64_t)character, (uint64_t)1);
+}
+
+static void chain_pair_share(Cpu *c, uint8_t *state, uint8_t ids[2], int apply) {
+    uint8_t *pair = state + CHAIN_PAIR;
+    uint64_t actors = world_rd64(world_rd64(MOD_MAIN_BASE + ACTORS));
+    if (!actors) return;
+    if (!apply) {
+        memset(ids, 0, 2);
+        for (int member = 0; member < 2; member++) {
+            if (pair[member] >= 0xbe || (!member && pair[0] == pair[1])) continue;
+            uint64_t actor = rt_call(c, MOD_MAIN_BASE + FN_CHAIN_FIGHTER, 2, actors, (uint64_t)pair[member]);
+            uint32_t character = actor ? *(uint32_t *)(uintptr_t)(actor + 0xd8) : 0;
+            if (character <= UINT8_MAX) ids[member] = (uint8_t)character;
+        }
+        return;
+    }
+    // The normal body can still be registered while its fighter is away from the chain roster.
+    int fighter = chain_find_fighter(state, mp_slot_of(ids[1]));
+    uint32_t body = fighter >= 0 ? state[CHAIN_FIGHTER_ACTOR + fighter * CHAIN_FIGHTER] : chain_actor_index(c, actors, ids[1], 0);
+    if (body >= 0xbe) return;
+    pair[1] = (uint8_t)body;
+    uint32_t form = chain_actor_index(c, actors, ids[0], 1);
+    pair[0] = form < 0xbe ? (uint8_t)form : pair[1];
+}
+
+static void chain_load_orders(Cpu *c, uint8_t *state, const uint8_t *orders) {
+    uint8_t *rows = state + CHAIN_ORDERS;
+    memcpy(rows, orders, 3 * 0x12);
+    rows[MP_ORDERS - 1] = orders[MP_ORDERS - 1];
+    // Each offered order carries the character ID as well as the starter's process-local battle actor index.
+    for (int index = 0; index < rows[MP_ORDERS - 1] && index < 3; index++) {
+        uint8_t *row = rows + index * 0x12;
+        if (row[8] == 0xbe) continue; // Paired orders resolve their actors from CHAIN_PAIR.
+        int character = row[9] >= 100 ? row[9] - 100 : row[9];
+        int fighter = chain_find_fighter(state, mp_slot_of(character));
+        uint32_t actor = fighter < 0 ? 0xbe : state[CHAIN_FIGHTER_ACTOR + fighter * CHAIN_FIGHTER];
+        if (fighter < 0 || row[9] >= 100) {
+            uint64_t actors = world_rd64(world_rd64(MOD_MAIN_BASE + ACTORS));
+            uint32_t registered = chain_actor_index(c, actors, (uint8_t)character, row[9] >= 100);
+            if (registered < 0xbe) actor = registered;
+            if (actor >= 0xbe && state[CHAIN_FIGHTER_N]) {
+                fighter = 0;
+                actor = state[CHAIN_FIGHTER_ACTOR];
+            }
+        }
+        row[8] = (uint8_t)actor;
+        if (row[10] < MP_CHARS && !(row[17] & 0x18)) row[10] = fighter >= 0 ? (uint8_t)fighter : UINT8_MAX;
+    }
+    state[CHAIN_BITS + 3] &= (uint8_t)~0x40;
+}
+
+static void chain_share_orders(Cpu *c, uint8_t *state) {
+    if (!ch.session || ch.aborted) return;
+    uint8_t round = (uint8_t)(ch.round + 1);
+    uint8_t *cards = ch.offers[round % 2];
+    if (ch.remote_flow && ch.offer == round) {
+        chain_load_orders(c, state, cards);
+        chain_pair_share(c, state, ch.pair, 1);
+    } else if (!ch.remote_flow) {
+        memcpy(cards, state + CHAIN_ORDERS, 3 * 0x12);
+        cards[MP_ORDERS - 1] = state[CHAIN_ORDERS + MP_ORDERS - 1];
+        chain_pair_share(c, state, ch.pair, 0);
+        ch.offer = round;
+    }
+}
+
+void mp_game_chain_orders(Cpu *c) {
+    uint8_t *state = (uint8_t *)(uintptr_t)c->x[0];
+    rt_call(c, MOD_MAIN_BASE + 0x1a9570, 1, c->x[0]);
+    chain_share_orders(c, state);
+}
+
+// Native enrollment can exclude a healthy fighter whose local BattleActor entered combat a tick later.
+static void chain_match_roster(Cpu *c, uint64_t g, uint8_t *state, const uint8_t roster[MP_CHARS]) {
+    uint8_t saved[MP_CHARS][CHAIN_FIGHTER];
+    uint8_t *rows = state + CHAIN_FIGHTER_BASE, *count = state + CHAIN_FIGHTER_N;
+    int n = *count;
+    ch.roster_set = 1;
+    if (n > MP_CHARS || !roster[0]) return;
+    uint64_t now = plat_now_ns();
+    if (!ch.roster_at) ch.roster_at = now;
+    memcpy(saved, rows, n * CHAIN_FIGHTER);
+    *count = 0;
+    for (int i = 0; i < MP_CHARS && roster[i]; i++) {
+        int slot = mp_slot_of(roster[i]), match = -1;
+        if (slot < 0 || chain_find_fighter(state, slot) >= 0) continue;
+        for (int j = 0; j < n; j++) {
+            int character = saved[j][CHAIN_FIGHTER_CHR - CHAIN_FIGHTER_BASE];
+            if (mp_slot_of(character) == slot) {
+                match = j;
+                break;
+            }
+        }
+        if (match >= 0) {
+            memcpy(rows + *count * CHAIN_FIGHTER, saved[match], CHAIN_FIGHTER);
+            ++*count;
+        } else {
+            uint32_t handle = mp_member_of(g, slot);
+            uint64_t actor = mp_battle_actor(c, handle);
+            if (actor && (*(uint32_t *)(uintptr_t)(actor + 0xd8) == roster[i] || slot == 6)) {
+                rt_call(c, MOD_MAIN_BASE + 0x1af080, 2, (uint64_t)(uintptr_t)state, actor);
+            }
+            else if (!actor && mp_slot_chr(g, slot) && mp_elapsed_ns(now, ch.roster_at) < SEC_NS) ch.roster_set = 0;
+        }
+    }
+    if (!*count) {
+        memcpy(rows, saved, n * CHAIN_FIGHTER);
+        *count = (uint8_t)n;
+    }
+}
+
+void mp_game_chain_intro(Cpu *c) {
+    uint64_t ready = rt_call(c, MOD_MAIN_BASE + 0x1a8c08, 1, c->x[0]);
+    c->x[0] = ch.joined == CHAIN_ACTIVE && !ch.aborted && (!ch.offer || !ch.roster_set) ? 0 : ready;
+}
+
+// The fighter HUD replies with character ID, Art index, confirm and cancel at main+0x1b09f0.
+void mp_game_chain_art_pick(Cpu *c) {
+    uint32_t *reply = (uint32_t *)(uintptr_t)c->x[1];
+    if (sChainArtReply) {
+        memcpy(reply, sChainArtReply, 10);
+        c->x[0] = 1;
+        return;
+    }
+    c->x[0] = rt_call(c, MOD_MAIN_BASE + 0x1b078c, 2, c->x[0], c->x[1]);
+    if (!(c->x[0] & 1) || !ch.session || ch.aborted) return;
+    if (ch.remote_flow) {
+        // Consume local HUD input, but only an accepted picker reply may start an Art on this game.
+        memset((uint8_t *)reply + 8, 0, 2);
+        return;
+    }
+    if (ch.chose != CHAIN_WHO || !((uint8_t *)reply)[8] || reply[1] >= 3) return;
+    const uint8_t *state = (const uint8_t *)(uintptr_t)c->x[20];
+    int slot = mp_slot_of((int)reply[0]);
+    int fighter = chain_find_fighter(state, slot);
+    if (fighter < 0) {
+        fighter = state[CHAIN_CURSOR];
+        slot = chain_fighter_slot(state, fighter);
+    }
+    if (slot < 0 || state[CHAIN_PHASE] != CHAIN_WHO) return;
+    MpPick *pick = &ch.made[ch.picks % MP_PICKS];
+    pick->menu = CHAIN_WHO;
+    pick->cursor[0] = (uint8_t)slot;
+    pick->cursor[1] = (uint8_t)fighter;
+    pick->art = (uint8_t)(reply[1] + 1);
+    ch.last = (uint8_t)slot;
+    mp_client_chain_pick(ch.session, ch.round, ch.picks, pick);
+}
+
+// Out-of-range dispatch entries keep the current native phase for another tick.
+void mp_game_chain_finisher(Cpu *c) {
+    uint32_t phase = (uint32_t)c->x[23];
+    if (!chain_result.controller || ch.aborted || !ch.picks || (phase != 107 && phase != 153 && phase != 180)) return;
+    const uint8_t *state = (const uint8_t *)(uintptr_t)c->x[19];
+    if (phase == 107) {
+        Cpu call = *c;
+        if (!(state[CHAIN_BITS + 1] & 1) || !(rt_call(&call, MOD_MAIN_BASE + 0x245848, 1, c->x[27]) & 1)) {
+            c->x[8] = UINT32_MAX;
+            return;
+        }
+    }
+    uint64_t now = plat_now_ns();
+    if (ch.finisher_ready != ch.picks) {
+        ch.finisher_ready = ch.picks;
+        ch.finisher_at = now;
+    }
+    if (!mp_client_chain_finisher(ch.session, ch.round, ch.picks) && mp_elapsed_ns(now, ch.finisher_at) < CHAIN_BARRIER_NS) c->x[8] = UINT32_MAX;
+}
+
+void mp_game_chain_order_selected(Cpu *c) {
+    if (!ch.session || ch.remote_flow || ch.aborted) return;
+    uint64_t widget = world_rd64(c->x[19] + 0x1870);
+    uint32_t index;
+    if (widget && plat_mem_read(widget + 0x160, &index, sizeof index) && index < 3) {
+        ch.order_selected = (uint8_t)(index + 1);
+        if (ch.chose == CHAIN_ORDER || ch.chose == CHAIN_ORDER_OURO) {
+            MpPick *pick = &ch.made[ch.picks % MP_PICKS];
+            *pick = (MpPick){ch.chose, {(uint8_t)index, (uint8_t)index}, 1u << B_A};
+            mp_client_chain_pick(ch.session, ch.round, ch.picks, pick);
+        }
+    }
+}
+
+static uint64_t chain_step_dir(int cur, int want, int count) {
+    if (count <= 1 || cur == want) return 0;
+    int fwd = (want - cur + count) % count;
+    int bwd = (cur - want + count) % count;
+    return 1ull << (fwd <= bwd ? B_RIGHT : B_LEFT);
+}
+
+static int chain_target_index(const MpPose *local, const MpPose *other) {
+    if (!other->chain_target || other->chain_target > other->foes_n) return -1;
+    int8_t matches[MP_FOES];
+    match_foes(local, other, matches);
+    for (int index = 0; index < local->foes_n; index++) {
+        if (matches[index] + 1 == other->chain_target) return index;
+    }
+    return -1;
+}
+
+static uint32_t chain_target_handle(uint64_t g, const MpPose *local, const MpPose *starter) {
+    if (!starter->chain_target || starter->chain_target > starter->foes_n) return 0;
+    const MpFoe *foe = &starter->foes[starter->chain_target - 1];
+    if (!foe->hp) return 0;
+    int index = chain_target_index(local, starter);
+    if (index >= 0 && index < combat.foe_handles_n) return combat.foe_handles[index];
+    // A nearby party can target a field enemy before it has engaged this game's fighters.
+    Enemy enemies[ENEMY_MAX];
+    int count = mp_enemies(g, enemies, ENEMY_MAX);
+    for (int i = 0; i < count; i++) {
+        if (enemies[i].type == foe->type && enemies[i].nth == foe->nth && mp_apart(enemies[i].home, foe->home) < 1) return enemies[i].handle;
+    }
+    return 0;
+}
+
+static const MpPose *chain_member(const MpView *view, uint32_t map, int member) {
+    if (member < 0 || member >= view->party.n) return NULL;
+    for (int i = 0; i < view->peers_n; i++) {
+        const MpPeer *peer = &view->peers[i];
+        if (peer->pose.chain_session == ch.session && peer->pose.map == map && mp_name_eq(peer->name, view->party.m[member].name)) return &peer->pose;
+    }
+    return NULL;
+}
+
+static int chain_round_picker(const MpView *view, const MpPose *starter, uint32_t map, int local, const MpPose **chooser) {
+    if (ch.joined != CHAIN_NONE && (!starter || starter->round < ch.round)) return -2;
+    if (starter && starter->round == ch.round) memcpy(ch.picker, starter->picker, sizeof ch.picker);
+    int member = mp_party_find(&view->party, ch.picker);
+    if (starter && member < 0 && ch.picker[0]) member = mp_party_find(&view->party, ch.starter);
+    if (member != local) *chooser = chain_member(view, map, member);
+    if (ch.joined == CHAIN_NONE && ch.round && member != local && !*chooser) {
+        member = local;
+        if (local >= 0) memcpy(ch.picker, view->party.m[local].name, sizeof ch.picker);
+    }
+    return member;
+}
+
+static const MpPick *chain_pick_for(const MpPose *chooser, int phase) {
+    if (!chooser || chooser->chain_session != ch.session || chooser->round != ch.round ||
+        chooser->picks < ch.picks || chooser->picks - ch.picks > MP_PICKS) return NULL;
+    const MpPick *pick = &chooser->pick[ch.picks % MP_PICKS];
+    int order = phase == CHAIN_ORDER || phase == CHAIN_ORDER_OURO;
+    if (pick->menu != phase && !(order && (pick->menu == CHAIN_ORDER || pick->menu == CHAIN_ORDER_OURO))) return NULL;
+    if (chooser->picks != ch.picks) return pick;
+    return chooser->chain_phase == phase && (pick->buttons == (1u << B_PLUS) || (order ? pick->buttons : pick->art)) ? pick : NULL;
+}
+
+// Phase 201 posts its damage total once. Wait for the last hit from the order's controller.
+void mp_game_chain_result(Cpu *c) {
+    if (chain_result.controller < 0 && chain_result.wait_result && c->x[0] && *(uint8_t *)(uintptr_t)(c->x[0] + CHAIN_PHASE) == CHAIN_END) c->x[0] = 0;
+}
+
+// XC3 draws both counters each HUD tick, then commits the order score separately.
+void mp_game_chain_order_tp(Cpu *c) {
+    uint64_t tally;
+    if (__atomic_load_n(&sChainDisplayTp, __ATOMIC_ACQUIRE) & CHAIN_TP_REMOTE) {
+        tally = __atomic_load_n(&sChainPeerTally, __ATOMIC_RELAXED);
+        c->x[21] = (uint32_t)tally;
+    }
+    else {
+        uint32_t art;
+        memcpy(&art, (const void *)(uintptr_t)(c->x[19] + 0x134), sizeof art);
+        tally = ((uint64_t)art << 32) | (uint32_t)c->x[21];
+    }
+    __atomic_store_n(&sChainTally, tally, __ATOMIC_RELAXED);
+}
+
+void mp_game_chain_art_tp(Cpu *c) {
+    if (__atomic_load_n(&sChainDisplayTp, __ATOMIC_ACQUIRE) & CHAIN_TP_REMOTE) {
+        c->x[20] = __atomic_load_n(&sChainTally, __ATOMIC_RELAXED) >> 32;
+    }
+}
+
+void mp_game_chain_grade(Cpu *c) {
+    uint64_t tp = __atomic_load_n(&sChainDisplayTp, __ATOMIC_ACQUIRE);
+    if (!(tp & CHAIN_TP_REMOTE) || !(tp & CHAIN_TP_READY)) return;
+    uint16_t pick = (uint16_t)(tp >> 32);
+    if (__atomic_load_n(&sChainShownGrade, __ATOMIC_RELAXED) == pick) {
+        if (c->x[8] == 4) c->x[8] = 7; // XC3's continuation after the grade.
+    }
+    else if ((tp & CHAIN_TP_CUE) && world_rd64(c->x[0]) && world_rd64(c->x[0] + 0x1b8)) {
+        c->x[8] = 4; // The widget can be rendering a different local bonus when the controller grades.
+    }
+}
+
+void mp_game_chain_tp(Cpu *c) {
+    uint64_t tp = __atomic_load_n(&sChainDisplayTp, __ATOMIC_ACQUIRE);
+    if (!tp || !c->x[20]) return;
+    uint32_t *total = (uint32_t *)(uintptr_t)(c->x[19] + 0x130);
+    if (!(tp & CHAIN_TP_REMOTE)) {
+        if (!(tp & CHAIN_TP_CUE)) return;
+        uint16_t pick = (uint16_t)(tp >> 32);
+        __atomic_store_n(&sChainGradeTp, CHAIN_TP_READY | ((uint64_t)pick << 32) | *total, __ATOMIC_RELEASE);
+        mp_client_chain_grade((uint32_t)tp, (uint8_t)(tp >> 40), (uint8_t)(tp >> 32), *total);
+    }
+    else if (tp & CHAIN_TP_READY) {
+        *total = (uint32_t)tp;
+        __atomic_store_n(&sChainShownGrade, (uint16_t)(tp >> 32), __ATOMIC_RELAXED);
+    }
+    else {
+        // XC3 retries this stage until x20 is nonzero, before it writes the model and plays the grade.
+        c->x[20] = 0;
+    }
+}
+
+// main+0x1b0264 accepts a native hit, including overkill. Each picker contributes only its own turns.
+void mp_game_chain_damage(Cpu *c) {
+    if (!chain_result.controller) return;
+    if (chain_result.controller > 0) {
+        chain_result.local_damage += (uint32_t)c->x[1];
+        uint32_t handle;
+        memcpy(&handle, (const void *)(uintptr_t)(c->x[19] + 0xd0), sizeof handle); // target actor at main+0x1d8d50
+        int index = 0;
+        while (index < chain_result.hit_count && chain_result.hit[index] != handle) index++;
+        if (index == chain_result.hit_count && index < MP_FOES) chain_result.hit[chain_result.hit_count++] = handle;
+    }
+    uint32_t total = chain_result.local_damage + chain_result.other_damage;
+    memcpy((void *)(uintptr_t)(c->x[0] + CHAIN_DAMAGE), &total, sizeof total);
+}
+
+static void chain_damage_share(uint8_t *state, const MpView *v, MpPose *me) {
+    uint32_t total = 0;
+    for (int index = 0; index < v->peers_n; index++) {
+        const MpPeer *peer = &v->peers[index];
+        if (peer->pose.chain_session != me->chain_session || !peer->pose.chain_damage ||
+            peer->pose.map != me->map || mp_party_find(&v->party, peer->name) < 0) continue;
+        for (int slot = 0; slot < MP_PLAYERS; slot++) {
+            if (chain_result.peers[slot].name[0] && !mp_name_eq(chain_result.peers[slot].name, peer->name)) continue;
+            if (!chain_result.peers[slot].name[0]) snprintf(chain_result.peers[slot].name, MP_NAME, "%s", peer->name);
+            chain_result.peers[slot].damage = peer->pose.chain_damage;
+            break;
+        }
+    }
+    for (int slot = 0; slot < MP_PLAYERS; slot++) total += chain_result.peers[slot].damage;
+    chain_result.other_damage = total;
+    me->chain_damage = chain_result.local_damage;
+    total += me->chain_damage;
+    memcpy(state + CHAIN_DAMAGE, &total, sizeof total);
+}
+
+static void chain_hp_share(MpPose *me, const MpPose *source, int overkill) {
+    int8_t matches[MP_FOES];
+    if (source) match_foes(me, source, matches);
+    for (int index = 0; index < me->foes_n; index++) {
+        if (source) {
+            int remote = matches[index];
+            if (remote < 0 || !(source->chain_hit_mask & (1u << remote))) continue;
+            chain_result.hp[index] = source->foes[remote].hp;
+            // XC3 starts overkill on the lethal hit. Let the local Art perform that transition.
+            if (!chain_result.hp[index] && !overkill && index + 1 == me->chain_target && me->foes[index].hp) chain_result.hp[index] = 1;
+        } else {
+            int hit = index + 1 == me->chain_target;
+            for (int slot = 0; !hit && slot < chain_result.hit_count; slot++) hit = combat.foe_handles[index] == chain_result.hit[slot];
+            if (!hit) continue;
+            me->chain_hit_mask |= (uint16_t)(1u << index);
+            chain_result.hp[index] = me->foes[index].hp;
+        }
+        chain_result.hp_mask |= (uint16_t)(1u << index);
+    }
+}
+
+static int chain_has_outcome(const MpChainOutcome *outcome) {
+    return outcome->status && outcome->round == ch.round && outcome->pick == ch.picks;
+}
+
+void mp_game_chain_rating(Cpu *c) {
+    uint64_t chain = c->x[0], order = c->x[1], result = c->x[2];
+    if (chain_result.controller < 0 && !ch.aborted) {
+        const MpChainOutcome *outcome = &chain_result.received;
+        if (outcome->status == 2) {
+            memcpy((void *)(uintptr_t)result, outcome->data, sizeof outcome->data);
+        }
+        c->x[0] = outcome->status == 2;
+        return;
+    }
+    uint64_t qualified = rt_call(c, MOD_MAIN_BASE + FN_CHAIN_RATING, 3, chain, order, result);
+    if (chain_result.controller > 0) {
+        MpChainOutcome *outcome = &chain_result.outcome;
+        *outcome = (MpChainOutcome){.round = ch.round, .pick = ch.picks, .status = 1 + (qualified & 1)};
+        if (qualified & 1) {
+            memcpy(outcome->data, (const void *)(uintptr_t)result, sizeof outcome->data);
+        }
+    }
+}
+
+void mp_game_chain_ratio(Cpu *c) {
+    uint8_t *ratio = (uint8_t *)(uintptr_t)(c->x[19] + CHAIN_RATIO);
+    if (chain_result.controller > 0) {
+        MpChainOutcome *outcome = &chain_result.outcome;
+        // A previously completed order skips the rating call.
+        if (!chain_has_outcome(outcome)) {
+            *outcome = (MpChainOutcome){.round = ch.round, .pick = ch.picks, .status = 1};
+        }
+        memcpy(&outcome->ratio, ratio, sizeof outcome->ratio);
+        outcome->tp = ch.score;
+        outcome->gain = ch.art_gain;
+    } else if (chain_result.controller < 0 && !ch.aborted && chain_has_outcome(&chain_result.received)) {
+        memcpy(ratio, &chain_result.received.ratio, sizeof chain_result.received.ratio);
+    }
+}
+
+void mp_game_chain_reactivation(Cpu *c) {
+    uint8_t *state = (uint8_t *)(uintptr_t)c->x[0];
+    uint64_t forced = c->x[1] & 1;
+    int controller = ch.aborted || (forced && chain_result.controller < 0 && !chain_result.pair_replay) ? 0 : chain_result.controller;
+    if (controller < 0 && chain_result.received_reactivation.round != ch.round) {
+        c->x[0] = CHAIN_REACTIVATE;
+        return;
+    }
+    if (controller >= 0) {
+        rt_call(c, MOD_MAIN_BASE + FN_CHAIN_REACTIVATE, 2, c->x[0], forced);
+    }
+    if (controller > 0) {
+        chain_result.reactivation = (MpChainReactivation){.round = ch.round};
+        if (forced) {
+            chain_result.reactivation.paired = 2;
+            chain_result.reactivation.group = state[CHAIN_PAIR + 2];
+            chain_result.reactivation.spent = state[CHAIN_PAIR + 3];
+            chain_share_orders(c, state);
+        }
+    } else if (controller < 0) {
+        // The native roll consumes the order's extra revives except for its guaranteed hero effect.
+        uint16_t effect;
+        memcpy(&effect, state + 0x9a, sizeof effect);
+        if (forced || effect == 0x17e) state[CHAIN_BITS + 2] &= (uint8_t)~0x80;
+        else state[0x363] = 0;
+        memset(state + 0x11c, MP_CHARS, MP_CHARS);
+    }
+    for (int index = 0; controller && index < state[CHAIN_FIGHTER_N] && index < MP_CHARS; index++) {
+        int slot = chain_fighter_slot(state, index);
+        if (slot < 0) continue;
+        uint8_t *fighter = state + index * CHAIN_FIGHTER;
+        uint16_t tp;
+        if (controller > 0) {
+            memcpy(&tp, fighter + CHAIN_TP, sizeof tp);
+            uint32_t flags = MP_CHAIN_FIGHTER_PRESENT | (fighter[CHAIN_FLAGS] & MP_CHAIN_REACTIVATION_FLAGS);
+            chain_result.reactivation.fighter[slot] = tp | ((uint32_t)fighter[CHAIN_TP_BONUS] << 16) | (flags << 24);
+        } else {
+            uint32_t result = chain_result.received_reactivation.fighter[slot];
+            if (result) {
+                tp = (uint16_t)result;
+                memcpy(fighter + CHAIN_TP, &tp, sizeof tp);
+                fighter[CHAIN_TP_BONUS] = (uint8_t)(result >> 16);
+            } else {
+                result = (uint32_t)CHAIN_USED_BIT << 24;
+            }
+            fighter[CHAIN_FLAGS] = (uint8_t)((fighter[CHAIN_FLAGS] & ~MP_CHAIN_REACTIVATION_FLAGS) | ((result >> 24) & MP_CHAIN_REACTIVATION_FLAGS));
+        }
+    }
+    c->x[0] = CHAIN_FINISH;
+}
+
+void mp_game_chain_pair_target(Cpu *c) {
+    c->x[0] = chain_result.pair_replay ? 0 : rt_call(c, MOD_MAIN_BASE + FN_CHAIN_DONE, 3, c->x[0], c->x[1], c->x[2]);
+}
+
+void mp_game_chain_pair_available(Cpu *c) {
+    c->x[0] = chain_result.pair_replay ? 1 : rt_call(c, MOD_MAIN_BASE + 0x19a4d4, 2, c->x[0], c->x[1]);
+}
+
+void mp_game_chain_pair_order(Cpu *c) {
+    if (!chain_result.pair_replay) {
+        c->x[0] = rt_call(c, MOD_MAIN_BASE + 0x1a99f4, 3, c->x[0], c->x[1], c->x[2]);
+        return;
+    }
+    uint8_t *state = (uint8_t *)(uintptr_t)c->x[0];
+    chain_share_orders(c, state);
+    state[CHAIN_PAIR + 2] = chain_result.received_reactivation.group;
+    state[CHAIN_PAIR + 3] = chain_result.received_reactivation.spent;
+    c->x[0] = 1;
+}
+
+static int chain_close_pair(Cpu *c, uint8_t *state) {
+    const MpChainReactivation *result = &chain_result.received_reactivation;
+    if (chain_result.controller < 0 && !ch.aborted) {
+        if (result->round != ch.round || !result->paired || (result->paired == 2 && ch.offer <= ch.round)) {
+            chain_result.pair_waiting = 1;
+            return 0;
+        }
+        state[CHAIN_BITS + 2] = (uint8_t)((state[CHAIN_BITS + 2] & ~1) | (result->paired == 2));
+        chain_result.pair_replay = 1;
+    }
+    int ended = rt_call(c, MOD_MAIN_BASE + 0x1ae43c, 1, (uint64_t)(uintptr_t)state) & 1;
+    chain_result.pair_replay = chain_result.pair_waiting = 0;
+    chain_result.pair_closed = ch.round;
+    if (ended && chain_result.controller > 0) {
+        chain_result.reactivation = (MpChainReactivation){.round = ch.round, .paired = 1};
+    }
+    return ended;
+}
+
+void mp_game_chain_pair_close(Cpu *c) {
+    uint8_t *state = (uint8_t *)(uintptr_t)world_rd64(world_rd64(MOD_MAIN_BASE + CHAIN));
+    uint8_t phase = state ? state[CHAIN_PHASE] : 0;
+    int shared = chain_result.controller && !ch.aborted;
+    int closed = phase == CHAIN_REACTIVATED || phase == CHAIN_REACTIVATED + 1 || phase == CHAIN_END;
+    if (shared && closed && chain_result.pair_closed == ch.round) {
+        c->x[0] = phase == CHAIN_END;
+    } else if (shared && (phase == CHAIN_PAIR_END || phase == CHAIN_PAIR_END - 1)) {
+        c->x[0] = chain_close_pair(c, state);
+    } else {
+        c->x[0] = state ? rt_call(c, MOD_MAIN_BASE + 0x1ae43c, 1, (uint64_t)(uintptr_t)state) : 1;
+    }
+}
+
+// XC3 closes the chooser HUD before this common exit, including a native early end at either picker.
+void mp_game_chain_pair_exit(Cpu *c) {
+    uint8_t *state = (uint8_t *)(uintptr_t)c->x[19];
+    uint32_t from = (uint32_t)c->x[23];
+    c->x[23] = CHAIN_END;
+    if (ch.session && !ch.remote_flow && !ch.aborted && (from == CHAIN_WHO || from == CHAIN_ORDER || from == CHAIN_ORDER_OURO)) {
+        MpPick *pick = &ch.made[ch.picks % MP_PICKS];
+        *pick = (MpPick){.menu = (uint8_t)from, .cursor = {0xff, 0xff}, .buttons = 1u << B_PLUS};
+        mp_client_chain_pick(ch.session, ch.round, ch.picks, pick);
+    }
+    if (from != CHAIN_PAIR_END || !chain_result.controller || ch.aborted) return;
+    if (state[CHAIN_PHASE] == CHAIN_REACTIVATED) {
+        c->x[23] = CHAIN_REACTIVATED;
+        c->x[22] = 1;
+    } else if (state[CHAIN_PHASE] == CHAIN_PAIR_END) {
+        if (chain_result.controller > 0) {
+            chain_result.reactivation = (MpChainReactivation){.round = ch.round, .paired = 1};
+            chain_result.pair_closed = ch.round;
+        } else {
+            chain_result.pair_waiting = 1;
+            c->x[23] = CHAIN_PAIR_END;
+            c->x[22] = 1;
+        }
+    }
+}
+
+// Native phase 105 polls the Art animation before evaluating order TP.
+void mp_game_chain_score(Cpu *c) {
+    uint64_t busy = rt_call(c, MOD_MAIN_BASE + FN_CHAIN_ART_BUSY, 3, c->x[0], c->x[1], c->x[2]);
+    if (!(busy & 1) && chain_result.controller > 0) {
+        uint64_t battle = world_rd64(world_rd64(MOD_MAIN_BASE + BATTLE));
+        ch.score = (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_CHAIN_SCORE, 1, c->x[19]);
+        ch.art_gain = (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_CHAIN_GET_ART_TP, 1, world_rd64(battle + 8));
+    }
+    if (!(busy & 1) && chain_result.controller < 0 && !ch.aborted) {
+        if (!chain_has_outcome(&chain_result.received)) {
+            busy = 1;
+        } else {
+            uint64_t battle = world_rd64(world_rd64(MOD_MAIN_BASE + BATTLE));
+            ch.score = chain_result.received.tp;
+            ch.scored = ch.picks;
+            rt_call(c, MOD_MAIN_BASE + FN_CHAIN_SET_TP, 2, world_rd64(battle + 8), (uint64_t)ch.score);
+            rt_call(c, MOD_MAIN_BASE + FN_CHAIN_SET_ART_TP, 2, world_rd64(battle + 8), (uint64_t)chain_result.received.gain);
+        }
+    }
+    c->x[0] = busy;
+}
+
+// Keep the native post-Art timer running until every game finishes and the controller rolls the next order.
+void mp_game_chain_timer(Cpu *c) {
+    uint8_t *state = (uint8_t *)(uintptr_t)c->x[19];
+    int regular_finish = state[CHAIN_PHASE] == CHAIN_FINISH && state[CHAIN_ORDER_CUR] < 3 && !(state[CHAIN_ORDERS + state[CHAIN_ORDER_CUR] * 0x12 + 17] & 0x18);
+    if (!ch.wait_finish && (!ch.remote_flow || ch.aborted || (ch.checked == ch.picks && (!regular_finish || ch.ended || ch.offer > ch.round)))) return;
+    float remaining, delta;
+    memcpy(&remaining, &c->v[0], sizeof remaining);
+    memcpy(&delta, &c->v[8], sizeof delta);
+    if (remaining <= delta) {
+        remaining = delta + 0.0001f;
+        memcpy(&c->v[0], &remaining, sizeof remaining);
+    }
+}
+
+void mp_game_chain_height(Cpu *c) {
+    if (ch.joined == CHAIN_ACTIVE && !ch.aborted && c->x[19] == world_rd64(world_rd64(MOD_MAIN_BASE + CHAIN))) {
+        // The starter validates this target's height. Local launch animations may place it above a fighter.
+        memcpy(&c->v[0], (const void *)(uintptr_t)(c->x[22] + 0x84), sizeof(float));
+    }
+}
+
+void mp_game_chain_check(Cpu *c) {
+    int resolved = ch.remote_flow && !ch.aborted && ch.checked == ch.picks;
+    uint64_t ended = rt_call(c, MOD_MAIN_BASE + FN_CHAIN_DONE, 3, c->x[0], c->x[1], c->x[2]);
+    if (resolved) {
+        ended = ch.ended;
+    } else {
+        ch.checked = ch.picks;
+        ch.ended = (uint8_t)(ended & 1);
+    }
+    c->x[0] = ended;
+}
+
+void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_on, uint64_t *take_buttons) {
+    const char *test = cfg_get("XC3_MP_CHAIN");
+    const char *my_name = mp_client_name();
+    uint64_t now = plat_now_ns();
+    uint64_t battle = world_rd64(world_rd64(MOD_MAIN_BASE + BATTLE));
+    uint64_t chain = world_rd64(world_rd64(MOD_MAIN_BASE + CHAIN));
+    int own = chain && mp_in_chain();
+    uint32_t own_target = 0;
+    if (own) {
+        plat_mem_read(chain, &own_target, sizeof own_target);
+        for (int index = 0; index < me->foes_n && index < combat.foe_handles_n; index++) {
+            if (combat.foe_handles[index] == own_target) me->chain_target = (uint8_t)(index + 1);
+        }
+    }
+    __atomic_store_n(&mp_in_chain_now, own, __ATOMIC_RELAXED);
+
+    int theirs = 0;
+    uint32_t offered = 0;
+    float most = 0;
+    const MpPose *best_starter = NULL;
+    const char *best_starter_name = NULL;
+    for (int i = 0; i < v->peers_n; i++) {
+        const MpPose *p = &v->peers[i].pose;
+        if (mp_party_find(&v->party, v->peers[i].name) < 0 || p->map != me->map) continue;
+        int current = ch.joined != CHAIN_NONE && p->chain_session == ch.session && mp_name_eq(ch.starter, v->peers[i].name);
+        if (!current && !mp_in_range(me->pos, p->pos)) continue;
+        if (p->gauge > most) most = p->gauge;
+        uint32_t target = 0;
+        if (!current) {
+            if (!(p->flags & MP_POSE_CHAIN) || (p->flags & MP_POSE_PAUSED) || p->event[0] || !p->chain_session || p->chain_session == ch.finished_session) continue;
+            if (ch.joined != CHAIN_NONE && (!own || mp_name_cmp(v->peers[i].name, ch.starter) >= 0)) continue;
+            if (world_event() || mp_elapsed_ns(now, v->peers[i].ns) >= SEC_NS || p->round > 1 || p->chain_phase < 2 || p->chain_phase >= CHAIN_END) continue;
+            target = chain_target_handle(g, me, p);
+            if (!target || (own && target != own_target)) continue;
+        }
+        theirs = 1;
+        if (!best_starter_name || mp_name_cmp(v->peers[i].name, best_starter_name) < 0) {
+            best_starter = p;
+            best_starter_name = v->peers[i].name;
+            offered = target;
+        }
+    }
+
+    if (ch.joined == CHAIN_PENDING) {
+        if (own) ch.joined = CHAIN_ACTIVE;
+        else if (!theirs || mp_elapsed_ns(now, ch.pending_at) > 5 * SEC_NS) ch.joined = CHAIN_NONE;
+    } else if (ch.joined == CHAIN_ACTIVE && !own) {
+        ch.joined = CHAIN_NONE;
+    }
+
+    // Simultaneous chain starters tie-break by lowest case-insensitive name.
+    if (own && ch.joined == CHAIN_NONE && best_starter_name && mp_name_cmp(best_starter_name, my_name) < 0)
+        ch.joined = CHAIN_ACTIVE;
+    const MpPose *starter = ch.joined == CHAIN_ACTIVE ? best_starter : NULL;
+    if (starter) ch.session = starter->chain_session;
+    else if (own && !ch.session) ch.session = (uint32_t)now | 1;
+    if (starter && !mp_name_eq(ch.starter, best_starter_name)) snprintf(ch.starter, sizeof ch.starter, "%s", best_starter_name);
+
+    int active = own || theirs;
+    int fights = battle && (me->flags & MP_POSE_BATTLE);
+    if (battle) {
+        float *gauge = (float *)(uintptr_t)(battle + GAUGE);
+        if (ch.chained && !active) *gauge = 0;
+        else if (fights && !active && most > *gauge) *gauge = most;
+        if (best_starter && ((offered && !own) || (starter && *(uint8_t *)(uintptr_t)(chain + CHAIN_PHASE) == CHAIN_FINISH))) {
+            // Native order generation checks the remaining gauge before offering another round.
+            *gauge = best_starter->gauge;
+        }
+        me->gauge = fights && mp_finite_f(*gauge) && *gauge >= 0 ? *gauge : 0;
+    }
+    ch.chained = (uint8_t)active;
+    ch.fought = (me->flags & MP_POSE_BATTLE) ? ch.fought + 1 : 0;
+
+    if (own) {
+        uint8_t *state = (uint8_t *)(uintptr_t)chain, *phase = state + CHAIN_PHASE;
+        me->chain_session = ch.session;
+        if (starter && *phase == 2 && !ch.roster_set && (state[CHAIN_BITS + 3] & 4)) {
+            chain_match_roster(c, g, state, starter->chain_roster);
+        }
+        int idx = mp_me_in(&v->party);
+        int is_offer = *phase == CHAIN_OFFER || *phase == CHAIN_OFFER_OURO;
+        int is_order = *phase == CHAIN_ORDER || *phase == CHAIN_ORDER_OURO;
+        int offering = is_offer || is_order;
+        int choosing = is_order || *phase == CHAIN_WHO;
+        if (ch.joined == CHAIN_NONE) {
+            // XC3 validates the target and fighters during the intro, then sets bit 26 at main+0x1a9170.
+            if ((*phase > 2 && *phase < CHAIN_END) || (*phase == 2 && (state[CHAIN_BITS + 3] & 4))) {
+                me->flags |= MP_POSE_CHAIN;
+                me->chain_mode = state[CHAIN_MODE];
+                for (int i = 0; i < state[CHAIN_FIGHTER_N] && i < MP_CHARS; i++) me->chain_roster[i] = state[CHAIN_FIGHTER_CHR + i * CHAIN_FIGHTER];
+            }
+        }
+        if (offering && !ch.was) {
+            ch.round++;
+            ch.score = ch.art_gain = 0;
+            __atomic_store_n(&sChainGradeTp, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&sChainShownGrade, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&sChainTally, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&sChainPeerTally, 0, __ATOMIC_RELAXED);
+            chain_result.hit_count = 0;
+            ch.picks = ch.scored = ch.checked = ch.ended = ch.finisher_ready = 0;
+            ch.chose = 0;
+            ch.chose_mine = 0;
+            ch.barrier_at = 0;
+            int owner = ch.last < MP_CHARS ? v->party.owner[ch.last] : -1;
+            const MpPose *owner_peer = chain_member(v, me->map, owner);
+            const char *picker = ch.joined == CHAIN_NONE ? my_name : ch.starter;
+            if (owner_peer && owner_peer->chain_phase < CHAIN_END) picker = v->party.m[owner].name;
+            snprintf(ch.picker, sizeof ch.picker, "%s", picker);
+        }
+        if (*phase == CHAIN_ATTACKED && !ch.remote_flow) {
+            int ls = chain_fighter_slot(state, state[CHAIN_CURSOR]);
+            if (ls >= 0) ch.last = (uint8_t)ls;
+        }
+        ch.was = (uint8_t)offering;
+
+        const MpPose *chooser = NULL;
+        int who = chain_round_picker(v, starter, me->map, idx, &chooser);
+        const MpPose *flow = ch.round ? chooser : starter;
+        ch.remote_flow = ch.round ? who != idx : starter != NULL;
+        if (flow && flow->chain_offer > ch.offer) {
+            memcpy(ch.offers, flow->orders, sizeof ch.offers);
+            memcpy(ch.pair, flow->chain_pair, sizeof ch.pair);
+            ch.offer = flow->chain_offer;
+        }
+        if (flow && flow->round == ch.round && flow->chain_checked <= ch.picks) {
+            ch.checked = flow->chain_checked;
+            ch.ended = flow->chain_ended;
+        } else if (flow && flow->round > ch.round && *phase == CHAIN_FINISH) {
+            ch.checked = ch.picks;
+            ch.ended = 0;
+        }
+
+        uint8_t fighter_n = state[CHAIN_FIGHTER_N];
+        if (fighter_n > MP_CHARS) fighter_n = MP_CHARS;
+        uint8_t ord_n = state[CHAIN_ORDERS + MP_ORDERS - 1];
+        uint8_t ord_lim = ord_n <= 3 ? ord_n : 0;
+        int order_cursor = is_order ? ui_mouse_chain_order_cursor() : -1;
+        uint8_t cur_pos = is_order ? (order_cursor >= 0 ? (uint8_t)order_cursor : state[CHAIN_ORDER_CUR]) : state[CHAIN_CURSOR];
+        int cur_slot = is_order ? (int)cur_pos : chain_fighter_slot(state, cur_pos);
+        if (!is_order) ch.order_selected = 0;
+        else if (ch.order_selected) {
+            cur_pos = ch.order_selected - 1;
+            cur_slot = cur_pos;
+        }
+        uint8_t cur_key = (choosing && cur_slot >= 0) ? (uint8_t)cur_slot : 0xff;
+
+        uint16_t face = (uint16_t)(input_held() & CHAIN_FACE_MASK);
+        uint16_t fresh = (uint16_t)(face & ~ch.held_face);
+        uint8_t cur_menu = choosing ? *phase : 0;
+        int menu_new = cur_menu != ch.chose;
+        if (menu_new) ch.order_confirmed = 0;
+        if (ch.chose && menu_new) {
+            if (ch.chose == CHAIN_WHO) {
+                __atomic_fetch_and(&sChainTally, UINT32_MAX, __ATOMIC_RELAXED);
+                __atomic_fetch_and(&sChainPeerTally, UINT32_MAX, __ATOMIC_RELAXED);
+            }
+            if (ch.chose_mine && ch.made[ch.picks % MP_PICKS].buttons != (1u << B_PLUS)) {
+                MpPick *fin = &ch.made[ch.picks % MP_PICKS];
+                int was_who = ch.chose == CHAIN_WHO;
+                uint16_t mask = was_who ? CHAIN_ART_MASK : CHAIN_FACE_MASK;
+                if (fresh & mask) fin->buttons = (uint16_t)(fresh & mask);
+                else if (ch.auto_face & mask) fin->buttons = (uint16_t)(ch.auto_face & mask);
+                else if (!(fin->buttons & mask)) fin->buttons = (uint16_t)(1u << (was_who ? B_X : B_A));
+            }
+            if (ch.picks < 255) ch.picks++;
+            ch.chose_mine = 0;
+            ch.auto_face = 0;
+            ch.barrier_at = 0;
+        }
+        if (menu_new) ch.held_face = face;
+        else ch.held_face &= face;
+        fresh = (uint16_t)(face & ~ch.held_face);
+        MpPick *mine = &ch.made[ch.picks % MP_PICKS];
+        if (cur_menu && menu_new) *mine = (MpPick){0};
+        if (choosing && who == idx && cur_key != 0xff) {
+            mine->menu = *phase;
+            mine->cursor[0] = cur_key;
+            mine->cursor[1] = cur_pos;
+            uint16_t mask = *phase == CHAIN_WHO ? CHAIN_ART_MASK : CHAIN_FACE_MASK;
+            if (is_order) mine->buttons = ch.order_selected ? (1u << B_A) : 0;
+            else if (fresh & mask) mine->buttons = (uint16_t)(fresh & mask);
+            ch.chose_mine = 1;
+        }
+        ch.chose = cur_menu;
+        const MpPose *score_source = chooser && chooser->round == ch.round ? chooser : NULL;
+        int committed = score_source && chain_has_outcome(&score_source->chain_outcome);
+        if (score_source && ((choosing && menu_new) || (*phase == CHAIN_SCORE && committed && !chain_has_outcome(&chain_result.received))) &&
+            score_source->chain_target && score_source->chain_target <= score_source->foes_n) {
+            // Reconcile between Arts. Native hit reactions can leave a flying target at a different height.
+            const MpFoe *target = &score_source->foes[score_source->chain_target - 1];
+            uint32_t handle = 0;
+            int8_t matches[MP_FOES];
+            match_foes(me, score_source, matches);
+            memcpy(&handle, state, sizeof handle);
+            for (int index = 0; index < me->foes_n && index < combat.foe_handles_n; index++) {
+                if (combat.foe_handles[index] == handle && matches[index] + 1 == score_source->chain_target && mp_dist2(target->pos, me->foes[index].pos) > 1.0f) {
+                    mp_entity_place(c, g, handle, target->pos, target->yaw, -1, 1);
+                    break;
+                }
+            }
+        }
+
+        me->round = ch.round;
+        me->picks = ch.picks;
+        me->chain_phase = *phase;
+        me->chain_finisher_ready = ch.finisher_ready;
+        me->chain_cur[0] = cur_key;
+        me->chain_cur[1] = choosing ? cur_pos : 0xff;
+        if (chain_result.session != me->chain_session) chain_result = (ChainResult){.session = me->chain_session};
+        if (chooser && chain_has_outcome(&chooser->chain_outcome)) chain_result.received = chooser->chain_outcome;
+        if (chooser && chooser->chain_reactivation.round == ch.round) chain_result.received_reactivation = chooser->chain_reactivation;
+        me->chain_outcome = chain_result.outcome;
+        me->chain_reactivation = chain_result.reactivation;
+        int shared = me->chain_session && ch.round && idx >= 0 && v->party.n > 1 && !ch.aborted;
+        chain_result.controller = shared && who >= 0 ? (who == idx ? 1 : -1) : 0;
+        if (chain_result.pair_waiting && (*phase == CHAIN_PAIR_END || *phase == CHAIN_PAIR_END - 1)) {
+            chain_close_pair(c, state);
+            me->chain_phase = *phase;
+        }
+        chain_result.wait_result = score_source && score_source->chain_phase < CHAIN_END;
+        chain_result.hp_mask = 0;
+        if (shared) {
+            chain_damage_share(state, v, me);
+            int overkill = !!(state[CHAIN_BITS] & CHAIN_OVERKILL_BIT);
+            if (!overkill && committed && score_source->chain_overkill_active && score_source->picks == ch.picks &&
+                ch.picks && *phase >= CHAIN_SCORE && *phase < CHAIN_END) {
+                // A replayed Art may miss. Once its score settles, run XC3's lethal-hit transition with its default attacker.
+                rt_call(c, MOD_MAIN_BASE + FN_CHAIN_OVERKILL, 3, chain, (uint64_t)0, (uint64_t)0);
+                overkill = !!(state[CHAIN_BITS] & CHAIN_OVERKILL_BIT);
+            }
+            if (chain_result.controller > 0 || score_source) chain_hp_share(me, score_source, overkill || *phase >= CHAIN_END);
+            if (chain_result.controller > 0) {
+                me->chain_overkill_active = (uint8_t)overkill;
+                memcpy(me->chain_overkill, state + CHAIN_OVERKILL, sizeof me->chain_overkill);
+            } else if (score_source && (overkill || *phase >= CHAIN_END)) {
+                if (*phase >= CHAIN_END) state[CHAIN_BITS] = (uint8_t)((state[CHAIN_BITS] & ~CHAIN_OVERKILL_BIT) | (score_source->chain_overkill_active * CHAIN_OVERKILL_BIT));
+                memcpy(state + CHAIN_OVERKILL, score_source->chain_overkill, sizeof score_source->chain_overkill);
+            }
+        }
+        int same_pick = score_source && score_source->picks == ch.picks;
+        uint16_t pick_tag = ((uint16_t)ch.round << 8) | ch.picks;
+        if (who == idx) {
+            uint64_t grade = __atomic_load_n(&sChainGradeTp, __ATOMIC_ACQUIRE);
+            if (ch.picks && (grade & CHAIN_TP_READY) && (uint16_t)(grade >> 32) == pick_tag) {
+                ch.score = (uint32_t)grade;
+                ch.scored = ch.picks;
+            }
+            else if (chain_has_outcome(&chain_result.outcome)) {
+                ch.score = chain_result.outcome.tp;
+                ch.scored = ch.picks;
+            }
+            me->chain_score = ch.score;
+            me->chain_scored = ch.scored;
+        } else if (same_pick || (score_source && score_source->chain_scored == ch.picks)) {
+            ch.score = score_source->chain_score;
+            ch.scored = score_source->chain_scored;
+        }
+        if (chain_result.controller > 0) {
+            uint64_t tally = __atomic_load_n(&sChainTally, __ATOMIC_RELAXED);
+            me->chain_order_tp = (uint32_t)tally;
+            me->chain_art_tp = (uint32_t)(tally >> 32);
+        }
+        else if (same_pick) {
+            __atomic_store_n(&sChainPeerTally, ((uint64_t)score_source->chain_art_tp << 32) | score_source->chain_order_tp, __ATOMIC_RELAXED);
+        }
+        else if (*phase == CHAIN_SCORE && chain_has_outcome(&chain_result.received)) {
+            const MpChainOutcome *outcome = &chain_result.received;
+            __atomic_store_n(&sChainPeerTally, ((uint64_t)outcome->gain << 32) | outcome->tp, __ATOMIC_RELAXED);
+        }
+        uint64_t grade = chain_result.controller > 0 ? CHAIN_TP_LOCAL | ((uint64_t)pick_tag << 32) | ch.session : 0;
+        if (chain_result.controller < 0) {
+            grade = CHAIN_TP_REMOTE | ((uint64_t)pick_tag << 32);
+            if (chain_has_outcome(&chain_result.received)) grade |= CHAIN_TP_READY | chain_result.received.tp;
+            else if (ch.scored == ch.picks) grade |= CHAIN_TP_READY | ch.score;
+        }
+        if (grade && ch.picks && ((*phase >= CHAIN_SCORE && *phase <= CHAIN_NEXT) || *phase == 153 || *phase == 154 || (*phase >= 180 && *phase <= 183))) {
+            grade |= CHAIN_TP_CUE;
+        }
+        __atomic_store_n(&sChainDisplayTp, grade, __ATOMIC_RELEASE);
+        me->chain_offer = ch.offer;
+        me->chain_checked = ch.checked;
+        me->chain_ended = ch.ended;
+        memcpy(me->picker, ch.picker, sizeof me->picker);
+        memcpy(me->orders, ch.offers, sizeof ch.offers);
+        if (!starter && ch.joined == CHAIN_ACTIVE) {
+            ch.aborted = 1;
+            ch.ended = 1;
+            ch.checked = ch.picks;
+            if (choosing) state[CHAIN_BITS + 2] |= 0x10; // XC3 must finish the intro or current Art before aborting.
+        }
+        // The active picker owns native TP and fighter reactivation rolls for this order.
+        uint8_t used_mask = (1u << MP_CHARS) - 1, alive_mask = 0;
+        int settled = (*phase == CHAIN_NEXT || *phase == CHAIN_FINISH) && same_pick && committed;
+        for (int s = 0; s < MP_CHARS; s++) {
+            uint32_t h = mp_member_of(g, s);
+            if (h && mp_hp_get(c, g, h) > 0) alive_mask |= (uint8_t)(1u << s);
+        }
+        memcpy(me->chain_pair, ch.pair, sizeof ch.pair);
+        for (int i = 0; i < fighter_n; i++) {
+            int ps = chain_fighter_slot(state, i);
+            if (ps < 0 || ps >= MP_CHARS) continue;
+            if (!(state[CHAIN_FLAGS + i * CHAIN_FIGHTER] & CHAIN_USED_BIT)) used_mask &= (uint8_t)~(1u << ps);
+            uint16_t *tp = (uint16_t *)(state + CHAIN_TP + i * CHAIN_FIGHTER);
+            if (who == idx) {
+                me->tp[ps] = tp[0];
+            } else if (settled || (choosing && same_pick && score_source->chain_phase == *phase)) {
+                // Copy a settled score from the same decision, after both games applied their native bonuses.
+                tp[0] = score_source->tp[ps];
+                if (score_source->chain_phase == *phase) {
+                    uint8_t *flags = &state[CHAIN_FLAGS + i * CHAIN_FIGHTER];
+                    *flags = (uint8_t)((*flags & ~CHAIN_USED_BIT) | ((score_source->chain_used_mask >> ps) & 1));
+                }
+            }
+        }
+        if (who == idx) me->chain_used_mask = used_mask;
+        if (ch.joined == CHAIN_NONE) {
+            me->chain_alive_mask = alive_mask;
+        } else if (starter && ch.round && starter->round == ch.round && (is_offer || choosing) &&
+                   ch.rev_sync_round != ch.round) {
+            ch.rev_sync_round = ch.round;
+            for (int s = 0; s < MP_CHARS; s++) {
+                if (!((starter->chain_alive_mask >> s) & 1) || ((alive_mask >> s) & 1)) continue;
+                uint32_t h = mp_member_of(g, s);
+                uint64_t actor = h ? mp_battle_actor(c, h) : 0;
+                if (actor) {
+                    float half = 0.5f;
+                    c->v[0] = 0;
+                    memcpy(&c->v[0], &half, 4);
+                    rt_call(c, MOD_MAIN_BASE + FN_REVIVE, 3, actor, (uint64_t)0, (uint64_t)0);
+                }
+            }
+        }
+        // Let every enrolled game play the previous Art before accepting the next choice.
+        int waiting_party = 0;
+        ch.wait_finish = 0;
+        if ((choosing || *phase == CHAIN_FINISH) && who == idx && v->party.n > 1) {
+            if (!ch.barrier_at) ch.barrier_at = now;
+            for (int i = 0; i < v->peers_n; i++) {
+                const MpPose *pp = &v->peers[i].pose;
+                if (mp_party_find(&v->party, v->peers[i].name) < 0 || pp->map != me->map) continue;
+                if (pp->chain_phase >= CHAIN_END) continue;
+                if (pp->chain_phase ? pp->chain_session != ch.session : !mp_in_range(me->pos, pp->pos)) continue;
+                if (*phase == CHAIN_FINISH) {
+                    if (pp->chain_phase && pp->round == ch.round && pp->chain_phase < CHAIN_FINISH) ch.wait_finish = 1;
+                } else if (!pp->chain_phase) {
+                    if (ch.round == 1 && !ch.picks && (pp->flags & MP_POSE_BATTLE) && mp_elapsed_ns(now, ch.barrier_at) < CHAIN_BARRIER_NS && me->chain_target &&
+                        (chain_target_index(pp, me) >= 0 || mp_dist2(pp->pos, me->foes[me->chain_target - 1].pos) < JOIN_FIGHT_RANGE * JOIN_FIGHT_RANGE))
+                        waiting_party = 1;
+                } else if (pp->round < ch.round || (pp->round == ch.round && (pp->picks < ch.picks || (pp->picks == ch.picks && pp->chain_phase != *phase)))) {
+                    waiting_party = 1;
+                }
+            }
+        }
+
+        const MpPick *next = NULL;
+        int next_idx = -1;
+        const MpPick *cand = choosing ? chain_pick_for(chooser, *phase) : NULL;
+        if (cand && cand->buttons == (1u << B_PLUS)) {
+            // Both native pickers close their HUD and enter the result when this exit bit is set.
+            state[CHAIN_BITS + 2] |= 0x10;
+        }
+        else if (cand) {
+            int target_i = is_order ? (int)cand->cursor[0] : chain_find_fighter(state, (int)cand->cursor[0]);
+            int lim = is_order ? (int)ord_lim : (int)fighter_n;
+            if (target_i < 0 && !is_order && cand->art && cand->cursor[0] < MP_CHARS && fighter_n) {
+                // Saves with a different party can lack the selected fighter's actor entirely.
+                target_i = 0;
+                while (target_i + 1 < fighter_n && (state[CHAIN_FLAGS + target_i * CHAIN_FIGHTER] & CHAIN_USED_BIT)) target_i++;
+            }
+            if (target_i >= 0 && target_i < lim) {
+                if (!is_order) state[CHAIN_FLAGS + target_i * CHAIN_FIGHTER] &= (uint8_t)~CHAIN_USED_BIT;
+                next = cand;
+                next_idx = target_i;
+            }
+        }
+
+        if (!choosing || waiting_party) ch.shown_at = 0;
+        else if (menu_new || !ch.shown_at) ch.shown_at = now;
+        uint64_t shown_ns = choosing && !waiting_party && ch.shown_at ? mp_elapsed_ns(now, ch.shown_at) : 0;
+        int follows = choosing && who != idx;
+        int late = choosing && who == idx && idx >= 0 && shown_ns >= PICK_AUTO_NS;
+        int free = *phase != CHAIN_WHO ||
+                   (cur_pos < fighter_n && (state[CHAIN_FLAGS + cur_pos * CHAIN_FIGHTER] & CHAIN_USED_BIT) == 0);
+        uint64_t phase_slot = shown_ns / 66000000ull;
+
+        uint64_t press = 0;
+        if (waiting_party) {
+            press = 0;
+        } else if (late) {
+            if (!free) {
+                press = 1ull << B_RIGHT;
+            } else if (*phase == CHAIN_WHO) {
+                static const int art_cycle[3] = {B_X, B_Y, B_B};   // B_A does nothing in phase 0x36
+                press = 1ull << art_cycle[(phase_slot / 4) % 3];
+            } else {
+                press = 1ull << B_A;
+            }
+        } else if (next && next_idx >= 0) {
+            if (is_order) {
+                if (!ch.order_confirmed) ch.order_confirmed = (uint8_t)ui_mouse_chain_order(c, next_idx, 1);
+            } else if (next->art) {
+                uint64_t channel = world_rd64(chain + 0x20);
+                uint64_t callback = channel ? world_rd64(channel + 0x38) : 0;
+                if (callback && world_rd64(callback + 8) == chain) {
+                    uint32_t reply[3] = {state[CHAIN_FIGHTER_CHR + next_idx * CHAIN_FIGHTER], chain_replay_art(c, state, next_idx, next), 1};
+                    sChainArtReply = reply;
+                    rt_call(c, MOD_MAIN_BASE + 0x1b09c4, 1, callback);
+                    sChainArtReply = NULL;
+                    ch.last = next->cursor[0];
+                }
+            } else if (cur_pos == next_idx) {
+                uint16_t mask = *phase == CHAIN_WHO ? CHAIN_ART_MASK : CHAIN_FACE_MASK;
+                uint16_t btn = (uint16_t)(next->buttons & mask);
+                press = btn ? (uint64_t)btn : (1ull << (*phase == CHAIN_WHO ? B_X : B_A));
+            } else {
+                press = chain_step_dir(cur_pos, next_idx, is_order ? ord_lim : fighter_n);
+            }
+        } else if (follows && chooser && chooser->round == ch.round && chooser->chain_cur[0] != 0xff &&
+                   (chooser->chain_phase == *phase ||
+                    (is_order && (chooser->chain_phase == CHAIN_ORDER || chooser->chain_phase == CHAIN_ORDER_OURO)))) {
+            // Live remote cursor visualization: mirror picker's Order / Character highlight in real time before commit.
+            int lim = is_order ? (int)ord_lim : (int)fighter_n;
+            int live_idx = is_order ? (int)chooser->chain_cur[0] : chain_find_fighter(state, (int)chooser->chain_cur[0]);
+            int live_free = is_order || (live_idx >= 0 && live_idx < lim &&
+                                         (state[CHAIN_FLAGS + live_idx * CHAIN_FIGHTER] & CHAIN_USED_BIT) == 0);
+            if (live_idx >= 0 && live_idx < lim && live_free && live_idx != cur_pos) {
+                if (is_order) ui_mouse_chain_order(c, live_idx, 0);
+                else press = chain_step_dir(cur_pos, live_idx, lim);
+            }
+        }
+
+        if (late && who == idx && (press & CHAIN_FACE_MASK)) ch.auto_face = (uint16_t)(press & CHAIN_FACE_MASK);
+        if (menu_new || ch.replay_cursor != cur_pos || ch.replay_buttons != press) {
+            ch.replay_at = 0;
+            ch.replay_down = 0;
+        }
+        ch.replay_cursor = cur_pos;
+        ch.replay_buttons = (uint16_t)press;
+        if (waiting_party || late || follows) {
+            *take_on = 1;
+            uint64_t held = input_guest_held();
+            if (press && ch.replay_down && (held & press) == press) {
+                ch.replay_down = 0;
+                ch.replay_at = now;
+            }
+            if (press && !(held & press) && (!late || !ch.replay_at || mp_elapsed_ns(now, ch.replay_at) >= 66000000ull)) ch.replay_down = 1;
+            *take_buttons = ch.replay_down ? press : 0;
+        }
+        const char *picker_name = who >= 0 && who < v->party.n ? v->party.m[who].name : "";
+        int show_pick = choosing && !(is_order && (ch.order_selected || ch.order_confirmed));
+        if (show_pick && who == idx && idx >= 0 && !waiting_party)
+            me->chain_timer = shown_ns < PICK_AUTO_NS ? 1 + (uint8_t)((PICK_AUTO_NS - shown_ns + SEC_NS - 1) / SEC_NS) : 1;
+        int timer = me->chain_timer;
+        if (follows && chooser && chooser->round == ch.round && chooser->picks == ch.picks && chooser->chain_phase == *phase) timer = chooser->chain_timer;
+        chain_hud_set(show_pick && v->party.n > 1, timer - 1, !timer ? -1 : (who == idx), picker_name);
+        memcpy(me->pick, ch.made, sizeof ch.made);
+        memcpy(ch.terminal, (const uint8_t *)me + offsetof(MpPose, round), sizeof ch.terminal);
+    } else {
+        if (ch.session && ch.joined != CHAIN_PENDING) {
+            ch.finished_session = ch.session;
+            ch.session = 0;
+        }
+        for (int i = 0; !ch.session && ch.finished_session && i < v->peers_n; i++) {
+            const MpPose *peer = &v->peers[i].pose;
+            if (peer->chain_session != ch.finished_session || !peer->chain_phase || peer->chain_phase >= 204) continue;
+            memcpy((uint8_t *)me + offsetof(MpPose, round), ch.terminal, sizeof ch.terminal);
+            me->chain_phase = 204;
+            me->chain_target = 0;
+            me->chain_hit_mask = 0;
+            break;
+        }
+        ch.offer = ch.remote_flow = 0;
+        ch.picker[0] = 0;
+        ch.round = ch.was = ch.picks = ch.chose = ch.chose_mine = ch.aborted = ch.rev_sync_round = 0;
+        chain_result.hp_mask = 0;
+        chain_result.controller = 0;
+        __atomic_store_n(&sChainDisplayTp, 0, __ATOMIC_RELAXED);
+        ch.scored = ch.checked = ch.wait_finish = ch.ended = ch.finisher_ready = 0;
+        ch.roster_set = 0;
+        ch.roster_at = 0;
+        ch.held_face = ch.auto_face = 0;
+        ch.last = MP_CHARS;
+        ch.shown_at = ch.barrier_at = ch.replay_at = 0;
+        chain_hud_set(0, 0, 0, "");
+    }
+
+    int slot = mp_slot_of(me->chr);
+    int want = !own && ch.joined == CHAIN_NONE && (me->flags & MP_POSE_BATTLE) && chain && slot >= 0 &&
+               (offered || (test && !ch.tested && ch.fought > atoi(test)));
+    uint32_t handle = want ? mp_body_of(g, slot) : 0;
+    uint64_t actor = handle ? mp_battle_actor(c, handle) : 0;
+    uint32_t target = 0;
+    if (actor && theirs) {
+        if (offered && mp_alive(c, g, offered) && mp_battle_actor(c, offered)) target = offered;
+    }
+    else if (actor) {
+        plat_mem_read(actor + TARGET, &target, 4);
+        if (!target || !mp_alive(c, g, target) || !mp_battle_actor(c, target)) {
+            target = 0;
+            for (int k = 0; k < combat.foe_handles_n; k++) {
+                uint32_t fh = combat.foe_handles[k];
+                if (fh && mp_alive(c, g, fh) && mp_battle_actor(c, fh)) { target = fh; break; }
+            }
+        }
+    }
+    uint64_t mode = theirs && best_starter ? best_starter->chain_mode : 0;
+    if (target && (rt_call(c, MOD_MAIN_BASE + FN_CHAIN, 3, chain, (uint64_t)target, mode) & 1)) {
+        if (theirs) {
+            ch.session = best_starter->chain_session;
+            ch.joined = CHAIN_PENDING;
+            snprintf(ch.starter, sizeof ch.starter, "%s", best_starter_name);
+            ch.pending_at = now;
+        } else {
+            ch.tested = 1;
+        }
+        rt_log("mp: starts a chain attack%s (target %#x)", theirs ? " with the party's" : "", target);
+    }
+}
+
+// ---- enemies and shared party fights
+
+static int same_foe(const MpFoe *a, const MpFoe *b) {
+    return a->type == b->type && a->nth == b->nth && mp_apart(a->home, b->home) < 1;
+}
+
+// Fallback matcher for Unique Monster gravestone rematches where 0x4a98f0 raycast offsets EnemyObj+0x190 by >= 1 m.
+static int same_foe_loose(const MpFoe *a, const MpFoe *b) {
+    if (a->type != b->type || a->nth != b->nth) return 0;
+    return mp_apart(a->home, b->home) < 12.0f || mp_dist2(a->pos, b->pos) < 15.0f * 15.0f;
+}
+
+// Reserve exact spawns before matching gravestone rematches whose home moved.
+static int match_foes(const MpPose *local, const MpPose *peer, int8_t matches[MP_FOES]) {
+    uint8_t used[MP_FOES] = {0};
+    int count = 0;
+    memset(matches, -1, MP_FOES);
+    for (int loose = 0; loose <= 1; loose++) {
+        for (int index = 0; index < local->foes_n; index++) {
+            if (matches[index] >= 0) continue;
+            const MpFoe *foe = &local->foes[index];
+            float nearest = INFINITY;
+            for (int jndex = 0; jndex < peer->foes_n; jndex++) {
+                const MpFoe *other = &peer->foes[jndex];
+                if (used[jndex] || !(loose ? same_foe_loose(foe, other) : same_foe(foe, other))) continue;
+                float distance = mp_apart(foe->home, other->home);
+                if (distance < nearest) {
+                    matches[index] = (int8_t)jndex;
+                    nearest = distance;
+                }
+            }
+            if (matches[index] >= 0) {
+                used[(int)matches[index]] = 1;
+                count++;
+            }
+        }
+    }
+    return count;
+}
+
+typedef struct {
+    Enemy e;
+    float pos[3], yaw, d2;
+    uint64_t actor;
+} FoeCand;
+
+static int cmp_foe_cand(const void *a, const void *b) {
+    const FoeCand *x = a, *y = b;
+    return x->d2 < y->d2 ? -1 : x->d2 > y->d2 ? 1 : 0;
+}
+
+static int is_spawned_unready(uint32_t handle) {
+    for (int i = 0; i < combat.spawned_n; i++)
+        if (combat.spawned[i].handle == handle && !combat.spawned[i].ready) return 1;
+    return 0;
+}
+
+int mp_foe_proxy_ordinal(uint32_t handle) {
+    for (int index = 0; index < combat.spawned_n; index++) {
+        if (combat.spawned[index].handle == handle) return combat.spawned[index].nth;
+    }
+    return -1;
+}
+
+static FoeSmooth *foe_smooth_for(uint32_t handle, int create) {
+    FoeSmooth *free_slot = NULL;
+    for (int i = 0; i < MP_FOES * 2; i++) {
+        if (combat.foe_sm[i].handle == handle) return &combat.foe_sm[i];
+        if (!combat.foe_sm[i].handle && !free_slot) free_slot = &combat.foe_sm[i];
+    }
+    if (free_slot && create) {
+        memset(free_slot, 0, sizeof *free_slot);
+        free_slot->handle = handle;
+        free_slot->animation.drawn = -1;
+    }
+    return create ? free_slot : NULL;
+}
+
+int mp_foes_read(Cpu *c, uint64_t g, const float at[3], MpFoe *out) {
+    Enemy e[ENEMY_MAX];
+    FoeCand cand[ENEMY_MAX];
+    MyFoeAct actions[MP_FOES] = {0};
+    uint64_t chain = ch.session || mp_in_chain() ? world_rd64(world_rd64(MOD_MAIN_BASE + CHAIN)) : 0;
+    uint32_t target = chain ? *(uint32_t *)(uintptr_t)chain : 0;
+    int count = mp_enemies(g, e, ENEMY_MAX), cn = 0;
+    for (int i = 0; i < count; i++) {
+        float pos[3], yaw = 0;
+        uint64_t actor = mp_battle_actor(c, e[i].handle);
+        int chain_target = e[i].handle == target;
+        if (!actor || (!chain_target && !mp_actor_in_player_battle(actor)) || !mp_read_pos_yaw(c, g, e[i].handle, pos, &yaw)) continue;
+        float d2 = chain_target ? -1.0f : mp_dist2(pos, at);
+        if (d2 > TAG_RANGE * TAG_RANGE) continue;
+        cand[cn++] = (FoeCand){e[i], {pos[0], pos[1], pos[2]}, yaw, d2, actor};
+    }
+    if (cn > 1) qsort(cand, (size_t)cn, sizeof *cand, cmp_foe_cand);
+    int n = cn < MP_FOES ? cn : MP_FOES;
+    int previous_count = combat.foe_handles_n;
+    combat.foe_handles_n = n;
+    for (int index = 0; index < n; index++) combat.foe_handles[index] = cand[index].e.handle;
+    for (int i = 0; i < n; i++) {
+        MpFoe *f = &out[i];
+        memset(f, 0, sizeof *f);
+        memcpy(f->pos, cand[i].pos, 12);
+        memcpy(f->home, cand[i].e.home, 12);
+        f->type = cand[i].e.type;
+        f->yaw = cand[i].yaw;
+        uint64_t side = mp_side_of(c, g, cand[i].e.handle);
+        if (side) {
+            uint8_t el = 0;
+            if (plat_mem_read(side + 0xcc, &el, 1)) f->elite = el & 1;
+            uint64_t fst = rt_call(c, world_rd64(world_rd64(side) + 0x38), 1, side);
+            if (fst) {
+                uint32_t lv = 0;
+                plat_mem_read(fst + HP, &f->hp, 4);
+                plat_mem_read(fst + HP_MAX, &f->max_hp, 4);
+                if (plat_mem_read(fst + 0x08, &lv, 4)) f->level = (uint8_t)(lv < 255 ? lv : 255);
+            }
+        }
+        f->nth = cand[i].e.nth;
+        f->react_applier = 0xff;
+        uint64_t actor = cand[i].actor;
+        uint64_t st = actor ? world_rd64(actor + 0x38) : 0;
+        uint8_t r_full = 0, r_combo = 0;
+        if (actor) plat_mem_read(actor + 0x1e5, &r_full, 1);
+        if (st) {
+            uint64_t rb = react_block(c, st);
+            float r_rem = 0.0f, r_max = 0.0f;
+            plat_mem_read(rb, &r_combo, 1);
+            plat_mem_read(rb + 0x0c, &r_rem, 4);
+            plat_mem_read(rb + 0x10, &r_max, 4);
+            if (r_combo >= 1 && r_combo <= 6) {
+                f->react_rem_q = (isfinite(r_rem) && r_rem > 0.0f) ? quantize_sec(r_rem) : 0;
+                f->react_max_q = (isfinite(r_max) && r_max > 0.0f) ? quantize_sec(r_max) : 0;
+            }
+            f->st_n = (uint8_t)status_read_list(st, f->st, ST_SLOT_MAX, 0, 0);
+            if (world_rd64(st) == MOD_MAIN_BASE + ENEMY_ST_VTABLE) {
+                uint8_t eb = 0;
+                float calm = 0.0f;
+                plat_mem_read(st + 0x1c80, &eb, 1);
+                plat_mem_read(st + 0x1c1c, &calm, 4);
+                f->enraged = (uint8_t)((eb & 0x04) != 0);
+                f->calm_q = (isfinite(calm) && calm > 0.0f) ? quantize_sec(calm) : 0;
+            }
+        }
+        // Unified BTL_Reaction 1..8 (1=KB, 2=Blowdown, 3=Break..8=Burst), preferring live combo +2.
+        f->react = (r_combo >= 1 && r_combo <= 6) ? (uint8_t)(r_combo + 2)
+                 : (r_full >= 1 && r_full <= 8) ? r_full : 0;
+        FoeHit *fh = foe_hit_find(cand[i].e.handle);
+        if (fh) {
+            f->react_seq = fh->react_seq;
+            f->react_ev = fh->react_ev;
+            f->react_kb = fh->react_kb;
+            f->react_applier = fh->react_applier;
+            f->dispel_seq = fh->dispel_seq;
+            f->wake_seq = fh->wake_seq;
+        }
+        mp_anim_read(c, g, cand[i].e.handle, &f->mot_hash, &f->mot_time_q, &f->move_speed_q, NULL);
+        f->action.kind = 2;
+        f->action.slot = 0x10;
+        f->action.target = 0xff;
+        f->aggro_target = 0xff;
+        if (actor) {
+            uint32_t agg_tgt_h = 0;
+            if (plat_mem_read(actor + TARGET, &agg_tgt_h, 4) && agg_tgt_h) {
+                int ts = slot_of_handle(agg_tgt_h);
+                if (ts >= 0 && ts < MP_CHARS) f->aggro_target = (uint8_t)ts;
+            }
+            if (st && world_rd64(st) == MOD_MAIN_BASE + ENEMY_ST_VTABLE) {
+                for (int s = 0; s < MP_CHARS; s++) {
+                    if (remote_fighter(s) || combat.slot_actor_idx[s] < 0) continue;
+                    float ag = aggro_read_slot(st, combat.slot_actor_idx[s]);
+                    f->aggro[s] = ag > 0.0f ? (uint32_t)(ag > 1e8f ? 1e8f : ag + 0.5f) : 0u;
+                }
+            }
+            MyFoeAct *fa = &actions[i];
+            *fa = (MyFoeAct){.handle = cand[i].e.handle, .action.kind = 2};
+            for (int index = 0; index < previous_count; index++) {
+                if (combat.my_foe_act[index].handle == fa->handle) {
+                    *fa = combat.my_foe_act[index];
+                    break;
+                }
+            }
+            read_action(&fa->action, actor, 1, 0);
+            f->action = fa->action;
+        }
+    }
+    memcpy(combat.my_foe_act, actions, (size_t)n * sizeof *actions);
+    return n;
+}
+
+int mp_foes_motion(Cpu *c, uint64_t g, MpPose *pose) {
+    if (!pose->foes_n) return 1;
+    if (sCombatWorld != g || pose->map != combat.map || pose->foes_n != combat.foe_handles_n || pose->foes_n != combat.last_n) return 0;
+    for (int index = 0; index < pose->foes_n; index++) {
+        MpFoe *foe = &pose->foes[index];
+        const Copy *copy = &combat.last[index];
+        uint32_t handle = combat.foe_handles[index];
+        if (copy->handle != handle || copy->type != foe->type || copy->nth != foe->nth || memcmp(copy->home, foe->home, sizeof foe->home)) return 0;
+        if (!mp_alive(c, g, handle) || !mp_read_pos_yaw(c, g, handle, foe->pos, &foe->yaw)) return 0;
+        mp_anim_read(c, g, handle, &foe->mot_hash, &foe->mot_time_q, &foe->move_speed_q, NULL);
+    }
+    return 1;
+}
+
+void mp_foes_clear(void) {
+    combat.foe_handles_n = 0;
+    combat.remote_foe_act_n = 0;
+    combat.foe_hit_n = 0;
+}
+
+static int in_my_foes(uint32_t handle, int foes_n) {
+    int limit = foes_n < combat.foe_handles_n ? foes_n : combat.foe_handles_n;
+    for (int i = 0; i < limit; i++)
+        if (combat.foe_handles[i] == handle) return 1;
+    return 0;
+}
+
+uint32_t mp_loot_map(void) {
+    return mp_on && combat.in_party_multi ? combat.map : 0;
+}
+
+int mp_loot_remote(uint32_t handle) {
+    if (!handle || !mp_loot_map()) return 0;
+    for (int i = 0; i < combat.last_n; i++)
+        if (combat.last[i].handle == handle) return combat.last[i].defeated || !combat.last[i].ran;
+    for (int i = 0; i < combat.dead_n; i++)
+        if (combat.dead[i].handle == handle) return !combat.dead[i].ran;
+    for (unsigned i = 0; i < combat.watch_n; i++)
+        if (combat.watch_handle[i] == handle) return 1;
+    return 0;
+}
+
+static void dead_mark(const MpFoe *f, uint32_t handle, int ran, uint64_t now) {
+    for (int i = 0; i < combat.dead_n; i++) {
+        if (combat.dead[i].type == f->type && combat.dead[i].nth == f->nth && mp_apart(combat.dead[i].home, f->home) < 12.0f) {
+            combat.dead[i].at_ns = now;
+            if (handle) {
+                combat.dead[i].handle = handle;
+                combat.dead[i].ran = ran;
+            }
+            return;
+        }
+    }
+    int slot = combat.dead_n < MP_FOES * 2 ? combat.dead_n++ : 0;
+    if (combat.dead_n == MP_FOES * 2 && slot == 0) {
+        for (int i = 1; i < combat.dead_n; i++)
+            if (combat.dead[i].at_ns < combat.dead[slot].at_ns) slot = i;
+    }
+    combat.dead[slot] = (DeadFoe){f->type, {f->home[0], f->home[1], f->home[2]}, f->nth, now, handle, ran};
+}
+
+static int dead_recent(const MpFoe *f, uint64_t now) {
+    for (int i = 0; i < combat.dead_n; i++) {
+        if (combat.dead[i].type == f->type && combat.dead[i].nth == f->nth &&
+            mp_apart(combat.dead[i].home, f->home) < 12.0f) {
+            uint64_t age = mp_elapsed_ns(now, combat.dead[i].at_ns);
+            // Allow immediate rematch resurrection (e.g. Unique Monster gravestone) once >3s passed & foe is at ~full HP.
+            if (age >= 3 * SEC_NS && f->hp > 0 && f->max_hp > 0 && (uint64_t)f->hp * 10 >= (uint64_t)f->max_hp * 9) {
+                combat.dead[i] = combat.dead[--combat.dead_n];
+                return 0;
+            }
+            if (age < 60 * SEC_NS) return 1;
+        }
+    }
+    return 0;
+}
+
+static void sync_spawned_stats(Cpu *c, uint64_t g, SpawnedFoe *sp, uint32_t cur_hp, uint64_t now_ns) {
+    uint64_t obj = rt_call(c, MOD_MAIN_BASE + FN_OBJ, 2, g + 0x208, (uint64_t)sp->handle);
+    if (!obj || sp->ready) return;
+    uint32_t state = 0, loading = 0;
+    plat_mem_read(obj + 0xb8, &state, 4);
+    plat_mem_read(obj + 0x40, &loading, 4);
+    uint64_t side = mp_side_of(c, g, sp->handle);
+    uint64_t e = mp_entity(c, g, sp->handle);
+    if (state != 2 || loading != 0 || !side || !e) return;
+    // Wait for XC3's motion/resource readiness byte (+0x12c != 4, as main+0xbc7854 / 0x4775b4 checks) before enabling.
+    if (mp_elapsed_ns(now_ns, sp->spawn_ns) < 3 * SEC_NS) {
+        uint64_t mr = mp_component(c, e, MOTION_RDY_TYPE);
+        uint8_t rdy = 0;
+        if (mr && plat_mem_read(mr + 0x12c, &rdy, 1) && rdy == 4) return;
+    }
+    if (state == 2 && e) {
+        // EnemyObj load completion (main+0xbc7854) leaves raw FN_SPAWN_ENEMY spawns hidden and
+        // disabled until the spawner activates AI, meshes, physics and entity (main+0x2667e8 / 0x476dc8).
+        uint64_t ai = mp_component(c, e, ENEMY_AI_TYPE);
+        if (ai) {
+            uint64_t vt = world_rd64(ai);
+            rt_call(c, world_rd64(vt + 0x18), 2, ai, (uint64_t)1);
+            rt_call(c, world_rd64(vt + 0x88), 2, ai, (uint64_t)1);
+            uint64_t beh = rt_call(c, world_rd64(vt + 0x108), 2, ai, (uint64_t)1);
+            if (beh) {
+                uint64_t b288 = 0, b290 = 0;
+                if (plat_mem_read(beh + 0x288, &b288, 8)) {
+                    b288 |= (1ull << 42);
+                    memcpy((void *)(uintptr_t)(beh + 0x288), &b288, 8);
+                }
+                if (plat_mem_read(beh + 0x290, &b290, 8)) {
+                    b290 |= (1ull << 42);
+                    memcpy((void *)(uintptr_t)(beh + 0x290), &b290, 8);
+                }
+                rt_call(c, MOD_MAIN_BASE + FN_BEH_ENABLE, 2, beh, (uint64_t)1);
+            }
+            rt_call(c, MOD_MAIN_BASE + FN_AI_INIT, 1, ai);
+            rt_call(c, MOD_MAIN_BASE + FN_AI_READY, 1, ai);
+        }
+        uint64_t mesh = mp_component(c, e, MESH_TYPE);
+        if (mesh) {
+            uint64_t beg = world_rd64(mesh + 0x48), end = world_rd64(mesh + 0x50);
+            for (uint64_t p = beg; beg && p + 8 <= end && p < beg + 32; p += 8) {
+                uint64_t m = world_rd64(p);
+                if (m) rt_call(c, MOD_MAIN_BASE + FN_MESH_SHOW, 2, m, (uint64_t)1);
+            }
+        }
+        uint64_t phys = mp_component(c, e, PHYS_TYPE);
+        if (phys) rt_call(c, world_rd64(world_rd64(phys) + 0x18), 2, phys, (uint64_t)1);
+    }
+    if (sp->level > 0) rt_call(c, MOD_MAIN_BASE + FN_SET_LEVEL, 2, side, (uint64_t)sp->level);
+    uint64_t st = rt_call(c, world_rd64(world_rd64(side) + 0x38), 1, side);
+    if (st && sp->max_hp > 0) {
+        memcpy((void *)(uintptr_t)(st + HP_MAX), &sp->max_hp, 4);
+        memcpy((void *)(uintptr_t)(st + HP), &cur_hp, 4);
+    }
+    if (state == 2 && e) {
+        rt_call(c, MOD_MAIN_BASE + FN_ENTITY_ACTIVE, 2, e, (uint64_t)1);
+        sp->ready = 1;
+    }
+}
+
+static uint32_t spawn_story_foe(Cpu *c, uint64_t g, const MpFoe *f) {
+    uint8_t *spec = (uint8_t *)rt_patch_page() + SPAWN_SPEC;
+    memset(spec, 0, 0xc0);
+    uint32_t type = f->type, box_shape = 1;
+    uint8_t elite_b = f->elite & 1;
+    float scale = 1.0f, ext[3] = {30.0f, 0.0f, 30.0f};
+    uint64_t alloc = rt_call(c, MOD_MAIN_BASE + FN_ALLOC, 1, (uint64_t)4);
+    memcpy(spec + 0x00, &type, 4);
+    memcpy(spec + 0x04, &scale, 4);
+    memcpy(spec + 0x20, f->pos, 12);       // initial world position
+    memcpy(spec + 0x30, &f->yaw, 4);       // initial yaw
+    memcpy(spec + 0x40, ext, 12);          // territory half-extents (AI+0xb60)
+    memcpy(spec + 0x50, &box_shape, 4);    // box territory
+    memcpy(spec + 0x70, &alloc, 8);        // empty patrol route allocator
+    // spec+0x9c stays 0 = Hostile Enemy faction (1 is FN_SPAWN_NPC friendly/ally faction).
+    memcpy(spec + 0xb3, &elite_b, 1);      // elite variant flag
+    uint32_t h = (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_SPAWN_ENEMY, 2, g + 0x208, (uint64_t)(uintptr_t)spec);
+    if (h) {
+        // Align obj+0x190 (home) with owner's f->home so mp_enemies() matches same_foe() on both games.
+        uint64_t obj = rt_call(c, MOD_MAIN_BASE + FN_OBJ, 2, g + 0x208, (uint64_t)h);
+        if (obj) memcpy((void *)(uintptr_t)(obj + 0x190), f->home, 12);
+        rt_log("mp: spawned story enemy type %u lv %u max_hp %u for party battle (entity %#x)",
+               f->type, f->level, f->max_hp, h);
+    }
+    return h;
+}
+
+static int foe_action_read(Cpu *c, uint64_t actor, uint8_t *action, uint8_t *reaction, uint8_t *combo) {
+    if (!actor) return 0;
+    int got_action = plat_mem_read(actor + 0x3b7, action, 1);
+    int got_reaction = plat_mem_read(actor + 0x1e5, reaction, 1);
+    uint64_t status = world_rd64(actor + 0x38);
+    return status && plat_mem_read(react_block(c, status), combo, 1) && got_action && got_reaction;
+}
+
+static void join_foe(Cpu *c, uint64_t g, uint32_t handle, const MpFoe *foe) {
+    uint64_t side = mp_side_of(c, g, handle);
+    uint8_t flags = 0;
+    if (!side || !plat_mem_read(side + 0x18, &flags, 1) || (flags & 8) || !mp_hp_get(c, g, handle)) return;
+    uint32_t target = foe->aggro_target < MP_CHARS ? mp_body_of(g, foe->aggro_target) : mp_leader_handle(g);
+    if (!target || !mp_hp_get(c, g, target)) return;
+    // BattleActor reads the side's target at main+0x1b41b8 before consuming its native battle request.
+    memcpy((void *)(uintptr_t)(side + 0x10), &target, sizeof target);
+    rt_call(c, MOD_MAIN_BASE + FN_BATTLE_ENTRY, 3, g + 0x208, (uint64_t)handle, (uint64_t)1);
+}
+
+static void apply_foe_motion(Cpu *c, uint64_t g, const MpPeer *peer, const MpPose *me, uint64_t now_ns) {
+    for (int index = 0; index < combat.last_n && index < me->foes_n; index++) {
+        const Copy *copy = &combat.last[index];
+        if (!copy->had_owner || copy->defeated || !copy->hp || !mp_name_eq(copy->owner, peer->name)) continue;
+        FoeSmooth *fsm = foe_smooth_for(copy->handle, 0);
+        if (!fsm || !fsm->idle_actor || !newer_motion(&fsm->sm, peer)) continue;
+        for (int jndex = 0; jndex < peer->pose.foes_n; jndex++) {
+            const MpFoe *foe = &peer->pose.foes[jndex];
+            if (!foe->runs || !foe->hp || foe->action.kind != 2 || foe->react || !same_foe(&me->foes[index], foe)) continue;
+            uint64_t actor = mp_battle_actor(c, copy->handle);
+            uint8_t action, reaction, combo;
+            if (actor == fsm->idle_actor && foe_action_read(c, actor, &action, &reaction, &combo) && action == 2 && !reaction && !combo) {
+                mp_smooth_step(&fsm->sm, foe->pos, foe->yaw, foe->mot_hash, peer->pose.baseline, peer->pose.sample_ms, peer->sample_ns, peer->ns, now_ns);
+                mp_entity_place(c, g, copy->handle, fsm->sm.pos, fsm->sm.yaw, -1, 1);
+            }
+            break;
+        }
+    }
+}
+
+void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *ally, int n, const MpPose *me) {
+    Enemy e[ENEMY_MAX], now[ENEMY_MAX];
+    uint32_t now_n = 0, wn = 0;
+    int count = n ? mp_enemies(g, e, ENEMY_MAX) : 0;
+    int chain = mp_in_chain();
+    uint64_t now_ns = plat_now_ns();
+
+    for (int i = 0; i < combat.spawned_n; i++) combat.spawned[i].seen = 0;
+    for (int i = 0; i < MP_FOES * 2; i++) combat.foe_sm[i].seen = 0;
+    __atomic_store_n(&combat.watch_n, 0, __ATOMIC_RELEASE);
+    // Two passes: party allies first, then non-allies (skipping any enemy already in me->foes).
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < n; i++) {
+            int is_ally = ally[i] != 0;
+            if ((pass == 0) != is_ally) continue;
+            int8_t matches[MP_FOES];
+            int shared = match_foes(me, &fights[i]->pose, matches);
+            for (int j = 0; j < fights[i]->pose.foes_n && now_n < ENEMY_MAX; j++) {
+                const MpFoe *f = &fights[i]->pose.foes[j];
+                if (!f->runs || !f->hp) continue;
+                int local = 0;
+                while (local < me->foes_n && matches[local] != j) local++;
+                if (local < me->foes_n && (!is_ally || me->foes[local].runs)) continue;
+                int best = -1;
+                for (int k = 0; k < count && best < 0; k++) {
+                    if (local < me->foes_n) {
+                        if (e[k].handle == combat.foe_handles[local]) best = k;
+                    }
+                    else if (e[k].type == f->type && e[k].nth == f->nth && mp_apart(e[k].home, f->home) < 1) best = k;
+                }
+                if (best < 0) {
+                    // Fallback match for Unique Monster gravestone rematches whose raycast home shifted slightly.
+                    float best_d2 = 15.0f * 15.0f;
+                    for (int k = 0; k < count; k++) {
+                        if (e[k].type != f->type || e[k].nth != f->nth || in_my_foes(e[k].handle, me->foes_n)) continue;
+                        float ep[3];
+                        if (mp_apart(e[k].home, f->home) < 12.0f) { best = k; break; }
+                        if (mp_read_pos_yaw(c, g, e[k].handle, ep, NULL)) {
+                            float d2 = mp_dist2(ep, f->pos);
+                            if (d2 < best_d2) best_d2 = d2, best = k;
+                        }
+                    }
+                }
+                Enemy matched;
+                if (best >= 0) {
+                    matched = e[best];
+                    int sp_unready = 0;
+                    for (int s = 0; s < combat.spawned_n; s++)
+                        if (combat.spawned[s].handle == matched.handle) {
+                            combat.spawned[s].seen = 1;
+                            if (!combat.spawned[s].ready) {
+                                sync_spawned_stats(c, g, &combat.spawned[s], f->hp, now_ns);
+                                if (!combat.spawned[s].ready) sp_unready = 1;
+                            }
+                        }
+                    if (sp_unready) continue;
+                } else if (is_ally && f->type > 0 && f->type < 0x10000 && !dead_recent(f, now_ns) &&
+                           mp_dist2(me->pos, f->pos) <= FOE_RANGE * FOE_RANGE) {
+                    SpawnedFoe *spawn = NULL;
+                    for (int s = 0; s < combat.spawned_n; s++) {
+                        SpawnedFoe *candidate = &combat.spawned[s];
+                        if (candidate->type == f->type && candidate->nth == f->nth && mp_apart(candidate->home, f->home) < 1 &&
+                            (!candidate->handle || mp_alive(c, g, candidate->handle))) {
+                            spawn = candidate;
+                            break;
+                        }
+                    }
+                    if (!spawn) {
+                        if (combat.spawned_n >= MP_FOES) continue;
+                        spawn = &combat.spawned[combat.spawned_n++];
+                        *spawn = (SpawnedFoe){
+                            0, f->type, f->max_hp, {f->home[0], f->home[1], f->home[2]}, f->nth, f->level, f->elite, 0, 1, now_ns
+                        };
+                    }
+                    spawn->seen = 1;
+                    if (!spawn->handle) {
+                        // Give this enemy's native spawner a chance to create it.
+                        if (mp_elapsed_ns(now_ns, spawn->spawn_ns) < 500000000ull) continue;
+                        spawn->handle = spawn_story_foe(c, g, f);
+                        spawn->spawn_ns = now_ns;
+                        if (!spawn->handle) continue;
+                    }
+                    if (!spawn->ready) {
+                        sync_spawned_stats(c, g, spawn, f->hp, now_ns);
+                        if (!spawn->ready) continue;
+                    }
+                    matched = (Enemy){spawn->handle, f->type, {f->home[0], f->home[1], f->home[2]}, f->nth, 0};
+                    mp_hp_set(c, g, matched.handle, f->hp);
+                } else {
+                    continue;
+                }
+                int dup = 0;
+                for (uint32_t k = 0; k < now_n; k++) dup |= now[k].handle == matched.handle;
+                if (dup) continue;
+                for (uint32_t index = 0; index < combat.held_n; index++) {
+                    if (combat.held_foes[index].handle == matched.handle) {
+                        matched.ai_muted = combat.held_foes[index].ai_muted;
+                        break;
+                    }
+                }
+                FoeSmooth *fsm = foe_smooth_for(matched.handle, 1);
+                int staged = chain || mp_pose_in_chain(&fights[i]->pose);
+                float pos_out[3] = {f->pos[0], f->pos[1], f->pos[2]};
+                float yaw_out = f->yaw;
+                if (fsm) {
+                    if (!mp_name_eq(fsm->owner, fights[i]->name)) {
+                        if (*fsm->owner) mp_anim_release(c, g, matched.handle, &fsm->animation);
+                        snprintf(fsm->owner, sizeof fsm->owner, "%s", fights[i]->name);
+                        fsm->sm.target_ns = 0;
+                    }
+                    fsm->seen = 1;
+                    fsm->idle_actor = 0;
+                    if (staged) fsm->sm.target_ns = 0;
+                    else {
+                        mp_smooth_step(&fsm->sm, f->pos, f->yaw, f->mot_hash, fights[i]->pose.baseline, fights[i]->pose.sample_ms, fights[i]->sample_ns, fights[i]->ns, now_ns);
+                        memcpy(pos_out, fsm->sm.pos, sizeof pos_out);
+                        yaw_out = fsm->sm.yaw;
+                    }
+                }
+                int engage = is_ally && (shared || mp_dist2(me->pos, f->pos) <= JOIN_FIGHT_RANGE * JOIN_FIGHT_RANGE);
+                uint8_t local_ak = 2, local_rf = 0, local_rc = 0;
+                uint64_t actor = mp_battle_actor(c, matched.handle);
+                int read_action = foe_action_read(c, actor, &local_ak, &local_rf, &local_rc);
+                int any_react = f->react > 0 || local_rf > 0 || local_rc > 0;
+                int phys_react = (f->react == 1 || f->react == 2 || f->react == 5 || f->react == 6 || f->react == 8 ||
+                                  local_rf == 1 || local_rf == 2 || local_rf == 5 || local_rf == 6 || local_rf == 8 ||
+                                  local_rc == 3 || local_rc == 4 || local_rc == 6);
+                if (!chain) {
+                    if (!staged && !phys_react) mp_entity_place(c, g, matched.handle, pos_out, yaw_out, is_ally ? 1 : GHOST, 1);
+                    else mp_entity_fade(mp_entity(c, g, matched.handle), is_ally ? 1 : GHOST);
+                    mute_enemy_ai(c, g, &matched, !engage);
+                    if (engage && local == me->foes_n && !(me->flags & MP_POSE_PAUSED) && !world_event() &&
+                        (fights[i]->pose.flags & (MP_POSE_BATTLE | MP_POSE_PAUSED)) == MP_POSE_BATTLE &&
+                        !fights[i]->pose.event[0] && mp_elapsed_ns(now_ns, fights[i]->ns) < SEC_NS) {
+                        join_foe(c, g, matched.handle, f);
+                    }
+                }
+                // Mirror idle/walk/turn animation continuously when enemy is not mid-attack or in any reaction.
+                if (fsm) {
+                    int busy_act = staged || f->action.kind <= 1 || f->action.kind == 3 || local_ak <= 1 || any_react;
+                    if (!busy_act && read_action && is_ally && local < combat.last_n && combat.last[local].handle == matched.handle &&
+                        combat.last[local].had_owner && mp_name_eq(combat.last[local].owner, fights[i]->name)) fsm->idle_actor = actor;
+                    if (!busy_act && f->mot_hash) {
+                        if (engage) mp_anim_follow_combat(c, g, matched.handle, f->mot_hash, f->mot_time_q, f->move_speed_q, &fsm->sm, &fsm->animation);
+                        else mp_anim_apply(c, g, matched.handle, f->mot_hash, f->mot_time_q, f->move_speed_q, -1, &fsm->sm, &fsm->animation);
+                    } else if (fsm->animation.hash) {
+                        mp_anim_release(c, g, matched.handle, &fsm->animation);
+                    }
+                }
+                if (!engage && wn < ENEMY_MAX) {
+                    combat.watch_handle[wn] = matched.handle;
+                    combat.watch_actor[wn] = mp_battle_actor(c, matched.handle);
+                    wn++;
+                }
+                now[now_n++] = matched;
+            }
+        }
+    }
+    __atomic_store_n(&combat.watch_n, wn, __ATOMIC_RELEASE);
+
+    for (int i = 0; i < MP_FOES * 2; i++) {
+        if (combat.foe_sm[i].handle && !combat.foe_sm[i].seen) {
+            if (combat.foe_sm[i].animation.hash && mp_alive(c, g, combat.foe_sm[i].handle))
+                mp_anim_release(c, g, combat.foe_sm[i].handle, &combat.foe_sm[i].animation);
+            memset(&combat.foe_sm[i], 0, sizeof combat.foe_sm[i]);
+        }
+    }
+
+    int kept_sp = 0;
+    for (int s = 0; s < combat.spawned_n; s++) {
+        uint32_t h = combat.spawned[s].handle;
+        if (!combat.spawned[s].seen && !in_my_foes(h, me->foes_n)) {
+            if (mp_alive(c, g, h)) rt_call(c, MOD_MAIN_BASE + FN_REMOVE, 2, g + 0x208, (uint64_t)h);
+        } else if (!h || mp_alive(c, g, h)) {
+            combat.spawned[kept_sp++] = combat.spawned[s];
+        }
+    }
+    combat.spawned_n = kept_sp;
+
+    for (uint32_t i = 0; i < combat.held_n; i++) {
+        uint32_t k = 0;
+        while (k < now_n && now[k].handle != combat.held_foes[i].handle) k++;
+        if (k < now_n || !mp_alive(c, g, combat.held_foes[i].handle)) continue;
+        // Never teleport an enemy we are actively fighting back to home (e.g. owner-drop promotion).
+        if (!in_my_foes(combat.held_foes[i].handle, me->foes_n) && mp_hp_get(c, g, combat.held_foes[i].handle))
+            mp_entity_place(c, g, combat.held_foes[i].handle, combat.held_foes[i].home, 0, 1, 1);
+        else
+            mp_entity_fade(mp_entity(c, g, combat.held_foes[i].handle), 1);
+        mute_enemy_ai(c, g, &combat.held_foes[i], 0);
+    }
+    if (now_n) memcpy(combat.held_foes, now, now_n * sizeof *now);
+    combat.held_n = now_n;
+}
+
+static Taken *taken_for(const char *name, uint32_t handle, const MpFoe *copy, uint64_t now_ns) {
+    Taken *t = NULL;
+    for (int i = 0; i < combat.taken_n; i++) {
+        if (combat.taken[i].handle == handle && mp_name_eq(combat.taken[i].name, name)) {
+            t = &combat.taken[i];
+            break;
+        }
+    }
+    if (!t) {
+        if (combat.taken_n >= ENEMY_MAX) return NULL;
+        t = &combat.taken[combat.taken_n++];
+        memset(t, 0, sizeof *t);
+        snprintf(t->name, MP_NAME, "%s", name);
+        t->handle = handle;
+        t->foe = *copy;
+        t->foe.dealt = t->foe.shield_dealt = 0;
+        t->foe.st_n = 0;
+    }
+    t->seen = 1;
+    t->last_seen_ns = now_ns;
+    return t;
+}
+
+// The reaction holder subtracts 30 * delta seconds at main+0x1f89d8. The wire carries tenths of a native frame.
+static uint16_t remaining_reaction(uint16_t remaining, uint64_t sample_ns, uint64_t now_ns) {
+    double elapsed = sample_ns ? (double)mp_elapsed_ns(now_ns, sample_ns) * 3e-7 : 0;
+    return elapsed >= remaining ? 0 : (uint16_t)(remaining - (uint16_t)elapsed);
+}
+
+static void apply_synced_reaction(Cpu *c, uint64_t g, uint64_t actor, uint64_t st, FoeHit *fh, const MpFoe *f,
+                                  int ev, uint8_t kb, uint8_t applier_slot, uint16_t rem_q, uint16_t max_q, uint16_t calm_q) {
+    uint32_t app_h = applier_slot < MP_CHARS ? mp_body_of(g, applier_slot) : 0;
+    uint64_t app_actor = app_h ? mp_battle_actor(c, app_h) : 0;
+    float dir[4] = {-sinf(f->yaw), 0.0f, -cosf(f->yaw), 0.0f};
+    if (app_actor) {
+        float ap[3], tp[3];
+        if (plat_mem_read(app_actor + 0x80, ap, 12) && plat_mem_read(actor + 0x40, tp, 12)) {
+            float dx = tp[0] - ap[0], dz = tp[2] - ap[2], len = hypotf(dx, dz);
+            if (len > 0.01f) dir[0] = dx / len, dir[1] = 0.0f, dir[2] = dz / len;
+        }
+    }
+    uint8_t *scratch = (uint8_t *)rt_patch_page() + ARGS;
+    memcpy(scratch, dir, sizeof dir);
+    // Pass real remote attacker actor (so Smash kind=0x0c/0x0d hits carry remote by and get dropped in mp_game_hit)
+    // and exec_id = 0 (never actor_idx, which would collide with art_exec_mgr entries).
+    rt_call(c, MOD_MAIN_BASE + FN_ACTOR_REACT, 8,
+            actor, (uint64_t)ev, (uint64_t)(kb ? kb : 1), app_actor,
+            (uint64_t)(uintptr_t)scratch, (uint64_t)0, (uint64_t)0, (uint64_t)0);
+    if (ev == 6 && fh) fh->remote_smash = 1;
+    if (ev >= 3 && ev <= 8) {
+        uint64_t rb = react_block(c, st);
+        if (rb && rem_q > 0) {
+            float rf = (float)rem_q * 0.1f;
+            float mf = max_q > 0 ? (float)max_q * 0.1f : rf;
+            if (mf < rf) mf = rf;
+            memcpy((void *)(uintptr_t)(rb + 0x0c), &rf, 4);
+            memcpy((void *)(uintptr_t)(rb + 0x10), &mf, 4);
+        }
+        rt_call(c, MOD_MAIN_BASE + FN_REACT_POPUP, 6, actor, (uint64_t)ev, (uint64_t)0, (uint64_t)app_h, (uint64_t)0, (uint64_t)0);
+        if (ev == 8 && calm_q > 0 && world_rd64(st) == MOD_MAIN_BASE + ENEMY_ST_VTABLE) {
+            float cur_c = 0.0f, want_c = (float)calm_q * 0.1f;
+            plat_mem_read(st + 0x1c1c, &cur_c, 4);
+            if (want_c > cur_c) memcpy((void *)(uintptr_t)(st + 0x1c1c), &want_c, 4);
+        }
+    }
+}
+
+static uint32_t encounter_enemy(const Enemy *enemies, int count, const MpEncounter *event, float distance) {
+    uint32_t handle = 0;
+    for (int index = 0; index < count; index++) {
+        const Enemy *enemy = &enemies[index];
+        if (enemy->type != event->id || enemy->nth != event->nth) continue;
+        float d = mp_apart(enemy->home, event->home);
+        if (d < distance) {
+            distance = d;
+            handle = enemy->handle;
+        }
+    }
+    return handle;
+}
+
+static int apply_defeat(Cpu *c, uint64_t g, uint32_t handle, uint32_t *remaining) {
+    uint64_t stats = mp_stats(c, g, handle);
+    uint32_t hp, max_hp;
+    int32_t floor;
+    if (!stats || !plat_mem_read(stats + HP_MAX, &max_hp, sizeof max_hp) || !max_hp || !plat_mem_read(stats + HP, &hp, sizeof hp)) return 0;
+    if (hp && (!plat_mem_read(stats + HP + 4, &floor, sizeof floor) || (int64_t)hp > floor)) {
+        mp_hp_set(c, g, handle, 0);
+        if (!plat_mem_read(stats + HP, &hp, sizeof hp)) return 0;
+    }
+    *remaining = hp;
+    return 1;
+}
+
+void mp_rematch_started(void) {
+    combat.pending_n = 0;
+}
+
+static void queue_defeat(PendingDefeat pending) {
+    const MpEncounter *event = &pending.event;
+    for (int index = 0; index < combat.pending_n; index++) {
+        const MpEncounter *queued = &combat.pending[index].event;
+        if (queued->map == event->map && queued->id == event->id && queued->nth == event->nth && mp_apart(queued->home, event->home) < 1) return;
+    }
+    if (combat.pending_n < MP_FOES * 2) combat.pending[combat.pending_n++] = pending;
+}
+
+void mp_enemy_defeated(Cpu *c, uint64_t g, const MpEncounter *event) {
+    uint16_t point = 0;
+    if (mp_tutorial_handoff(event->map) && mp_client_tutorial_defeat(event, &point)) {
+        queue_defeat((PendingDefeat){.event = *event, .story = point, .handoff = 1});
+        return;
+    }
+    Copy *nearest = NULL;
+    float distance = 12.0f;
+    for (int index = 0; index < combat.last_n; index++) {
+        Copy *copy = &combat.last[index];
+        if (copy->type != event->id || copy->nth != event->nth) continue;
+        float d = mp_apart(copy->home, event->home);
+        if (d < distance) {
+            nearest = copy;
+            distance = d;
+        }
+    }
+    uint32_t handle;
+    if (nearest) {
+        if (nearest->defeated) return;
+        if (nearest->had_owner ? !mp_name_eq(nearest->owner, event->from) : mp_name_cmp(mp_client_name(), event->from) < 0) return;
+        handle = nearest->handle;
+    }
+    else {
+        handle = encounter_enemy(combat.held_foes, (int)combat.held_n, event, distance);
+    }
+    if (!handle || mp_foe_proxy_ordinal(handle) >= 0) {
+        // A native spawn or a one-hit defeat can precede the next battle snapshot.
+        Enemy enemies[ENEMY_MAX];
+        int count = mp_enemies(g, enemies, ENEMY_MAX);
+        uint32_t native = encounter_enemy(enemies, count, event, 1.0f);
+        if (native) handle = native;
+    }
+    uint64_t now = plat_now_ns();
+    int proxy = handle && mp_foe_proxy_ordinal(handle) >= 0;
+    uint32_t remaining = 0;
+    if (handle && apply_defeat(c, g, handle, &remaining) && !remaining) {
+        if (nearest && nearest->handle == handle) {
+            nearest->defeated = 1;
+            nearest->hp = 0;
+        }
+        MpFoe dead = {.type = event->id, .nth = event->nth};
+        memcpy(dead.home, event->home, sizeof dead.home);
+        dead_mark(&dead, handle, 0, now);
+        rt_log("mp: %s defeated enemy %u/%u", event->from, event->id, event->nth);
+        if (!proxy) return;
+    }
+    point = (uint16_t)rt_call(c, MOD_MAIN_BASE + FN_STORY, 1, g + 0x208);
+    queue_defeat((PendingDefeat){.event = *event, .handle = proxy ? 0 : handle, .remaining = remaining, .story = point, .received = now});
+}
+
+static void retry_defeats(Cpu *c, uint64_t g, const MpView *v, MpPose *me, uint64_t now) {
+    int kept = 0;
+    for (int index = 0; index < combat.pending_n; index++) {
+        PendingDefeat p = combat.pending[index];
+        if (p.event.map != me->map || mp_party_find(&v->party, p.event.from) < 0) continue;
+        if (p.handoff && !(me->flags & MP_POSE_BATTLE)) {
+            if (!p.entered && mp_tutorial_handoff(me->map)) combat.pending[kept++] = p;
+            continue;
+        }
+        if (p.story != me->story) continue;
+        if (p.handoff && !p.entered) {
+            p.entered = 1;
+            p.received = now;
+        }
+        if (p.handle ? !mp_alive(c, g, p.handle) : mp_elapsed_ns(now, p.received) >= 60 * SEC_NS) continue;
+        // An enemy that recovers after disengaging has reset the fight.
+        if (!(me->flags & MP_POSE_BATTLE) && p.handle && p.remaining && mp_hp_get(c, g, p.handle) > p.remaining) continue;
+        int done = 0;
+        for (int foe = 0; foe < me->foes_n; foe++) {
+            Copy *copy = &combat.last[foe];
+            if (copy->type != p.event.id || copy->nth != p.event.nth || mp_foe_proxy_ordinal(copy->handle) >= 0) continue;
+            if (p.handle ? p.handle != copy->handle : mp_apart(copy->home, p.event.home) >= 1) continue;
+            // Wait for XC3 to lift this actor's scripted HP floor. A replacement starts its own phase.
+            p.handle = copy->handle;
+            if (apply_defeat(c, g, p.handle, &me->foes[foe].hp)) {
+                p.remaining = copy->hp = me->foes[foe].hp;
+                if (!copy->hp) {
+                    copy->defeated = 1;
+                    dead_mark(&me->foes[foe], p.handle, 0, now);
+                    done = 1;
+                }
+            }
+            break;
+        }
+        if (!done) combat.pending[kept++] = p;
+    }
+    combat.pending_n = kept;
+}
+
+static void send_defeat(uint32_t map, uint32_t type, uint8_t nth, const float home[3]) {
+    MpEncounter event = {.kind = MP_DEFEAT, .map = map, .id = type, .nth = nth};
+    memcpy(event.home, home, sizeof event.home);
+    MpOut out = {0};
+    mp_encounter_put(&out, &event);
+    mp_client_send(MP_DEFEAT, &out);
+    rt_log("mp: shared defeat of enemy %u/%u", event.id, event.nth);
+}
+
+void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
+    const char *name = mp_client_name();
+    Copy now[MP_FOES];
+    int chain_now = mp_in_chain();
+    uint64_t now_ns = plat_now_ns();
+    uint8_t seen_remote_foe[MP_FOES] = {0};
+
+    for (int k = 0; k < combat.last_n; k++) {
+        Copy *previous = &combat.last[k];
+        uint64_t stats = mp_stats(c, g, previous->handle);
+        uint32_t hp;
+        if (stats && plat_mem_read(stats + HP, &hp, sizeof hp) && !hp) {
+            int index = 0;
+            while (index < me->foes_n && combat.foe_handles[index] != previous->handle) index++;
+            if ((chain_result.hp_mask & (1u << index)) && chain_result.hp[index]) continue;
+            if (previous->ran && previous->hp && combat.in_party_multi) send_defeat(me->map, previous->type, previous->nth, previous->home);
+            previous->hp = 0;
+            MpFoe df = {.type = combat.last[k].type, .nth = combat.last[k].nth};
+            memcpy(df.home, combat.last[k].home, 12);
+            dead_mark(&df, previous->handle, previous->ran && !previous->defeated, now_ns);
+        }
+    }
+    for (int i = 0; i < combat.taken_n; i++) combat.taken[i].seen = 0;
+
+    int8_t matches[MP_SEEN][MP_FOES], members[MP_SEEN];
+    for (int k = 0; k < v->peers_n; k++) {
+        const MpPeer *peer = &v->peers[k];
+        members[k] = (int8_t)mp_party_find(&v->party, peer->name);
+        if (peer->pose.map != me->map || peer->pose.event[0] || (peer->pose.flags & MP_POSE_PAUSED) || !mp_in_range(me->pos, peer->pose.pos)) members[k] = -1;
+        if (members[k] >= 0) {
+            match_foes(me, &peer->pose, matches[k]);
+            ActionSource *source = &combat.action_source[members[k]];
+            snprintf(source->name, sizeof source->name, "%s", peer->name);
+            source->baseline = peer->pose.baseline;
+            memset(source->foes, 0, sizeof source->foes);
+            for (int index = 0; index < me->foes_n; index++) {
+                if (matches[k][index] >= 0) source->foes[(int)matches[k][index]] = combat.foe_handles[index];
+            }
+        }
+    }
+    for (int i = 0; i < me->foes_n; i++) {
+        MpFoe *f = &me->foes[i];
+        const MpFoe *runs = NULL;
+        const char *runs_name = NULL;
+        int runs_peer = -1;
+        uint32_t dealt = 0, shield_dealt = 0;
+        int peer_dispel = 0, peer_wake = 0;
+        Copy x = {
+            .handle = combat.foe_handles[i], .type = f->type, .hp = f->hp,
+            .home = {f->home[0], f->home[1], f->home[2]}, .nth = f->nth
+        };
+        for (int k = 0; k < combat.last_n; k++)
+            if (combat.last[k].handle == x.handle) x = combat.last[k];
+        uint32_t previous_hp = x.hp;
+        if (chain_now || combat.was_chain) x.chain_grace_ns = now_ns + 1500000000ull;
+
+        FoeHit *fh = foe_hit_get(x.handle);
+        const MpFoe *peer_foes[MP_SEEN];
+        Taken *peer_taken[MP_SEEN];
+        int peer_member[MP_SEEN];
+        uint64_t peer_state_ns[MP_SEEN];
+        int peer_n = 0;
+        for (int k = 0; k < v->peers_n; k++) {
+            if (members[k] < 0 || matches[k][i] < 0) continue;
+            const MpFoe *t = &v->peers[k].pose.foes[(int)matches[k][i]];
+            if (t->runs) {
+                if (!runs || mp_name_cmp(v->peers[k].name, runs_name) < 0) {
+                    runs = t;
+                    runs_name = v->peers[k].name;
+                    runs_peer = k;
+                }
+            } else {
+                Taken *tk = taken_for(v->peers[k].name, x.handle, t, now_ns);
+                if (tk && peer_n < MP_SEEN) {
+                    peer_foes[peer_n] = t;
+                    peer_taken[peer_n] = tk;
+                    peer_member[peer_n] = members[k];
+                    peer_state_ns[peer_n] = v->peers[k].state_ns;
+                    peer_n++;
+                }
+            }
+        }
+
+        int first = !runs_name || mp_name_cmp(name, runs_name) < 0;
+        int follow_now = runs && !(x.ran && first);
+        if (!follow_now) {
+            // Owner: accumulate verified peer dealt/shield_dealt/dispel/wake deltas.
+            for (int p = 0; p < peer_n; p++) {
+                const MpFoe *t = peer_foes[p];
+                Taken *tk = peer_taken[p];
+                // The previous owner's HP already includes these followers' contributions.
+                if (x.had_owner) tk->foe = *t;
+                uint32_t d = t->dealt - (t->dealt < tk->foe.dealt ? 0 : tk->foe.dealt);
+                uint32_t sd = t->shield_dealt - (t->shield_dealt < tk->foe.shield_dealt ? 0 : tk->foe.shield_dealt);
+                dealt += d;
+                shield_dealt += sd;
+                peer_dispel |= t->dispel_seq && t->dispel_seq != tk->foe.dispel_seq;
+                peer_wake |= t->wake_seq && t->wake_seq != tk->foe.wake_seq;
+            }
+            if (fh) fh->direct_dealt = fh->shield_dealt = 0, fh->runs = 1;
+            int in_chain_grace = chain_now || combat.was_chain;
+            x.hp = in_chain_grace ? f->hp : (f->hp > dealt ? f->hp - dealt : 0);
+            x.dealt = 0;
+            x.shield_dealt = 0;
+            x.ran = 1;
+            x.had_owner = 0;
+            x.owner_react_init = 0;
+            x.reaction_sample_ns = 0;
+            x.local_status_rows = 0;
+        } else {
+            if (fh) {
+                x.dealt += fh->direct_dealt;
+                x.shield_dealt += fh->shield_dealt;
+                fh->direct_dealt = fh->shield_dealt = 0;
+                fh->runs = 0;
+            }
+            int in_chain_grace = chain_now || (x.chain_grace_ns && now_ns < x.chain_grace_ns);
+            if (in_chain_grace) {
+                x.hp = runs->hp;
+            } else {
+                if (x.had_owner && runs->hp > x.owner_hp) x.hp = runs->hp;   // reflect owner heals / resets
+                else x.hp = f->hp < runs->hp ? f->hp : runs->hp;
+                if (runs->hp > 0 && x.hp == 0) x.hp = 1;                     // never kill before owner does
+            }
+            x.owner_hp = runs->hp;
+            x.had_owner = 1;
+            snprintf(x.owner, sizeof x.owner, "%s", runs_name);
+            x.ran = 0;
+            f->dealt = x.dealt;
+            f->shield_dealt = x.shield_dealt;
+            // Drive this non-owner enemy's attacks from the owner via decide_action_hook.
+            RemoteAction *rfa = remote_foe_act_for(x.handle, 1);
+            if (rfa) {
+                int ridx = (int)(rfa - combat.remote_foe_act);
+                seen_remote_foe[ridx] = 1;
+                if (rfa->member != members[runs_peer]) *rfa = (RemoteAction){.handle = x.handle};
+                rfa->member = (uint8_t)members[runs_peer];
+                rfa->index = (uint8_t)matches[runs_peer][i];
+                observe_action(rfa, runs->action);
+            }
+        }
+        f->runs = (uint8_t)x.ran;
+        if (chain_result.hp_mask & (1u << i)) x.hp = chain_result.hp[i];
+        // Between pickers the encounter owner's snapshot can already contain the lethal hit.
+        else if (me->chain_session && i + 1 == me->chain_target && me->chain_phase < CHAIN_END) x.hp = f->hp;
+        if (x.defeated) x.hp = 0;
+        if (x.hp != f->hp) f->hp = x.hp = mp_hp_set(c, g, x.handle, x.hp);
+        if (x.ran && previous_hp && !x.hp && combat.in_party_multi) send_defeat(me->map, x.type, x.nth, x.home);
+        if (x.hp == 0) dead_mark(f, x.handle, x.ran && !x.defeated, now_ns);
+
+        uint64_t actor = is_spawned_unready(x.handle) ? 0 : mp_battle_actor(c, x.handle);
+        uint64_t st = actor ? world_rd64(actor + 0x38) : 0;
+        if (actor && st) {
+            // The owner combines each party member's aggro and chooses the target.
+            if (world_rd64(st) == MOD_MAIN_BASE + ENEMY_ST_VTABLE) {
+                if (f->runs) {
+                    for (int p = 0; p < peer_n; p++) {
+                        const MpFoe *t = peer_foes[p];
+                        for (int s = 0; s < MP_CHARS; s++) {
+                            if (v->party.owner[s] != peer_member[p] || combat.slot_actor_idx[s] < 0) continue;
+                            float want = (float)t->aggro[s];
+                            float cur = aggro_read_slot(st, combat.slot_actor_idx[s]);
+                            if (fabsf(want - cur) > 1.0f || (want == 0.0f && cur > 0.0f))
+                                aggro_write_slot(c, st, combat.slot_actor_idx[s], want);
+                        }
+                    }
+                } else if (runs && runs->aggro_target < MP_CHARS) {
+                    uint32_t th = mp_body_of(g, runs->aggro_target);
+                    if (th) memcpy((void *)(uintptr_t)(actor + TARGET), &th, 4);
+                    int16_t tidx = combat.slot_actor_idx[runs->aggro_target];
+                    if (tidx >= 0) memcpy((void *)(uintptr_t)(st + ST_AGGRO_LEAD), &tidx, 2);
+                }
+            }
+
+            // Set enrage before Burst so XC3 applies the calm timer.
+            if (!f->runs && runs && world_rd64(st) == MOD_MAIN_BASE + ENEMY_ST_VTABLE) {
+                if (runs->enraged != f->enraged) {
+                    rt_call(c, MOD_MAIN_BASE + FN_ENRAGE_SET, 3, st, (uint64_t)(runs->enraged != 0), (uint64_t)0);
+                }
+                float cur_c = 0.0f, want_c = (float)runs->calm_q * 0.1f;
+                plat_mem_read(st + 0x1c1c, &cur_c, 4);
+                if (fabsf(cur_c - want_c) > 0.35f || (!runs->calm_q && cur_c > 0.0f))
+                    memcpy((void *)(uintptr_t)(st + 0x1c1c), &want_c, 4);
+            }
+
+            if (f->react >= 3 && f->react <= 8) {
+                x.last_combo = f->react;
+                x.last_combo_ns = now_ns;
+            }
+            if (f->runs) {
+                int cur_r = f->react;
+                for (int p = 0; p < peer_n; p++) {
+                    const MpFoe *t = peer_foes[p];
+                    Taken *tk = peer_taken[p];
+                    if (!t->react_seq || t->react_seq == tk->foe.react_seq) continue;
+                    int ev = t->react_ev;
+                    if (ev < 1 || ev > 8) continue;
+                    int ok = 0;
+                    if (ev == 1 || ev == 2) {
+                        uint8_t rf = 0;
+                        plat_mem_read(actor + 0x1e5, &rf, 1);
+                        ok = rf <= 2 && (cur_r == 0 || cur_r == 3);
+                    } else {
+                        ok = react_can_transition(cur_r, ev) ||
+                             (cur_r == 0 && x.last_combo_ns && mp_elapsed_ns(now_ns, x.last_combo_ns) < SEC_NS &&
+                              react_can_transition(x.last_combo, ev));
+                    }
+                    uint16_t remaining = remaining_reaction(t->react_rem_q, peer_state_ns[p], now_ns);
+                    if (!ok || (t->react_max_q && !remaining)) continue;
+                    apply_synced_reaction(c, g, actor, st, fh, f, ev, t->react_kb, t->react_applier,
+                                          remaining, t->react_max_q, t->calm_q);
+                    if (ev >= 3) {
+                        cur_r = ev, x.last_combo = (uint8_t)ev, x.last_combo_ns = now_ns;
+                        uint64_t rb = react_block(c, st);
+                        float r_rem = 0.0f, r_max = 0.0f;
+                        if (rb && plat_mem_read(rb + 0x0c, &r_rem, 4) && plat_mem_read(rb + 0x10, &r_max, 4)) {
+                            f->react_rem_q = (isfinite(r_rem) && r_rem > 0.0f) ? quantize_sec(r_rem) : 0;
+                            f->react_max_q = (isfinite(r_max) && r_max > 0.0f) ? quantize_sec(r_max) : 0;
+                        }
+                    }
+                    if (fh) {
+                        if (!++fh->react_seq) fh->react_seq = 1;
+                        fh->react_ev = (uint8_t)ev;
+                        fh->react_kb = t->react_kb;
+                        fh->react_applier = t->react_applier;
+                        f->react_seq = fh->react_seq;
+                        f->react_ev = fh->react_ev;
+                        f->react_kb = fh->react_kb;
+                        f->react_applier = fh->react_applier;
+                    }
+                    f->react = (uint8_t)cur_r;
+                }
+            } else if (runs) {
+                int in_local_grace = fh && fh->react_at_ns && mp_elapsed_ns(now_ns, fh->react_at_ns) < SEC_NS;
+                uint64_t sample_ns = v->peers[runs_peer].state_ns;
+                uint16_t remaining = remaining_reaction(runs->react_rem_q, sample_ns, now_ns);
+                if (!x.owner_react_init) {
+                    x.owner_react_init = 1;
+                    x.owner_react_seq = runs->react_seq;
+                } else if (runs->react_seq && runs->react_seq != x.owner_react_seq) {
+                    x.owner_react_seq = runs->react_seq;
+                    int ev = runs->react_ev;
+                    int self_echo = runs->react_applier < MP_CHARS && !remote_fighter(runs->react_applier) &&
+                                    fh && fh->react_ev == ev && fh->react_at_ns &&
+                                    mp_elapsed_ns(now_ns, fh->react_at_ns) < 1500000000ull;
+                    if (ev >= 1 && ev <= 8 && !self_echo && (!runs->react_max_q || remaining)) {
+                        apply_synced_reaction(c, g, actor, st, fh, f, ev, runs->react_kb, runs->react_applier,
+                                              remaining, runs->react_max_q, runs->calm_q);
+                        if (ev >= 3) f->react = (uint8_t)ev;
+                    }
+                }
+                // Keep ongoing combo timer synced from owner (prevents early expiry blocking remote continuation).
+                if (!in_local_grace && sample_ns != x.reaction_sample_ns) {
+                    x.reaction_sample_ns = sample_ns;
+                    if (runs->react >= 3 && runs->react <= 8) {
+                        if (f->react == runs->react && runs->react_rem_q > 0) {
+                            uint64_t rb = react_block(c, st);
+                            float cur_rem = 0.0f, want_rem = (float)remaining * 0.1f;
+                            float want_max = runs->react_max_q > 0 ? (float)runs->react_max_q * 0.1f : want_rem;
+                            if (want_max < want_rem) want_max = want_rem;
+                            plat_mem_read(rb + 0x0c, &cur_rem, 4);
+                            if (fabsf(cur_rem - want_rem) > 1.0f) {
+                                memcpy((void *)(uintptr_t)(rb + 0x0c), &want_rem, 4);
+                                memcpy((void *)(uintptr_t)(rb + 0x10), &want_max, 4);
+                            }
+                        } else if (f->react == 0 && runs->react != 6 && runs->react != 8 && remaining > 0) {
+                            apply_synced_reaction(c, g, actor, st, fh, f, runs->react, 1, runs->react_applier,
+                                                  remaining, runs->react_max_q, runs->calm_q);
+                            f->react = runs->react;
+                        }
+                    } else if (runs->react == 0 && f->react >= 3) {
+                        uint64_t vt = world_rd64(st);
+                        if (vt) rt_call(c, world_rd64(vt + 0x200), 1, st);
+                        uint8_t z = 0;
+                        uint32_t d4 = 0;
+                        memcpy((void *)(uintptr_t)(actor + 0x1e5), &z, 1);
+                        if (plat_mem_read(actor + 0x1d4, &d4, 4)) {
+                            d4 &= ~0xff0u;
+                            memcpy((void *)(uintptr_t)(actor + 0x1d4), &d4, 4);
+                        }
+                        f->react = 0;
+                    }
+                }
+            }
+
+            if (f->runs) {
+                if (shield_dealt > 0) rt_call(c, MOD_MAIN_BASE + FN_SHIELD_ABSORB, 2, st, (uint64_t)shield_dealt);
+                if (peer_dispel) rt_call(c, MOD_MAIN_BASE + FN_AIL_CLEAR, 3, st, (uint64_t)9, (uint64_t)1);
+                if (peer_wake && status_has_row(st, 26))
+                    rt_call(c, MOD_MAIN_BASE + FN_AIL_REMOVE, 4, st, (uint64_t)26, (uint64_t)0, (uint64_t)1);
+                // Merge genuinely new/refreshed statuses inflicted by non-owner peers.
+                for (int p = 0; p < peer_n; p++) {
+                    const MpFoe *t = peer_foes[p];
+                    Taken *tk = peer_taken[p];
+                    for (int s = 0; s < t->st_n; s++) {
+                        const MpEffect *ns = &t->st[s];
+                        const MpEffect *prev = NULL;
+                        for (int q = 0; q < tk->foe.st_n; q++)
+                            if (tk->foe.st[q].row == ns->row) { prev = &tk->foe.st[q]; break; }
+                        int is_new = !prev || ns->applier != prev->applier || ns->init_q != prev->init_q || ns->rem_q > prev->rem_q ||
+                            ns->param0 != prev->param0 || ns->param1 != prev->param1 || ns->param2 != prev->param2;
+                        if (is_new) status_apply_one(c, st, actor, ns, 0, 0);
+                    }
+                }
+                // Re-read authoritative owner status slots for broadcast.
+                f->st_n = (uint8_t)status_read_list(st, f->st, ST_SLOT_MAX, 0, 0);
+            } else if (runs) {
+                // Non-owner: capture locally-applied statuses to forward to owner, then mirror owner's authoritative slots.
+                MpEffect local_only[ST_SLOT_MAX];
+                int ln = status_read_list(st, local_only, ST_SLOT_MAX, 1, 0);
+                uint64_t local_rows = 0;
+                for (int s = 0; s < ln; s++) local_rows |= 1ull << local_only[s].row;
+                for (int row = 1; row <= MP_STATUS_ROW_MAX; row++) {
+                    uint64_t bit = 1ull << row;
+                    if (!(local_rows & bit)) x.local_st_grace[row] = 0;
+                    else if (!(x.local_status_rows & bit)) x.local_st_grace[row] = now_ns + SEC_NS;
+                }
+                x.local_status_rows = local_rows;
+                for (int s = 0; s < runs->st_n; s++) x.local_st_grace[runs->st[s].row] = 0;
+                status_mirror(c, st, actor, runs->st, runs->st_n, x.local_st_grace, now_ns);
+                f->st_n = (uint8_t)ln;
+                if (ln) memcpy(f->st, local_only, (size_t)ln * sizeof *local_only);
+            }
+            if (fh) fh->was_sleeping = (uint8_t)status_has_row(st, 26);
+        }
+        for (int p = 0; p < peer_n; p++) peer_taken[p]->foe = *peer_foes[p];
+        now[i] = x;
+    }
+
+    int kept_rfa = 0;
+    for (int i = 0; i < combat.remote_foe_act_n; i++)
+        if (seen_remote_foe[i]) combat.remote_foe_act[kept_rfa++] = combat.remote_foe_act[i];
+    combat.remote_foe_act_n = kept_rfa;
+
+    int kept = 0;
+    for (int i = 0; i < combat.taken_n; i++)
+        if (combat.taken[i].seen || mp_elapsed_ns(now_ns, combat.taken[i].last_seen_ns) < 5 * SEC_NS)
+            combat.taken[kept++] = combat.taken[i];
+    combat.taken_n = kept;
+
+    int kept_fh = 0;
+    for (int i = 0; i < combat.foe_hit_n; i++)
+        if (in_my_foes(combat.foe_hit[i].handle, me->foes_n)) combat.foe_hit[kept_fh++] = combat.foe_hit[i];
+    combat.foe_hit_n = kept_fh;
+    combat.was_chain = (uint8_t)chain_now;
+
+    if (me->foes_n) memcpy(combat.last, now, (size_t)me->foes_n * sizeof *now);
+    combat.last_n = me->foes_n;
+    if (combat.pending_n && !chain_now) retry_defeats(c, g, v, me, now_ns);
+    sCombatWorld = g;
+    combat.map = me->map;
+}

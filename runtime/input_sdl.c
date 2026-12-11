@@ -7,6 +7,7 @@
 // camera is on and no text entry or menu is open; Esc releases it until a click in the window (and closing the menu
 // opened by that Esc gives it back); losing the focus releases it until the window has the focus again.
 #include <string.h>
+#include <math.h>
 
 #include <SDL3/SDL.h>
 
@@ -16,13 +17,19 @@
 #include "input_sdl.h"
 #include "input_wsys.h"
 #include "platform/platform.h"
+#include "ui/menu.h"
+#include "ui_mouse.h"
 
 static SDL_Window *win;
 static volatile uint8_t key_held[KEY_COUNT];
 static volatile int32_t esc_held, f8_held, focused;
 static volatile int32_t mouse_dx, mouse_dy;   // relative motion since the last ikb_mouse_take, whole counts
 static float rem_x, rem_y;                    // window thread: the fractions SDL reported beyond them
-static volatile int32_t captured;             // relative mouse mode is on
+static volatile int32_t captured;             // relative mouse mode is on (active world drag only)
+static volatile int32_t world_mouse_mask;     // bit 0: LMB held in 3D world, bit 1: RMB held in 3D world
+static volatile int32_t mouse_dragging;       // 1 while actively dragging LMB/RMB in open 3D world
+static volatile int32_t wheel_accum;          // 120 units per notch
+static float drag_origin_x, drag_origin_y;    // saved in SDL window coords, restored on drag end
 enum { CUR_REL = 1, CUR_ESC = 2 };            // as input_win.c: released by Esc or a click elsewhere; by Esc
 static volatile int32_t cur_rel, cur_suspend, cur_pending;
 static uint32_t wake_event;                   // SDL_RegisterEvents: wakes the window thread for a cursor change
@@ -79,6 +86,7 @@ static SDL_Scancode key_sc(int key) {
     case KEY_SLASH: return SDL_SCANCODE_SLASH;
     case KEY_BACKSLASH: return SDL_SCANCODE_BACKSLASH;
     case KEY_GRAVE: return SDL_SCANCODE_GRAVE;
+    case KEY_ESC: return SDL_SCANCODE_ESCAPE;
     }
     return SDL_SCANCODE_UNKNOWN;
 }
@@ -120,13 +128,14 @@ int input_flight_key(void) { return focused && f8_held; }
 static void cursor_apply(void) {
     __atomic_store_n(&cur_pending, 0, __ATOMIC_RELAXED);
     if (!win) return;
-    int want = focused && !(cur_rel & CUR_REL) && !cur_suspend && input_cursor_allowed() &&
+    int want = focused && !(cur_rel & CUR_REL) && !cur_suspend && mouse_dragging && input_cursor_allowed() &&
                !(SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED);
     if (want == captured) return;
     if (!SDL_SetWindowRelativeMouseMode(win, want)) {
         rt_log("input: relative mouse mode %s failed (%s)", want ? "on" : "off", SDL_GetError());
         return;
     }
+    if (!want) SDL_WarpMouseInWindow(win, drag_origin_x, drag_origin_y);
     plat_xchg32(&mouse_dx, 0);
     plat_xchg32(&mouse_dy, 0);
     rem_x = rem_y = 0;
@@ -166,14 +175,20 @@ void input_sdl_idle(void) {
 }
 
 void input_sdl_event(const SDL_Event *e) {
+    float d = win ? SDL_GetWindowPixelDensity(win) : 1.0f;
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
         int down = e->type == SDL_EVENT_KEY_DOWN;
         if (e->key.scancode == SDL_SCANCODE_ESCAPE) {
             plat_xchg32(&esc_held, down);
-            // Esc is unbound in the game layout: it releases the cursor and opens the menu (ui/menu_sdl.cpp)
-            if (down && !e->key.repeat && !(cur_rel & CUR_REL)) plat_xchg32(&cur_rel, CUR_REL | CUR_ESC);
+            key_held[KEY_ESC] = (uint8_t)down;
+            if (down && !e->key.repeat && !input_mmo_active() && !(cur_rel & CUR_REL)) {
+                plat_xchg32(&cur_rel, CUR_REL | CUR_ESC);
+                plat_xchg32(&world_mouse_mask, 0);
+                plat_xchg32(&mouse_dragging, 0);
+                ui_mouse_cancel();
+            }
         }
         if (e->key.scancode == SDL_SCANCODE_F8) plat_xchg32(&f8_held, down);
         int k = key_of_sc(e->key.scancode);
@@ -185,10 +200,39 @@ void input_sdl_event(const SDL_Event *e) {
         int down = e->type == SDL_EVENT_MOUSE_BUTTON_DOWN;
         int k = mouse_key(e->button.button);
         if (k) key_held[k] = (uint8_t)down;
-        if (down && (cur_rel & CUR_REL)) plat_xchg32(&cur_rel, 0);   // a click in the window captures again
+        if (down && (cur_rel & CUR_REL)) plat_xchg32(&cur_rel, 0);
+        input_mouse_activity();
+        float px = e->button.x * d, py = e->button.y * d;
+        int btn = e->button.button == SDL_BUTTON_LEFT ? 0 : e->button.button == SDL_BUTTON_RIGHT ? 1
+                : e->button.button == SDL_BUTTON_MIDDLE ? 2 : -1;
+        if (btn == 2) {
+            if (!menu_is_open() && !menu_overlay_hit(px, py) && (ui_mouse_menu_open() || ui_mouse_wants_click(px, py)))
+                ui_mouse_button(2, down, px, py);
+        } else if (btn >= 0) {
+            int32_t bit = 1 << btn;
+            if (down) {
+                if (!menu_is_open() && !menu_overlay_hit(px, py)) {
+                    if (ui_mouse_wants_click(px, py)) {
+                        ui_mouse_button(btn, 1, px, py);
+                    } else {
+                        if (!world_mouse_mask) drag_origin_x = e->button.x, drag_origin_y = e->button.y;
+                        plat_xchg32(&world_mouse_mask, world_mouse_mask | bit);
+                    }
+                }
+            } else {
+                if (world_mouse_mask & bit) {
+                    int32_t rem = world_mouse_mask & ~bit;
+                    plat_xchg32(&world_mouse_mask, rem);
+                    if (!rem) plat_xchg32(&mouse_dragging, 0);
+                } else if (!menu_is_open()) {
+                    ui_mouse_button(btn, 0, px, py);
+                }
+            }
+        }
         break;
     }
     case SDL_EVENT_MOUSE_MOTION:
+        input_mouse_activity();
         if (captured) {
             rem_x += e->motion.xrel;
             rem_y += e->motion.yrel;
@@ -196,15 +240,34 @@ void input_sdl_event(const SDL_Event *e) {
             rem_x -= (float)dx, rem_y -= (float)dy;
             if (dx) plat_add32(&mouse_dx, dx);
             if (dy) plat_add32(&mouse_dy, dy);
+        } else {
+            if (!menu_is_open()) ui_mouse_move(e->motion.x * d, e->motion.y * d, (e->motion.state & SDL_BUTTON_LMASK) != 0);
+            if (world_mouse_mask && !mouse_dragging && input_cursor_allowed()) {
+                float dx = e->motion.x - drag_origin_x, dy = e->motion.y - drag_origin_y;
+                if (dx * dx + dy * dy >= 9.0f) plat_xchg32(&mouse_dragging, 1);
+            }
         }
         break;
+    case SDL_EVENT_MOUSE_WHEEL: {
+        input_mouse_activity();
+        float px = e->wheel.mouse_x * d, py = e->wheel.mouse_y * d;
+        if (!menu_is_open() && !menu_overlay_hit(px, py)) {
+            float amount = e->wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e->wheel.y : e->wheel.y;
+            if (ui_mouse_menu_open()) ui_mouse_wheel(amount, px, py);
+            else plat_add32(&wheel_accum, (int32_t)lroundf(amount * 120.0f));
+        }
+        break;
+    }
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
         plat_xchg32(&focused, 1);
         break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
+        ui_mouse_cancel();
         plat_xchg32(&focused, 0);
-        plat_xchg32(&cur_rel, 0);   // coming back (Alt+Tab) captures again
-        memset((void *)key_held, 0, sizeof key_held);   // the key-ups go elsewhere
+        plat_xchg32(&cur_rel, 0);
+        plat_xchg32(&world_mouse_mask, 0);
+        plat_xchg32(&mouse_dragging, 0);
+        memset((void *)key_held, 0, sizeof key_held);
         plat_xchg32(&esc_held, 0);
         plat_xchg32(&f8_held, 0);
         break;
@@ -217,8 +280,11 @@ int ikb_foreground(void) { return focused != 0; }
 int ikb_down(int key) { return key > 0 && key < KEY_COUNT && key_held[key]; }
 int ikb_escape(void) { return esc_held != 0; }
 int ikb_captured(void) { return captured != 0; }
+int ikb_world_mouse_mask(void) { return (int)world_mouse_mask; }
 
 void ikb_mouse_take(int32_t *dx, int32_t *dy) {
     *dx = plat_xchg32(&mouse_dx, 0);
     *dy = plat_xchg32(&mouse_dy, 0);
 }
+
+float ikb_wheel_take(void) { return (float)plat_xchg32(&wheel_accum, 0) / 120.0f; }

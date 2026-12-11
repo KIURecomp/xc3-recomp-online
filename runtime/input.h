@@ -10,7 +10,23 @@ void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_
 // reports nothing; input_block(0) when it closes: nothing until all buttons and stick directions are released.
 void input_poll_ui(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry);
 void input_block(int on);
+uint64_t input_held(void);                  // local buttons delivered at the last poll
+int input_fusion_modifier(void);
+void input_take(int on, uint64_t buttons);   // multiplayer: the game gets these buttons and none of the player's
+uint64_t input_guest_held(void);             // buttons returned by the game's last controller read
 void input_tour(uint64_t buttons, int32_t rx);   // tour.c: buttons ored in and the right stick's x, 0 to stop
+void input_tour_stick(int32_t lx, int32_t ly);   // nav test tool: left-stick override, 0 to release
+void input_ui_pulse(uint64_t buttons, int frames);   // ui_mouse.c: brief button pulse for native UI mouse clicks
+void input_ui_hold(uint64_t buttons);                // ui_mouse.c: continuously held button mask while LMB is held
+void input_mouse_cam_take(int32_t *dx, int32_t *dy, float *sens_out);   // world.c: raw uncapped mouse deltas for Cam1/Cam2
+void input_cam_wheel_take(float *zoom_out, float *height_out);          // world.c: wheel zoom & Shift+wheel camera height
+void input_camera_heading(float heading);
+void input_mmo_world_actions(int *shortcut_row_out, int *party_slot_out, int *party_cycle_out);
+void input_mmo_ui_actions(int *page_dir_out, int *accept2_out, int *menu_lr_out);
+int input_mmo_active(void);                                             // 1 when kbm_style == mmo
+int input_mmo_autorun(void);
+int input_last_was_pad(void);                    // 1 when the most recent input came from a gamepad (suppresses mouse hover)
+void input_mouse_activity(void);                 // window thread: mouse moved/clicked (clears input_last_was_pad)
 // The in-game menu (ui/menu.h): input_menu(1) when it opens (input_poll reports nothing, the cursor is released), (0) when
 // it closes (nothing until every button and stick direction is released). Independent of input_block.
 void input_menu(int open);
@@ -20,14 +36,16 @@ void input_menu(int open);
 int input_menu_gate(int *held, int menu_open, uint64_t *buttons, int32_t sticks[4]);
 int input_overlay_gate(int *held, uint64_t *buttons);   // L3+R3: 1 in the poll both go down
 int input_pad_read(uint64_t *buttons, int32_t *lx, int32_t *ly);
+int input_pad_number(void);   // XC3_PAD_NUMBER clamped to 0..8 (0 = first connected)
 // The gamepad layout in effect (PAD_LAYOUT_*, input_map.h; XC3_PAD_LAYOUT, live); -1 without a gamepad. Any thread.
 int input_pad_layout(void);
-int input_pad_number(void);   // XC3_PAD_NUMBER (0 = automatic, 1..8 = pinned gamepad)
 // The label on a face button of the open gamepad (input_map.h PAD_SOUTH..PAD_NORTH, as SDL reports it); PAD_LABEL_NONE for another
 // button, an unknown label or no gamepad. Any thread.
 enum { PAD_LABEL_NONE, PAD_LABEL_A, PAD_LABEL_B, PAD_LABEL_X, PAD_LABEL_Y, PAD_LABEL_CROSS, PAD_LABEL_CIRCLE,
        PAD_LABEL_SQUARE, PAD_LABEL_TRIANGLE };
 int input_pad_label(int pad);
+enum { PAD_FAMILY_GENERIC, PAD_FAMILY_NINTENDO, PAD_FAMILY_XBOX, PAD_FAMILY_PLAYSTATION, PAD_FAMILY_STEAM };
+int input_pad_family(void);
 // input_pad_label(PAD_SOUTH), starting the gamepad input first if nothing has polled it yet.
 int input_pad_south_label(void);
 // The menu's remapping rows (Controls tab). input_map_snapshot copies the tables in effect (after any changed XC3_BIND_* line).
@@ -36,7 +54,9 @@ int input_pad_south_label(void);
 // key or pad id (input_map.h) pressed since the last call, or CANCEL for Esc. Keys count only while the game window is in front.
 enum { INPUT_CAPTURE_NONE, INPUT_CAPTURE_KEY, INPUT_CAPTURE_PAD, INPUT_CAPTURE_CANCEL };
 struct InputMap;   // input_map.h (not included here: swkbd_win.c has button names of its own)
+struct MmoMap;     // input_mmo.h
 void input_map_snapshot(struct InputMap *m);
+void input_mmo_snapshot(struct MmoMap *m);
 int input_capture(int reset, int *id);
 // The character on a punctuation key (KEY_MINUS..KEY_GRAVE) in the keyboard layout in use, 0 for another key.
 uint32_t input_key_char(int key);

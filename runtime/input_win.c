@@ -2,6 +2,7 @@
 // keys to the key ids of input_map.h, the mouse camera's raw motion (raw input, WM_INPUT) and the cursor capture.
 // Keys and their map: docs/controls.md.
 #include <windows.h>
+#include <windowsx.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -15,6 +16,7 @@
 #include "input_wsys.h"
 #include "nvn_api.h"
 #include "ui/menu.h"
+#include "ui_mouse.h"
 #include "vk.h"
 
 // Win32 virtual key of a key id (the one place that knows them), 0 for an id without a key.
@@ -72,6 +74,7 @@ static int key_vk(int key) {
     case KEY_SLASH: return VK_OEM_2;
     case KEY_BACKSLASH: return VK_OEM_5;
     case KEY_GRAVE: return VK_OEM_3;
+    case KEY_ESC: return VK_ESCAPE;
     }
     return 0;
 }
@@ -81,10 +84,14 @@ uint32_t input_key_char(int key) {
     return MapVirtualKeyW((UINT)key_vk(key), MAPVK_VK_TO_CHAR) & 0x7fffffffu;   // the top bit marks a dead key
 }
 
-// ---- mouse camera: raw motion accumulated by the window thread, one stick sample per presented frame
+// ---- mouse camera: cursor stays free and visible by default; locked & hidden ONLY while dragging LMB/RMB in the 3D world
 static volatile LONG mouse_dx, mouse_dy;   // raw counts since the last frame sample
-static volatile LONG cur_captured;         // cursor hidden and confined to the client area
+static volatile LONG cur_captured;         // cursor hidden and confined during active world drag
 static volatile LONG cur_active;           // WM_ACTIVATEAPP: the window's application is active
+static volatile LONG world_mouse_mask;     // bit 0: LMB held in open 3D world, bit 1: RMB held in open 3D world
+static volatile LONG mouse_dragging;       // 1 while actively dragging LMB/RMB in open 3D world
+static volatile LONG wheel_accum;          // world-camera zoom wheel delta (WHEEL_DELTA units)
+static POINT drag_client, drag_screen;     // cursor position saved at drag start and restored on release
 // Bits: CUR_REL, Esc or activation by a click on the title bar or border: until a client click; CUR_ESC, set with CUR_REL
 // by Esc (not when it was already set): closing the menu gives the capture back. One word, changed by one CAS.
 enum { CUR_REL = 1, CUR_ESC = 2 };
@@ -99,11 +106,10 @@ static LONG rel_clear(LONG o) { (void)o; return 0; }
 static LONG rel_menu_closed(LONG o) { return o & CUR_ESC ? 0 : o; }
 static volatile LONG cur_suspend;          // F11 or a modal size or move loop under way
 static SRWLOCK cur_lock = SRWLOCK_INIT;    // serialises cursor_update (window thread, input_block callers)
-// Hide the cursor and confine it to the client area while the window is focused, not suspended, not behind a text entry
-// or the menu, and the mouse camera is on; release it otherwise. Safe from any thread.
+// Hide and confine the cursor ONLY while dragging LMB/RMB in the 3D game world; keep it free & visible otherwise.
 static void cursor_update(HWND h) {
     AcquireSRWLockExclusive(&cur_lock);
-    int want = h && cur_active && !(cur_rel & CUR_REL) && !cur_suspend && input_cursor_allowed() &&
+    int want = h && cur_active && !(cur_rel & CUR_REL) && !cur_suspend && mouse_dragging && input_cursor_allowed() &&
                GetForegroundWindow() == h && !IsIconic(h);
     RECT r;
     POINT tl = {0, 0};
@@ -119,10 +125,23 @@ static void cursor_update(HWND h) {
     ReleaseSRWLockExclusive(&cur_lock);
 }
 
+static void drag_cancel(HWND h) {
+    InterlockedExchange(&world_mouse_mask, 0);
+    int was_drag = InterlockedExchange(&mouse_dragging, 0) != 0;
+    ui_mouse_cancel();
+    cursor_update(h);
+    if (h && GetCapture() == h) ReleaseCapture();
+    if (was_drag) SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_ARROW));
+}
+
 int input_cursor_released(void) { return (cur_rel & CUR_REL) != 0; }
 
 void input_cursor_suspend(int on) {
     InterlockedExchange(&cur_suspend, on != 0);
+    if (on) {
+        InterlockedExchange(&world_mouse_mask, 0);
+        InterlockedExchange(&mouse_dragging, 0);
+    }
     cursor_update(gfx_window_handle());
 }
 
@@ -150,21 +169,108 @@ int input_window_msg(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *res) {
     case WM_SYSCOMMAND:   // Alt pressed alone would enter the window menu loop, which stalls the game: Alt is a game key
         if ((w & 0xFFF0) == SC_KEYMENU && l == 0) { *res = 0; return 1; }
         break;
-    case WM_KEYDOWN:   // Esc is unbound in the game layout: it releases the cursor and opens the menu (menu_window_msg)
-        if (w == VK_ESCAPE && !(cur_rel & CUR_REL)) { cur_rel_update(rel_esc); cursor_update(h); }
+    case WM_KEYDOWN:   // Esc opens the host menu in classic mode; in MMO mode Esc is Pause (F1 opens the host menu)
+        if (w == VK_ESCAPE && !input_mmo_active() && !(cur_rel & CUR_REL)) { cur_rel_update(rel_esc); drag_cancel(h); }
         break;
-    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: case WM_MBUTTONDOWN:   // client area only; poll_merged drops the click
-        if (cur_rel & CUR_REL) { cur_rel_update(rel_clear); cursor_update(h); }
+    case WM_MOUSEMOVE: {
+        int mx = GET_X_LPARAM(l), my = GET_Y_LPARAM(l);
+        input_mouse_activity();
+        if (!cur_captured && !menu_is_open()) ui_mouse_move((float)mx, (float)my, (w & MK_LBUTTON) != 0);
+        if (world_mouse_mask && !mouse_dragging && input_cursor_allowed()) {
+            int dx = mx - drag_client.x, dy = my - drag_client.y;
+            if (dx * dx + dy * dy >= 9) {
+                InterlockedExchange(&mouse_dragging, 1);
+                cursor_update(h);
+                if (cur_captured) SetCursor(NULL);
+            }
+        }
+        break;
+    }
+    case WM_LBUTTONDOWN: case WM_RBUTTONDOWN: {
+        if (cur_rel & CUR_REL) cur_rel_update(rel_clear);
+        if (GetForegroundWindow() == h) InterlockedExchange(&cur_active, 1);
+        input_mouse_activity();
+        int mx = GET_X_LPARAM(l), my = GET_Y_LPARAM(l);
+        int btn = m == WM_RBUTTONDOWN ? 1 : 0;
+        if (menu_is_open() || menu_overlay_hit((float)mx, (float)my)) break;
+        if (ui_mouse_wants_click((float)mx, (float)my)) {
+            ui_mouse_button(btn, 1, (float)mx, (float)my);
+            break;
+        }
+        if (!world_mouse_mask) {
+            drag_client.x = mx;
+            drag_client.y = my;
+            drag_screen = drag_client;
+            ClientToScreen(h, &drag_screen);
+            SetCapture(h);
+        }
+        InterlockedOr(&world_mouse_mask, 1L << btn);
+        break;
+    }
+    case WM_LBUTTONUP: case WM_RBUTTONUP: {
+        int mx = GET_X_LPARAM(l), my = GET_Y_LPARAM(l);
+        int btn = m == WM_RBUTTONUP ? 1 : 0;
+        LONG bit = 1L << btn;
+        if (world_mouse_mask & bit) {
+            LONG rem = InterlockedAnd(&world_mouse_mask, ~bit) & ~bit;
+            if (!rem) {
+                int was_drag = InterlockedExchange(&mouse_dragging, 0) != 0;
+                cursor_update(h);
+                if (GetCapture() == h) ReleaseCapture();
+                if (was_drag) {
+                    SetCursorPos(drag_screen.x, drag_screen.y);
+                    SetCursor(LoadCursorW(NULL, (LPCWSTR)IDC_ARROW));
+                }
+            }
+        } else if (!menu_is_open()) {
+            ui_mouse_button(btn, 0, (float)mx, (float)my);
+        }
+        break;
+    }
+    case WM_MBUTTONDOWN: case WM_MBUTTONUP: {
+        int down = m == WM_MBUTTONDOWN;
+        int mx = GET_X_LPARAM(l), my = GET_Y_LPARAM(l);
+        if (down && (cur_rel & CUR_REL)) { cur_rel_update(rel_clear); cursor_update(h); }
+        input_mouse_activity();
+        if (!menu_is_open() && !menu_overlay_hit((float)mx, (float)my) &&
+            (ui_mouse_menu_open() || ui_mouse_wants_click((float)mx, (float)my)))
+            ui_mouse_button(2, down, (float)mx, (float)my);
+        break;
+    }
+    case WM_XBUTTONDOWN: case WM_XBUTTONUP:
+        input_mouse_activity();
+        *res = TRUE;   // input polling handles these buttons before Windows can turn them into browser commands
+        return 1;
+    case WM_MOUSEWHEEL: {
+        POINT pt = {GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        ScreenToClient(h, &pt);
+        input_mouse_activity();
+        if (!menu_is_open() && !menu_overlay_hit((float)pt.x, (float)pt.y)) {
+            int delta = GET_WHEEL_DELTA_WPARAM(w);
+            if (ui_mouse_menu_open()) ui_mouse_wheel((float)delta / (float)WHEEL_DELTA, (float)pt.x, (float)pt.y);
+            else InterlockedAdd(&wheel_accum, delta);
+        }
+        break;
+    }
+    case WM_CAPTURECHANGED:
+        if ((HWND)l != h && world_mouse_mask) drag_cancel(h);
         break;
     case WM_MOUSEACTIVATE:   // sent before WM_ACTIVATEAPP: a title bar or border click must not capture
         if (LOWORD(l) != HTCLIENT) cur_rel_update(rel_title);
         break;
     case WM_ACTIVATEAPP:
-        if (!w) cur_rel_update(rel_clear);   // Alt+Tab back in captures again
+        if (!w) { cur_rel_update(rel_clear); drag_cancel(h); }   // Alt+Tab back in clears release state
         InterlockedExchange(&cur_active, w != 0);
         cursor_update(h);
         break;
-    case WM_SETFOCUS: case WM_KILLFOCUS: case WM_SIZE: case WM_MOVE:
+    case WM_KILLFOCUS:
+        drag_cancel(h);
+        break;
+    case WM_SETFOCUS:
+        InterlockedExchange(&cur_active, 1);
+        cursor_update(h);
+        break;
+    case WM_SIZE: case WM_MOVE:
         cursor_update(h);
         break;
     case WM_ENTERSIZEMOVE:
@@ -175,7 +281,7 @@ int input_window_msg(HWND h, UINT m, WPARAM w, LPARAM l, LRESULT *res) {
         break;
     case WM_CLOSE:
         InterlockedExchange(&cur_active, 0);
-        cursor_update(h);
+        drag_cancel(h);
         break;
     }
     return 0;
@@ -202,10 +308,15 @@ int ikb_down(int key) {
 int ikb_escape(void) { return key_down(VK_ESCAPE); }
 
 int ikb_captured(void) { return cur_captured != 0; }
+int ikb_world_mouse_mask(void) { return (int)world_mouse_mask; }
 
 void ikb_mouse_take(int32_t *dx, int32_t *dy) {
     *dx = InterlockedExchange(&mouse_dx, 0);
     *dy = InterlockedExchange(&mouse_dy, 0);
+}
+
+float ikb_wheel_take(void) {
+    return (float)InterlockedExchange(&wheel_accum, 0) / WHEEL_DELTA;
 }
 
 void ikb_cursor_update(void) { cursor_update(gfx_window_handle()); }

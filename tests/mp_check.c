@@ -14,7 +14,7 @@
 static int mmo_unbind_all;
 const char *cfg_get(const char *name) {
     if (mmo_unbind_all && !strncmp(name, "XC3_MMO_BIND_", 13)) return "none";
-    return !strcmp(name, "XC3_MMO_BIND_Y") ? " key:g ,  key:bogus  " : NULL;   // spaces around comma + invalid entry
+    return !strcmp(name, "XC3_MMO_BIND_ART_2") ? " key:u ,  key:bogus  " : NULL;   // spaces around comma + invalid entry
 }
 static char server[32];   // the client's relay, set by relay()
 static int host_flag, host_port;
@@ -792,43 +792,153 @@ static void motion(void) {
 
 static void mmo(void) {
     MmoState st = {0};
+    MmoEvents ev = {0};
     uint8_t down[KEY_COUNT] = {0};
     int32_t mouse[2] = {0, 0}, sl[2], sr[2];
-    down[KEY_W] = down[KEY_A] = 1;   // run forward, turn left
-    CHECK(input_mmo(&st, down, mouse, sl, sr) == 0 && sl[0] == 0 && sl[1] == 32767 && sr[0] < 0);
-    down[KEY_MOUSE_R] = 1;           // the right button makes A strafe
-    input_mmo(&st, down, mouse, sl, sr);
-    CHECK(sl[0] < 0 && sl[1] > 0 && sl[1] < 32767 && sr[0] == 0);
-    mouse[0] = 9000;                 // and the mouse turn the camera
-    input_mmo(&st, down, mouse, sl, sr);
-    CHECK(sr[0] == 9000);
+    down[KEY_W] = down[KEY_A] = 1;   // W+A strafes diagonally left; never turns camera
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev) == 0 && sl[0] < 0 && sl[1] > 0 && sl[1] < 32767 && sr[0] == 0);
+    down[KEY_W] = 0; down[KEY_A] = 0; down[KEY_D] = 1;
+    input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev);
+    CHECK(sl[0] == 32767 && sl[1] == 0 && sr[0] == 0);
+    down[KEY_D] = 0; down[KEY_W] = down[KEY_A] = down[KEY_MOUSE_R] = 1;
+    mouse[0] = 9000;
+    input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev);
+    CHECK(sl[0] < 0 && sl[1] > 0 && sr[0] == 9000);
     memset(down, 0, sizeof down);
-    down[KEY_MOUSE_L] = down[KEY_MOUSE_R] = 1;   // both buttons run forward
-    input_mmo(&st, down, mouse, sl, sr);
+    down[KEY_MOUSE_L] = down[KEY_MOUSE_R] = 1;   // both mouse buttons run forward
+    input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev);
     CHECK(sl[1] == 32767);
     memset(down, 0, sizeof down);
-    input_mmo(&st, down, mouse, sl, sr);
-    CHECK(sl[1] == 0 && sr[0] == 0);   // no button held: the mouse is free
-    down[KEY_R] = 1;                   // autorun until a run key
-    input_mmo(&st, down, mouse, sl, sr);
-    input_mmo(&st, down, mouse, sl, sr);
+    down[KEY_R] = 1;
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev) == 0 && sl[1] == 32767);
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev) == 0 && sl[1] == 32767);
     down[KEY_R] = 0;
-    input_mmo(&st, down, mouse, sl, sr);
-    CHECK(st.autorun && sl[1] == 32767);
-    down[KEY_S] = 1;
-    input_mmo(&st, down, mouse, sl, sr);
-    CHECK(!st.autorun && sl[1] == -32767);
+    down[KEY_MOUSE_L] = 1;
+    st.camera_heading = 1.5707963f;
+    input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev);
+    CHECK(sl[0] == -32767 && sl[1] == 0);
+    down[KEY_MOUSE_L] = 0;
+    down[KEY_MOUSE_R] = 1;
+    input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev);
+    CHECK(sl[0] == 0 && sl[1] == 32767);
+    down[KEY_R] = 1;
+    input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev);
+    CHECK(sl[0] == 0 && sl[1] == 0);
+    down[KEY_R] = 0;
+    input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev);
+    down[KEY_R] = 1;
+    input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev);
+    down[KEY_A] = 1;
+    input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev);
+    CHECK(!st.autorun && sl[0] == -32767 && sl[1] == 0);
     memset(down, 0, sizeof down);
-    down[KEY_LSHIFT] = down[KEY_2] = down[KEY_G] = 1;   // a modifier makes a chord; mmo_bind_Y moved Y to G
-    CHECK(input_mmo(&st, down, mouse, sl, sr) == (1ull << B_ZL | 1ull << B_X | 1ull << B_Y));
-    down[KEY_G] = 0, down[KEY_1] = 1;
-    CHECK(input_mmo(&st, down, mouse, sl, sr) == (1ull << B_ZL | 1ull << B_X));
-    // unbinding all MMO buttons to "none" must stay unbound across subsequent polls
+    down[KEY_Q] = 1;   // Q = Interlink (D-Left), E = Talent (A)
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev) == (1ull << B_LEFT));
+    down[KEY_Q] = 0; down[KEY_E] = 1;
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev) == (1ull << B_A));
+    memset(down, 0, sizeof down);
+    down[KEY_SPACE] = 1;
+    CHECK(input_mmo(&st, down, mouse, MMO_FIELD, 0, 0, sl, sr, &ev) == (1ull << B_B));
+    CHECK(input_mmo(&st, down, mouse, MMO_FIELD, 0, 1, sl, sr, &ev) == 0);
+    CHECK(input_mmo(&st, down, mouse, MMO_MENU, 0, 0, sl, sr, &ev) == 0);
+    down[KEY_SPACE] = 0;
+    static const int chain_keys[] = {KEY_1, KEY_U, KEY_3};
+    static const int chain_buttons[] = {B_B, B_Y, B_X};
+    for (int index = 0; index < 3; index++) {
+        down[chain_keys[index]] = 1;
+        CHECK(input_mmo(&st, down, mouse, MMO_CHAIN_ARTS, 0, 1, sl, sr, &ev) == (1ull << chain_buttons[index]));
+        CHECK(input_mmo(&st, down, mouse, MMO_MENU, 0, 1, sl, sr, &ev) == 0);
+        down[chain_keys[index]] = 0;
+    }
+    down[KEY_C] = down[KEY_G] = down[KEY_2] = down[KEY_4] = 1;
+    CHECK(input_mmo(&st, down, mouse, MMO_CHAIN_ARTS, 0, 1, sl, sr, &ev) == 0 && !ev.menu_accept2);
+    // Battle arts 1-6 + Shift+1-6 Fusion Arts (mmo_bind_ART_2 moved ART_2 from 2 to U)
+    memset(down, 0, sizeof down);
+    down[KEY_LSHIFT] = down[KEY_1] = down[KEY_U] = 1;
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 1, sl, sr, &ev) == (1ull << B_ZR | 1ull << B_B | 1ull << B_Y));
+    memset(down, 0, sizeof down);
+    down[KEY_LSHIFT] = 1;
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 1, sl, sr, &ev) == 0);
+    down[KEY_Z] = 1;
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 1, sl, sr, &ev) == (1ull << B_STICK_R));
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev) == 0);
+    memset(down, 0, sizeof down);
+    down[KEY_T] = 1;
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 1, sl, sr, &ev) == (1ull << B_PLUS));
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev) == 0);
+    memset(down, 0, sizeof down);
+    down[KEY_P] = 1;
+    CHECK(input_mmo(&st, down, mouse, 1, 0, 0, sl, sr, &ev) == (1ull << B_PLUS));
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev) == 0);
+    down[KEY_P] = 0;
+    down[KEY_MOUSE_X1] = 1;
+    CHECK(input_mmo(&st, down, mouse, 1, 0, 0, sl, sr, &ev) == (1ull << B_PLUS));
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 1, sl, sr, &ev) == 0);
+    // Tab / Shift+Tab target cycling
+    memset(down, 0, sizeof down);
+    down[KEY_TAB] = 1;
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 1, sl, sr, &ev) == (1ull << B_R));
+    down[KEY_LSHIFT] = 1;
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 1, sl, sr, &ev) == (1ull << B_L));
+    // CTRL+1..4 Party Tactics (ZL + U/R/D/L)
+    memset(down, 0, sizeof down);
+    down[KEY_LCTRL] = down[KEY_1] = 1;
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 1, sl, sr, &ev) == (1ull << B_ZL | 1ull << B_UP));
+    down[KEY_1] = 0; down[KEY_4] = 1;
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 1, sl, sr, &ev) == (1ull << B_ZL | 1ull << B_LEFT));
+    // ALT+1..7 party switch & direct field shortcuts
+    memset(down, 0, sizeof down);
+    down[KEY_LALT] = down[KEY_3] = 1;
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev) == 0 && ev.party_slot == 2);
+    memset(down, 0, sizeof down);
+    down[KEY_J] = 1;
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev) == 0 && ev.shortcut_row == 5);
+    down[KEY_J] = 0; down[KEY_Y] = 1;
+    CHECK(input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev) == 0 && ev.shortcut_row == 18);
+    // Menu context: WASD = D-pad, C = Menu Back (B), F = Accept 1 (A), G = Accept 2, PageUp/Down
+    memset(down, 0, sizeof down);
+    down[KEY_W] = down[KEY_C] = down[KEY_G] = down[KEY_PAGEDOWN] = 1;
+    uint64_t mb = input_mmo(&st, down, mouse, 1, 0, 0, sl, sr, &ev);
+    CHECK(mb == (1ull << B_UP | 1ull << B_B) && ev.menu_accept2 == 1 && ev.page_dir == -1 && ev.shortcut_row == 0);
+    input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev);
+    CHECK(!ev.shortcut_row);   // holding C to close Characters must not immediately reopen it
+    // Unbinding all MMO actions stays empty
     mmo_unbind_all = 1;
     input_mmo_configure();
-    CHECK(input_mmo_map.nkeys == 0 && input_mmo(&st, down, mouse, sl, sr) == 0);
+    CHECK(input_mmo_map.nkeys == 0 && input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev) == 0);
     mmo_unbind_all = 0;
     input_mmo_configure();
+    // MMO remapping helpers (binds_page.cpp)
+    MmoMap mm = input_mmo_map;
+    uint8_t mk[INPUT_BINDING_MAX];
+    char line[128];
+    CHECK(input_mmo_prompt(&mm, 1u << B_B, MMO_FIELD, 0, -1, mk) == 1 && mk[0] == KEY_SPACE);
+    CHECK(input_mmo_set_key(&mm, MMO_JUMP, 0, KEY_NUM0) == -1);
+    CHECK(input_mmo_prompt(&mm, 1u << B_B, MMO_FIELD, 0, -1, mk) == 1 && mk[0] == KEY_NUM0);
+    for (int index = 0; index < 3; index++) {
+        CHECK(input_mmo_prompt(&mm, 1u << chain_buttons[index], MMO_CHAIN_ARTS, 1, -1, mk) == 1 && mk[0] == chain_keys[index]);
+    }
+    MmoMap mouse_first = mm;
+    input_mmo_set_key(&mouse_first, MMO_ART_2, 0, KEY_MOUSE_L);
+    CHECK(input_mmo_prompt(&mouse_first, 1u << B_Y, MMO_CHAIN_ARTS, 1, -1, mk) == 0);
+    input_mmo_set_key(&mouse_first, MMO_ART_2, 1, KEY_U);
+    CHECK(input_mmo_prompt(&mouse_first, 1u << B_Y, MMO_CHAIN_ARTS, 1, -1, mk) == 1 && mk[0] == KEY_U);
+    CHECK(input_menu_key(input_map.keys, input_map.nkeys, B_Y, mk) == 1 && mk[0] == KEY_Y);
+    CHECK(input_mmo_prompt(&mm, 1u << B_PLUS, 1, 0, B_Y, mk) == 1 && mk[0] == KEY_P);
+    CHECK(input_mmo_prompt(&mm, 1u << B_PLUS, 0, 1, B_Y, mk) == 1 && mk[0] == KEY_T);
+    CHECK(input_mmo_prompt(&mm, (1u << B_ZR) | (1u << B_Y), 0, 1, B_Y, mk) == 2 && mk[0] == KEY_LSHIFT && mk[1] == KEY_U);
+    CHECK(input_mmo_prompt(&mm, (1u << B_ZL) | (1u << B_LEFT), 0, 1, B_Y, mk) == 2 && mk[0] == KEY_LCTRL && mk[1] == KEY_4);
+    CHECK(input_mmo_prompt(&mm, 1u << B_X, 1, 0, B_Y, mk) == 0);
+    CHECK(input_mmo_set_key(&mm, MMO_MOVE_UP, 0, KEY_W) == -1);
+    CHECK(input_mmo_keys_of(&mm, MMO_MOVE_UP, mk, INPUT_BINDING_MAX) == 2 && mk[0] == KEY_W && mk[1] == KEY_UP);
+    CHECK(input_mmo_keys_of(&mm, MMO_ART_2, mk, INPUT_BINDING_MAX) == 1 && mk[0] == KEY_U);
+    CHECK(input_mmo_keys_of(&mm, MMO_MENU_PIN, mk, INPUT_BINDING_MAX) == 2 && mk[0] == KEY_P && mk[1] == KEY_MOUSE_X1);
+    CHECK(input_mmo_set_key(&mm, MMO_ART_2, 0, KEY_3) == MMO_ART_3);   // takes KEY_3 from ART_3
+    input_mmo_line(&mm, MMO_ART_3, line, sizeof line);
+    CHECK(!strcmp(line, "none"));
+    CHECK(input_mmo_set_key(&mm, MMO_ART_2, 0, KEY_2) == -1);
+    input_mmo_line(&mm, MMO_ART_2, line, sizeof line);
+    CHECK(!line[0]);   // back to default KEY_2 -> empty line
 }
 
 // ---- the relay, with three clients on loopback

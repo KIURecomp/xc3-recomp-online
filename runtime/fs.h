@@ -43,6 +43,8 @@ size_t romfs_added_count(void);                            // files overlays and
 const char *romfs_added(size_t k, const char **file, uint64_t *size);   // RomFS path of added file k (path order),
                                                            // the file that serves it and its size
 int romfs_added_has(const char *p);                        // p (RomFS-relative) is an added file
+typedef struct { struct PlatFile *addon; int64_t offset; } RomfsArchiveEntry; // NULL file uses bf3.ard; -1 offset if absent
+void romfs_archive_entries(const char *const paths[], RomfsArchiveEntry entries[], size_t count);
 uint8_t *romfs_read_original(const char *p, uint64_t *size);   // a RomFS file's original bytes (free() them), NULL
                                                            // if the RomFS lacks it or the read fails
 void fs_trace(const char *what, const char *path);         // XC3_TRACE=fs: one line per open

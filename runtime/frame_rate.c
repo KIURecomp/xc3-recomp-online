@@ -1,6 +1,5 @@
 // Adapted from MacNativeGames games/totk/runtime/game_patches.c @ ebe621d (MIT, Copyright (c) 2026 MacNativeGames
-// contributors): runtime_frame_step_update (2338bb0: no 1/120 s floor) and the speed survey's player chain
-// (world_survey.c player_actor).
+// contributors): runtime_frame_step_update (2338bb0: no 1/120 s floor).
 // Frame rate: the frame limit and the real-time frame step, the host half of the patch set realtime
 // (recomp/patches-upd.txt).
 //
@@ -15,24 +14,20 @@
 //
 // The set menus (XC3_MENU_TIME) scales the interface's per-frame animation step by the patch page's +0 ratio (the
 // step in 30 fps frames), so menus and the HUD move at the console's speed at any frame rate. Without the real-time
-// step, frame_step_present writes the whole-vsync ratio there instead (vsyncs / 2).
+// step, frame_step_present copies the game's simulation ratio there.
 //
 // The sample is the display time the pacer gives each present (nvnQueuePresentTexture), so the step follows the
 // frames as shown, pacing waits included. One 64-bit and one 32-bit store per present; the guest reads them on its own
 // threads, and each stays finite and in range whichever store it sees.
 //
-// The world clock (frame_step_world_us) sums the steps from the first present that finds the player actor away from
-// the origin, where the title screen keeps it: the end of the first save load. Recorded and scripted input
+// The world clock (frame_step_world_us) sums the steps from the first present that shows the field. Recorded and scripted input
 // (input.c) runs on it, so a replay presses at the same game time at any frame rate and after a first load of any
 // length; a later load (fast travel) still shifts what follows by its length.
 //
-// XC3_TRACE=perf adds a line per 120 presents: fps, the game seconds stepped against wall seconds, and with
-// XC3_SPEED_PROBE=1 the player's position and ground speed (an independent check: the player runs at the same speed
-// at any frame rate when game time follows wall time).
+// XC3_TRACE=perf reports FPS and game time every 120 presents.
 #include <math.h>
 #include <stdatomic.h>
 #include <stdint.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -41,6 +36,7 @@
 #include "host.h"
 #include "layout.h"
 #include "platform/platform.h"
+#include "world.h"
 
 #define STEP_SAMPLES 5
 #define STEP_MAX_S (1.0 / 15.0)    // longest step; a longer frame slows the game down
@@ -72,8 +68,12 @@ static int limit_hz;
 // The game's vsync count per frame (main+0x1b43db0; setter main+0x124b178, getter main+0x124a7bc).
 static _Atomic uint32_t *vsyncs_word;
 
+static uint32_t frame_vsyncs(void) {
+    return cut_now || (!step_word && limit_hz && limit_hz < 60) ? 2 : 1;
+}
+
 static void vsyncs_store(void) {
-    uint32_t want = cut_now || (!step_word && limit_hz && limit_hz < 60) ? 2 : 1;
+    uint32_t want = frame_vsyncs();
     if (atomic_load_explicit(vsyncs_word, memory_order_relaxed) != want)
         atomic_store_explicit(vsyncs_word, want, memory_order_release);
 }
@@ -158,7 +158,7 @@ static double vrr_cap(double hz) {
 
 uint64_t frame_step_cap_ns(void) {
     frame_limit_live();
-    if (cut_now) return (uint64_t)(1e9 / 30 + 0.5);
+    if (cut_now || !step_word) return (uint64_t)(1e9 * frame_vsyncs() / 60 + 0.5);
     double hz = limit_hz ? limit_hz : gfx_window_refresh_hz();
     if (hz < LIMIT_MIN_HZ) hz = 60;   // display rate unknown (no window yet)
     if (hz > LIMIT_MAX_HZ) hz = LIMIT_MAX_HZ;
@@ -174,44 +174,15 @@ uint64_t frame_step_cap_ns(void) {
 double frame_step_limit_hz(void) {
     int hz = limit_hz;
     if (hz < 0) return 0;
-    if (cut_now) return 30;
+    if (cut_now || !step_word) return 60.0 / frame_vsyncs();
     double r = hz ? hz : gfx_window_refresh_hz();
     if (r < LIMIT_MIN_HZ) r = 60;
-    r = vrr_cap(r > LIMIT_MAX_HZ ? LIMIT_MAX_HZ : r);
-    return !step_word && r > 60 ? 60 : r;
+    return vrr_cap(r > LIMIT_MAX_HZ ? LIMIT_MAX_HZ : r);
 }
 
 // ---- XC3_TRACE=perf speed lines
 static uint64_t win_t0, win_frames, win_hist[4];   // win_hist: frames by present interval 1, 2, 3+ ([0] unused)
 static double win_game;
-static int probe = -1;
-static float last_pos[3];
-static uint64_t last_pos_ns;
-
-static int read_guest(uint64_t a, void *out, size_t n) { return a && plat_mem_read(a, out, n); }
-static uint64_t read_ptr(uint64_t a) {
-    uint64_t p = 0;
-    return read_guest(a, &p, 8) ? p : 0;
-}
-// 1.2.1: [main+0x4728538] (1.4.3: [main+0x3add238]) +0x1e8 scene, its component 13 lists the resident actors; the one
-// named "Player" has its position at +0x2b4 (MacNativeGames world_survey.c, game_version.h XC3_GAME_V121/V143).
-static int player_pos(float xyz[3]) {
-    uint64_t module = read_ptr(MOD_MAIN_BASE + (RT_V143 ? 0x3add238 : 0x4728538)), scene = module ? read_ptr(module + 0x1e8) : 0;
-    int32_t count = 0;
-    if (!scene || !read_guest(scene + 0x50, &count, 4) || count < 14 || count > 256) return 0;
-    uint64_t comps = read_ptr(scene + 0x58), resident = comps ? read_ptr(comps + 13 * 8) : 0;
-    if (!resident || !read_guest(resident + 0x20, &count, 4) || count < 1 || count > 64) return 0;
-    uint64_t links = read_ptr(resident + 0x28);
-    for (int i = 0; links && i < count; i++) {
-        uint64_t data = read_ptr(links + (uint64_t)i * 0x70 + 8), actor = data ? read_ptr(data + 0x40) : 0;
-        uint64_t name = actor ? read_ptr(actor + 0x218) : 0;
-        char text[7];
-        if (name && read_guest(name, text, 7) && !memcmp(text, "Player", 7))
-            return read_guest(actor + 0x2b4, xyz, 12) && isfinite(xyz[0]) && isfinite(xyz[2]);
-    }
-    return 0;
-}
-
 static void speed_report(uint64_t now, double step, int interval) {
     if (!win_t0) {
         win_t0 = now;
@@ -221,29 +192,15 @@ static void speed_report(uint64_t now, double step, int interval) {
     win_game += step;
     win_hist[interval < 1 ? 1 : interval > 3 ? 3 : interval]++;
     if (win_frames < 120) return;
-    if (probe < 0) {
-        const char *e = cfg_get("XC3_SPEED_PROBE");
-        probe = e && !strcmp(e, "1");
-    }
     double wall = (double)(now - win_t0) * 1e-9;
-    char pos[160] = "";
-    float p[3];
-    if (probe && player_pos(p)) {
-        double d = last_pos_ns ? hypot(p[0] - last_pos[0], p[2] - last_pos[2]) : 0,
-               s = last_pos_ns ? (double)(now - last_pos_ns) * 1e-9 : 0;
-        snprintf(pos, sizeof pos, "; player %.1f %.1f %.1f, %.2f m in %.3f s = %.2f m/s", p[0], p[1], p[2], d, s,
-                 s > 0 ? d / s : 0);
-        memcpy(last_pos, p, sizeof p);
-        last_pos_ns = now;
-    }
     if (step_word)
-        rt_log("fps: %llu frames in %.3f s (%.1f fps), %.3f s game stepped, speed %.3f; interval 1/2/3+ %llu/%llu/%llu%s",
+        rt_log("fps: %llu frames in %.3f s (%.1f fps), %.3f s game stepped, speed %.3f; interval 1/2/3+ %llu/%llu/%llu",
                (unsigned long long)win_frames, wall, (double)win_frames / wall, win_game, win_game / wall,
-               (unsigned long long)win_hist[1], (unsigned long long)win_hist[2], (unsigned long long)win_hist[3], pos);
+               (unsigned long long)win_hist[1], (unsigned long long)win_hist[2], (unsigned long long)win_hist[3]);
     else
-        rt_log("fps: %llu frames in %.3f s (%.1f fps), whole-vsync steps; interval 1/2/3+ %llu/%llu/%llu%s",
+        rt_log("fps: %llu frames in %.3f s (%.1f fps), whole-vsync steps; interval 1/2/3+ %llu/%llu/%llu",
                (unsigned long long)win_frames, wall, (double)win_frames / wall, (unsigned long long)win_hist[1],
-               (unsigned long long)win_hist[2], (unsigned long long)win_hist[3], pos);
+               (unsigned long long)win_hist[2], (unsigned long long)win_hist[3]);
     win_t0 = now;
     win_frames = 0;
     win_game = 0;
@@ -257,18 +214,17 @@ static uint64_t presents;
 int64_t frame_step_world_us(void) { return atomic_load_explicit(&world_us, memory_order_relaxed); }
 uint64_t frame_step_ticks(void) { return atomic_load_explicit(&game_us, memory_order_relaxed) * 60 / 1000000; }
 
-static void world_clock(double dt, double step) {
+static void world_clock(uint64_t step_us) {
     presents++;
     int64_t w = atomic_load_explicit(&world_us, memory_order_relaxed);
     if (w < 0) {
-        // XC3: XC3's player lookup (player_pos) reads XC3's scene, so the clock starts at the first present instead.
+        if (!world_shown()) return;
         rt_log("frame step: world clock starts at present %llu, %.2f s after the guest started",
                (unsigned long long)presents, rt_guest_start_ns ? (kern_now_ns() - rt_guest_start_ns) / 1e9 : 0.0);
         atomic_store_explicit(&world_us, 0, memory_order_relaxed);
         return;
     }
-    if (!step_word) step = dt > STEP_MAX_S ? STEP_MAX_S : dt;   // whole-vsync steps: the display time stands in
-    atomic_store_explicit(&world_us, w + (int64_t)(step * 1e6 + 0.5), memory_order_relaxed);
+    atomic_store_explicit(&world_us, w + (int64_t)step_us, memory_order_relaxed);
 }
 
 // Cutscenes, in-engine events and the title menus run at 30 fps, as on the console: their animation advances per
@@ -313,7 +269,7 @@ void frame_step_present(uint64_t display_ns, int interval) {
         rt_log("frame rate: %s", cut ? "cutscene, event or title menu, 30 fps" : "play, the limit again");
     }
     if (vsyncs_word) vsyncs_store();
-    double step = 0, dt = last_ns ? (double)(display_ns - last_ns) * 1e-9 : 0;
+    double dt = last_ns ? (double)(display_ns - last_ns) * 1e-9 : 0;
     if (cut_now) {
         step_store(1.0f / 30.0f);
     } else if (step_word && last_ns) {
@@ -325,22 +281,27 @@ void frame_step_present(uint64_t display_ns, int interval) {
             if (sample_count < STEP_SAMPLES) sample_count++;
             double sum = 0;
             for (unsigned i = 0; i < sample_count; i++) sum += samples[i];
-            step = sum / sample_count;
-            step_store((float)step);
+            step_store((float)(sum / sample_count));
         }
     }
-    if (menu_ratio) {
-        float r = (interval > 0 ? interval : 1) * 0.5f;
-        uint32_t w;
-        memcpy(&w, &r, 4);
-        __atomic_store_n((uint32_t *)menu_ratio, w, __ATOMIC_RELAXED);
-    }
     last_ns = display_ns;
-    // The game clock of untimed script lines: what the game stepped this frame, the patch page's step with the
-    // real-time step (kept through a reset), whole vsyncs without it.
-    double game = step_word ? step_now : (interval > 0 ? interval : 1) / 60.0;
-    atomic_store_explicit(&game_us, atomic_load_explicit(&game_us, memory_order_relaxed) + (uint64_t)(game * 1e6 + 0.5),
-                          memory_order_relaxed);
-    world_clock(dt, step);
-    if (rt_trace & RT_TRACE_PERF) speed_report(display_ns, step, interval);
+    double game = step_now;
+    if (!step_word) {
+        // The native frame-step object stores its actual interval in 30 Hz frames at +0x21c.
+        // The NVN window can keep interval 1 even when the game takes two vsyncs per update.
+        uint64_t app = vsyncs_word ? world_rd64(MOD_MAIN_BASE + 0x236c070) : 0;
+        float ratio;
+        if (!app || !plat_mem_read(app + 0x21c, &ratio, sizeof ratio) || !(ratio > 0) || !isfinite(ratio))
+            ratio = vsyncs_word ? 0.5f * atomic_load_explicit(vsyncs_word, memory_order_relaxed) : (interval > 0 ? interval : 1) * 0.5f;
+        game = ratio / 30.0;
+        if (menu_ratio) {
+            uint32_t bits;
+            memcpy(&bits, &ratio, sizeof bits);
+            __atomic_store_n((uint32_t *)menu_ratio, bits, __ATOMIC_RELAXED);
+        }
+    }
+    uint64_t step_us = (uint64_t)(game * 1e6 + 0.5);
+    atomic_fetch_add_explicit(&game_us, step_us, memory_order_relaxed);
+    world_clock(step_us);
+    if (rt_trace & RT_TRACE_PERF) speed_report(display_ns, game, interval);
 }

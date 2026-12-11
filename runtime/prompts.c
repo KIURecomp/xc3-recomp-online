@@ -15,7 +15,7 @@
 // Which glyph goes in a cell follows where that Switch button sits on the pad (pad_layout = nintendo or auto: X top,
 // Y left, B bottom, A right): an Xbox pad shows Y, X, A, B there and a PlayStation pad triangle, square, cross, circle.
 // With pad_layout = xbox (Switch A on the button labelled A) the Xbox letters are the Switch ones and a PlayStation pad
-// shows square, triangle, cross, circle for X, Y, A, B. Picked once, when the game loads the atlases at start.
+// shows square, triangle, cross, circle for X, Y, A, B. The game picks these up when it loads each atlas.
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -24,6 +24,7 @@
 #include <zstd.h>
 
 #include "cfg.h"
+#include "fs.h"
 #include "host.h"
 #include "input.h"
 #include "input_map.h"
@@ -31,7 +32,7 @@
 #include "palette.h"
 #include "prompts.h"
 
-enum { GLYPH_X, GLYPH_Y, GLYPH_A, GLYPH_B, GLYPH_TRIANGLE, GLYPH_SQUARE, GLYPH_CROSS, GLYPH_CIRCLE, GLYPH_KEEP };
+enum { GLYPH_X, GLYPH_Y, GLYPH_A, GLYPH_B, GLYPH_TRIANGLE, GLYPH_SQUARE, GLYPH_CROSS, GLYPH_CIRCLE, GLYPH_KEEP, GLYPH_ATLAS };
 
 // ---------------------------------------------------------------- BC7
 typedef struct { const uint8_t *p; unsigned pos; } Bits;
@@ -239,6 +240,50 @@ typedef struct { int x, y, w, h; } Rect;
 typedef struct { uint8_t *px; int w, h; } Img;   // RGBA rows
 static uint8_t *at(Img *m, int x, int y) { return m->px + ((size_t)y * m->w + x) * 4; }
 
+static void decode_level(Img *m, const uint8_t *level, unsigned wb, unsigned hb, unsigned bh) {
+    for (unsigned by = 0; by < hb; by++) {
+        for (unsigned bx = 0; bx < wb; bx++) {
+            uint8_t px[16][4];
+            bc7_decode(level + gob_addr(bx * 16, by, wb * 16, bh), px);
+            for (int y = 0; y < 4; y++) memcpy(at(m, bx * 4, by * 4 + y), px[y * 4], 16);
+        }
+    }
+}
+
+static uint8_t icon_pixels[STATUS_ICON_ROWS * STATUS_ICON_COLS * STATUS_ICON_SIZE * STATUS_ICON_SIZE * 4];
+static uint8_t icon_present[STATUS_BURST + 1];
+static int icons_ready;
+
+const uint8_t *status_icons(void) {
+    return __atomic_load_n(&icons_ready, __ATOMIC_ACQUIRE) ? icon_pixels : NULL;
+}
+
+int status_icon_loaded(int icon) {
+    return icon >= 0 && icon <= STATUS_BURST && status_icons() && icon_present[icon];
+}
+
+static int read_status_icons(const uint8_t *file, uint32_t size, int reactions) {
+    uint32_t f[9];
+    if (size < 40 || memcmp(file + size - 4, "LBIM", 4)) return 0;
+    memcpy(f, file + size - 40, sizeof f);
+    unsigned first = reactions ? STATUS_BREAK : 0, w = (reactions ? 8 : STATUS_ICON_COLS) * STATUS_ICON_SIZE;
+    unsigned h = f[3] / 2;
+    if (reactions ? h != STATUS_ICON_SIZE : (h != STATUS_ICON_SIZE * 5 && h != STATUS_ICON_SIZE * 6)) return 0;
+    if (f[2] != w * 2 || f[3] != h * 2 || f[6] != 77 || f[7] < 2 || f[0] > size) return 0;
+    unsigned bh = bh_mip0(h / 2);
+    size_t mip1 = level_size(w / 2, h / 2, bh);
+    bh = bh_mip(h / 4, bh);
+    if (mip1 + level_size(w / 4, h / 4, bh) + 40 > f[0]) return 0;
+    Img img = {icon_pixels + first * STATUS_ICON_SIZE * STATUS_ICON_SIZE * 4, STATUS_ICON_SIZE * STATUS_ICON_COLS, (int)h};
+    decode_level(&img, file + size - f[0] + mip1, w / 4, h / 4, bh);
+    for (unsigned y = 0; y < h; y++) {
+        for (unsigned x = 0; x < w; x++) {
+            if (at(&img, x, y)[3]) icon_present[first + y / STATUS_ICON_SIZE * STATUS_ICON_COLS + x / STATUS_ICON_SIZE] = 1;
+        }
+    }
+    return 1;
+}
+
 // Coverage of the PlayStation shape at (u, v), in disc radii from the centre, +v down.
 static int in_shape(int g, double u, double v) {
     double t = 0.135;   // stroke
@@ -357,12 +402,7 @@ static int patch_atlas(uint8_t *file, size_t size, const int glyph[4]) {
         off += ls;
         Img m = {calloc((size_t)wb * hb * 64, 1), (int)(wb * 4), (int)(hb * 4)};
         if (!m.px) rt_fatal("prompts: out of memory");
-        for (unsigned by = 0; by < hb && ok; by++)
-            for (unsigned bx = 0; bx < wb && ok; bx++) {
-                uint8_t px[16][4];
-                bc7_decode(lvl + gob_addr(bx * 16, by, wb * 16, bh), px);
-                for (int i = 0; i < 16; i++) memcpy(at(&m, (int)bx * 4 + i % 4, (int)by * 4 + i / 4), px[i], 4);
-            }
+        decode_level(&m, lvl, wb, hb, bh);
         Rect cells[4];
         Img orig = {malloc((size_t)m.w * m.h * 4), m.w, m.h};
         if (!orig.px) rt_fatal("prompts: out of memory");
@@ -375,9 +415,12 @@ static int patch_atlas(uint8_t *file, size_t size, const int glyph[4]) {
             if (glyph[k] == GLYPH_KEEP || cells[k].w < 1 || cells[k].h < 1) continue;
             if (lv && prev.px && prev_cells[k].w >= 2) {   // lower levels follow the redrawn level above
                 shrink(&m, cells[k], &prev, prev_cells[k]);
-            } else if (glyph[k] <= GLYPH_B) {   // another letter of the atlas
-                Rect s = cells[glyph[k]];
-                for (int y = 0; y < cells[k].h; y++) memcpy(at(&m, cells[k].x, y), at(&orig, s.x, s.y + y), (size_t)s.w * 4);
+            } else if (glyph[k] <= GLYPH_B || glyph[k] >= GLYPH_ATLAS) {
+                int source = glyph[k] <= GLYPH_B ? 4 + glyph[k] : glyph[k] - GLYPH_ATLAS;
+                int sx = (int)((source % 8) * cell) >> lv, sy = (int)((source / 8) * cell) >> lv;
+                if (sx + cells[k].w > m.w || sy + cells[k].h > m.h) continue;
+                for (int y = 0; y < cells[k].h; y++)
+                    memcpy(at(&m, cells[k].x, y), at(&orig, sx, sy + y), (size_t)cells[k].w * 4);
             } else {
                 draw_ps(&m, cells[k], glyph[k]);
             }
@@ -403,11 +446,7 @@ static int patch_atlas(uint8_t *file, size_t size, const int glyph[4]) {
 }
 
 // ---------------------------------------------------------------- the read hook
-// Files patched as the game reads them: the two glyph atlases (glyphs picked once, at the first read) and the button
-// diamonds of palette.c (moved while pad_layout is xbox, looked at on every read of the file's header, so a change of
-// layout in the menu shows the next time the game loads that layout). Each patched file is built once per container
-// and kept; a read of the header under the other choice gets the original size, and the payload read after it is
-// left alone.
+// Cache each patched layout or atlas until its container or controller mapping changes.
 static const char *const atlases[] = {"icon_button.wilay", "icon_button_y.wilay"};
 enum { ATLASES = 2, MAX_PATCHED = 8 };
 typedef struct {
@@ -415,15 +454,13 @@ typedef struct {
     uint64_t file, at;   // file: RomFS id; at: header offset
     uint8_t *z;
     size_t zn;
+    int glyphs[4];
     int failed, live;    // live: the last header read got the patched size
 } Patched;
 static Patched patched[MAX_PATCHED];   // [0], [1]: the atlases
 static PlatMutex lock = PLAT_MUTEX_INIT;
-static int glyphs[4] = {GLYPH_KEEP, GLYPH_KEEP, GLYPH_KEEP, GLYPH_KEEP}, picked;
 
-static void pick(void) {
-    if (picked) return;
-    picked = 1;
+static int pick(int glyphs[4]) {
     const char *set = cfg_value("XC3_PROMPTS");
     int kind = 0;   // 0 Switch, 1 Xbox, 2 PlayStation
     if (set && !strcasecmp(set, "xbox")) kind = 1;
@@ -432,35 +469,77 @@ static void pick(void) {
         int south = input_pad_south_label();
         kind = south == PAD_LABEL_CROSS ? 2 : south == PAD_LABEL_A ? 1 : 0;
     }
-    int by_label = input_pad_layout_pick(cfg_value("XC3_PAD_LAYOUT")) == PAD_LAYOUT_XBOX;
-    static const int xbox_pos[4] = {GLYPH_Y, GLYPH_X, GLYPH_B, GLYPH_A},
-                     ps_pos[4] = {GLYPH_TRIANGLE, GLYPH_SQUARE, GLYPH_CIRCLE, GLYPH_CROSS},
-                     ps_label[4] = {GLYPH_SQUARE, GLYPH_TRIANGLE, GLYPH_CROSS, GLYPH_CIRCLE};
-    if (kind == 1 && !by_label) memcpy(glyphs, xbox_pos, sizeof glyphs);
-    if (kind == 2) memcpy(glyphs, by_label ? ps_label : ps_pos, sizeof glyphs);
-    rt_log("prompts: %s glyphs (prompts = %s, pad_layout %s)", kind == 2 ? "PlayStation" : kind == 1 ? "Xbox" : "Switch",
-           set ? set : "auto", by_label ? "by label" : "by position");
+    int layout = input_pad_layout_pick(cfg_value("XC3_PAD_LAYOUT"));
+    static const int faces[][4] = {
+        {GLYPH_B, GLYPH_A, GLYPH_Y, GLYPH_X}, {GLYPH_A, GLYPH_B, GLYPH_X, GLYPH_Y},
+        {GLYPH_CROSS, GLYPH_CIRCLE, GLYPH_SQUARE, GLYPH_TRIANGLE}
+    };
+    static const int other_cells[] = {8, 9, 12, 13, 3, 2, 24, 22, 25, 23, 14, 15};
+    static const int actions[] = {B_X, B_Y, B_A, B_B};
+    InputMap map;
+    input_map_snapshot(&map);
+    int changed = 0;
+    for (int index = 0; index < 4; index++) {
+        uint8_t pad;
+        glyphs[index] = GLYPH_KEEP;
+        if (!input_map_pads_of(&map, actions[index], layout, &pad, 1)) continue;
+        int glyph = pad <= PAD_NORTH ? faces[kind][pad - PAD_SOUTH] : GLYPH_ATLAS + other_cells[pad - PAD_LSTICK];
+        if (glyph != index) {
+            glyphs[index] = glyph;
+            changed = 1;
+        }
+    }
+    return changed;
 }
 
-static int any_change(void) {
-    for (int k = 0; k < 4; k++)
-        if (glyphs[k] != GLYPH_KEEP) return 1;
-    return 0;
-}
+typedef uint32_t (*ReadRaw)(uint64_t *, uint64_t, int64_t, void *, uint64_t);
 
-// Builds p's patched container from its header and the compressed bytes after it; 0 on any failure.
-static int build(Patched *p, int atlas, const uint8_t hdr[48], uint64_t handle, uint64_t file, int64_t offset,
-                 uint32_t (*raw)(uint64_t *, uint64_t, int64_t, void *, uint64_t)) {
-    uint32_t comp, dsize, csize;
-    memcpy(&comp, hdr + 4, 4), memcpy(&dsize, hdr + 8, 4), memcpy(&csize, hdr + 12, 4);
-    if (comp != 3 || dsize > (64u << 20) || csize > (64u << 20)) return 0;
-    uint8_t *z = malloc(csize), *d = malloc(dsize);
+static uint8_t *read_container(const uint8_t hdr[48], uint64_t handle, int64_t offset, ReadRaw raw, uint32_t *dsize, uint32_t *csize) {
+    uint32_t comp;
+    memcpy(&comp, hdr + 4, 4), memcpy(dsize, hdr + 8, 4), memcpy(csize, hdr + 12, 4);
+    if (comp != 3 || !*dsize || !*csize || *dsize > (64u << 20) || *csize > (64u << 20)) return NULL;
+    uint8_t *z = malloc(*csize), *d = malloc(*dsize);
     if (!z || !d) rt_fatal("prompts: out of memory");
     uint64_t got = 0;
-    int moved = 0,
-        ok = !raw(&got, handle, offset + 48, z, csize) && got == csize && ZSTD_decompress(d, dsize, z, csize) == dsize &&
-             (atlas ? patch_atlas(d, dsize, glyphs) : (moved = palette_patch(d, dsize, p->name)) > 0);
+    int ok = !raw(&got, handle, offset + 48, z, *csize) && got == *csize && ZSTD_decompress(d, *dsize, z, *csize) == *dsize;
     free(z);
+    if (!ok) { free(d); return NULL; }
+    return d;
+}
+
+static uint32_t read_addon(uint64_t *got, uint64_t file, int64_t offset, void *buffer, uint64_t size) {
+    int64_t n = plat_file_pread((PlatFile *)(uintptr_t)file, buffer, (uint32_t)size, (uint64_t)offset);
+    *got = n < 0 ? 0 : (uint64_t)n;
+    return n < 0 ? FS_R_INVALID : 0;
+}
+
+void prompts_load_status(uint64_t handle) {
+    static const char *const paths[] = {"/menu/image/icon_enhance.wilay", "/menu/image/icon_enemy_state.wilay"};
+    RomfsArchiveEntry entries[2];
+    romfs_archive_entries(paths, entries, 2);
+    int ready = 0;
+    for (int i = 0; i < 2; i++) {
+        uint8_t header[48];
+        uint64_t got;
+        RomfsArchiveEntry *entry = &entries[i];
+        ReadRaw raw = entry->addon ? read_addon : romfs_read;
+        uint64_t source = entry->addon ? (uint64_t)(uintptr_t)entry->addon : handle;
+        if (entry->offset >= 0 && !raw(&got, source, entry->offset, header, sizeof header) && got == sizeof header && !memcmp(header, "xbc1", 4)) {
+            uint32_t dsize, csize;
+            uint8_t *data = read_container(header, source, entry->offset, raw, &dsize, &csize);
+            if (data) ready |= read_status_icons(data, dsize, i);
+            free(data);
+        }
+        if (entry->addon) plat_file_close(entry->addon);
+    }
+    __atomic_store_n(&icons_ready, ready, __ATOMIC_RELEASE);
+}
+
+static int build(Patched *p, int atlas, const uint8_t hdr[48], uint64_t handle, int64_t offset, ReadRaw raw) {
+    uint32_t dsize, csize;
+    uint8_t *d = read_container(hdr, handle, offset, raw, &dsize, &csize);
+    if (!d) return 0;
+    int moved = 0, ok = atlas ? patch_atlas(d, dsize, p->glyphs) : (moved = palette_patch(d, dsize, p->name)) > 0;
     if (ok) {
         size_t cap = ZSTD_compressBound(dsize);
         uint8_t *out = malloc(cap);
@@ -475,7 +554,7 @@ static int build(Patched *p, int atlas, const uint8_t hdr[48], uint64_t handle, 
             if (ZSTD_isError(zn) || zn <= csize) break;
         }
         if (ZSTD_isError(zn) || zn > csize) ok = 0, free(out);
-        else p->file = file, p->at = (uint64_t)offset, p->z = out, p->zn = zn;
+        else p->z = out, p->zn = zn;
     }
     free(d);
     if (!ok) rt_log("%s: %s left as it is (unexpected layout, or it would not fit)", atlas ? "prompts" : "palette", p->name);
@@ -518,21 +597,21 @@ void prompts_header(uint64_t handle, uint64_t file, int64_t offset, void *buffer
         if (!strcmp(patched[i].name, name) || !patched[i].name[0]) p = &patched[i];
     if (p) {
         if (!p->name[0]) memcpy(p->name, name, sizeof name);
-        int want;
-        if (atlas >= 0) pick(), want = any_change();
-        else want = input_pad_layout_pick(cfg_value("XC3_PAD_LAYOUT")) == PAD_LAYOUT_XBOX;
-        p->live = 0;
-        if (want && !p->failed) {
-            if (!p->z || p->at != (uint64_t)offset || p->file != file) {
-                free(p->z);
-                p->z = NULL, p->zn = 0;
-                p->failed = !build(p, atlas >= 0, b, handle, file, offset, raw);
-            }
-            if (p->z) {
-                uint32_t zn = (uint32_t)p->zn;
-                memcpy(b + 12, &zn, 4);
-                p->live = 1;
-            }
+        int glyphs[4] = {0};
+        int want = atlas >= 0 ? pick(glyphs) : input_pad_layout_pick(cfg_value("XC3_PAD_LAYOUT")) == PAD_LAYOUT_XBOX;
+        if (p->file != file || p->at != (uint64_t)offset || memcmp(p->glyphs, glyphs, sizeof glyphs)) {
+            free(p->z);
+            p->z = NULL;
+            p->failed = 0;
+            p->file = file;
+            p->at = (uint64_t)offset;
+            memcpy(p->glyphs, glyphs, sizeof glyphs);
+        }
+        if (want && !p->z && !p->failed) p->failed = !build(p, atlas >= 0, b, handle, offset, raw);
+        p->live = want && p->z;
+        if (p->live) {
+            uint32_t zn = (uint32_t)p->zn;
+            memcpy(b + 12, &zn, 4);
         }
         if (atlas < 0) rt_log("palette: %s read with %s places", name, p->live ? "xbox" : "Switch");
     }

@@ -16,7 +16,7 @@
 #define DEFAULT_KEYS \
     {KEY_W, B_SL_UP}, {KEY_A, B_SL_LEFT}, {KEY_S, B_SL_DOWN}, {KEY_D, B_SL_RIGHT},                  /* move */ \
     {KEY_UP, B_SR_UP}, {KEY_LEFT, B_SR_LEFT}, {KEY_DOWN, B_SR_DOWN}, {KEY_RIGHT, B_SR_RIGHT},       /* camera, second source */ \
-    {KEY_MOUSE_L, B_Y}, {KEY_MOUSE_R, B_ZL}, {KEY_Z, B_ZL}, {KEY_F, B_ZR}, {KEY_X, B_ZR}, \
+    {KEY_MOUSE_L, B_Y}, {KEY_Y, B_Y}, {KEY_MOUSE_R, B_ZL}, {KEY_Z, B_ZL}, {KEY_F, B_ZR}, {KEY_X, B_ZR}, \
     {KEY_SPACE, B_X}, {KEY_LSHIFT, B_B}, {KEY_E, B_A}, {KEY_Q, B_L}, {KEY_R, B_R}, \
     {KEY_LCTRL, B_STICK_L}, {KEY_C, B_STICK_R}, \
     {KEY_1, B_LEFT}, {KEY_2, B_UP}, {KEY_3, B_RIGHT}, {KEY_4, B_DOWN}, \
@@ -31,7 +31,7 @@
     {PAD_ZR, B_ZR}
 #define NINTENDO_PADS DEFAULT_PADS(B_B, B_A, B_Y, B_X)
 #define XBOX_PADS DEFAULT_PADS(B_A, B_B, B_X, B_Y)
-enum { DEFAULT_KEY_COUNT = 26, DEFAULT_PAD_COUNT = 16 };
+enum { DEFAULT_KEY_COUNT = 27, DEFAULT_PAD_COUNT = 16 };
 _Static_assert(sizeof (Binding[]){DEFAULT_KEYS} / sizeof (Binding) == DEFAULT_KEY_COUNT, "DEFAULT_KEY_COUNT");
 
 static const InputMap defaults = {{DEFAULT_KEYS}, DEFAULT_KEY_COUNT, {{NINTENDO_PADS}, {XBOX_PADS}},
@@ -57,7 +57,7 @@ static const char *const key_names[KEY_COUNT] = {   // each group starts at its 
     [KEY_NUM0] = "num0", "num1", "num2", "num3", "num4", "num5", "num6", "num7", "num8", "num9",
     [KEY_NUM_ADD] = "num_add", "num_sub", "num_mul", "num_div", "num_decimal",
     [KEY_MINUS] = "minus", "equals", "lbracket", "rbracket", "semicolon", "apostrophe", "comma", "period", "slash",
-    "backslash", "grave"};
+    "backslash", "grave", "esc"};
 
 const char *input_action_name(int action) { return action >= 0 && action < ACTION_COUNT ? action_names[action] : NULL; }
 const char *input_key_name(int key) { return key > KEY_NONE && key < KEY_COUNT ? key_names[key] : NULL; }
@@ -89,6 +89,17 @@ int input_map_keys_of(const InputMap *m, int action, uint8_t *out, int max) {
     for (int i = 0; i < m->nkeys; i++)
         if (m->keys[i].action == action && n < max) out[n++] = m->keys[i].key;
     return n;
+}
+
+int input_menu_key(const Binding *bindings, int count, int action, uint8_t *out) {
+    for (int index = 0; index < count; index++) {
+        int key = bindings[index].key;
+        if (bindings[index].action == action && key != KEY_MOUSE_L && key != KEY_MOUSE_R) {
+            *out = (uint8_t)key;
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int input_map_pads_of(const InputMap *m, int action, int layout, uint8_t *out, int max) {
@@ -170,7 +181,7 @@ void input_map_configure(void) {
         char var[32];
         snprintf(var, sizeof var, "XC3_BIND_%s", action_names[a]);
         const char *v = cfg_get(var);
-        if (v && *v && input_map_bind(action_names[a], v)) rt_log("input: %s = %s", var + 5, v);
+        if (v && *v && input_map_bind(action_names[a], v)) rt_log("input: %s = %s", var, v);
     }
 }
 
@@ -201,14 +212,12 @@ int input_map_set_key(InputMap *m, int action, int slot, int key) {
     return lost;
 }
 
-static int same_set(const uint8_t *a, int na, const uint8_t *b, int nb);
-
 // Every action has its default gamepad buttons in layout.
 static int pads_at_defaults(const InputMap *m, int layout) {
     for (int a = 0; a < B_SL_LEFT; a++) {
         uint8_t p[INPUT_PAD_BINDING_MAX], dp[INPUT_PAD_BINDING_MAX];
         int np = input_map_pads_of(m, a, layout, p, INPUT_PAD_BINDING_MAX);
-        if (!same_set(p, np, dp, input_map_pads_of(&defaults, a, layout, dp, INPUT_PAD_BINDING_MAX))) return 0;
+        if (!input_bindings_match(p, np, dp, input_map_pads_of(&defaults, a, layout, dp, INPUT_PAD_BINDING_MAX))) return 0;
     }
     return 1;
 }
@@ -245,7 +254,7 @@ int input_map_set_pad(InputMap *m, int action, int layout, int pad) {
 }
 
 // The same bindings in any order (the menu appends; a line lists them its own way).
-static int same_set(const uint8_t *a, int na, const uint8_t *b, int nb) {
+int input_bindings_match(const uint8_t *a, int na, const uint8_t *b, int nb) {
     if (na != nb) return 0;
     for (int i = 0; i < na; i++) {
         int ca = 0, cb = 0;
@@ -258,12 +267,12 @@ static int same_set(const uint8_t *a, int na, const uint8_t *b, int nb) {
 void input_map_line(const InputMap *m, int action, char *out, size_t n) {
     uint8_t k[INPUT_BINDING_MAX], dk[INPUT_BINDING_MAX];
     int nk = input_map_keys_of(m, action, k, INPUT_BINDING_MAX);
-    int key_def = same_set(k, nk, dk, input_map_keys_of(&defaults, action, dk, INPUT_BINDING_MAX));
+    int key_def = input_bindings_match(k, nk, dk, input_map_keys_of(&defaults, action, dk, INPUT_BINDING_MAX));
     int pad_def = 1;
     for (int l = 0; l < PAD_LAYOUT_COUNT; l++) {
         uint8_t p[INPUT_PAD_BINDING_MAX], dp[INPUT_PAD_BINDING_MAX];
         int np = input_map_pads_of(m, action, l, p, INPUT_PAD_BINDING_MAX);
-        pad_def &= same_set(p, np, dp, input_map_pads_of(&defaults, action, l, dp, INPUT_PAD_BINDING_MAX));
+        pad_def &= input_bindings_match(p, np, dp, input_map_pads_of(&defaults, action, l, dp, INPUT_PAD_BINDING_MAX));
     }
     out[0] = 0;
     if (key_def && pad_def) return;

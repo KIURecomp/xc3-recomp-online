@@ -50,6 +50,10 @@ This port extends the lifter for XC3 and connects the NVN front end to a Vulkan 
 - Settings and menu: every key with its default is in one table (`cfg.c`), read from `xc3.ini` and `XC3_*`
   variables and written back when the in-game menu changes it. The menu and the performance overlay are Dear ImGui,
   drawn into the swapchain image (`runtime/ui/`); their text is in `ui_text.c` (English, Russian).
+- Multiplayer ([multiplayer.md](multiplayer.md)): every player runs their own game; `xc3.exe --relay` (or `mp_host = 1`)
+  connects players and manages parties (`runtime/mp_relay.c`, `mp_party.c`, `mp_wire.c`, `mp_client.c`), while
+  `runtime/mp_game.c`, `mp_combat.c`, `mp_sync.c` and `runtime/world.c` sync stand-ins, party characters, builds,
+  encounters, interlinks, chain attacks, sky, map following and story events.
 - OS calls the host makes go through `runtime/platform/` (`platform.h`, `win32.c`), so a Linux or macOS host adds one file instead of touching the rest. The split is not finished: `tools/check_platform.py` lists the Win32 uses left in the other files.
 
 #### Threads and cores

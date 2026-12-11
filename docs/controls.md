@@ -1,6 +1,6 @@
 # Controls
 
-Input comes from the SDL3 gamepad, the keyboard and the mouse, merged into one Switch controller (`runtime/input.c`). Buttons are ORed; each stick takes the source with the larger deflection. Keys and mouse buttons count only while the game window is in the foreground. `XC3_PAD_NUMBER` (`pad_number`, the *Controller* row on the Controls tab, read at start) selects which connected gamepad this game uses: `0` (Automatic) uses every connected pad, `1`–`8` pins the game to that gamepad and keeps reading it while the window is unfocused (for two copies on one PC). `XC3_INPUT=none` disables both (automated runs). `XC3_*` settings can also be set in `xc3.ini` next to `xc3.exe` (`input = none`, `motion = 0`, `rumble = 0`); the environment overrides the file. `XC3_RUMBLE_STRENGTH` is the rumble strength in percent (0 to 300, default 130; 0 is the same as `rumble = 0`). `XC3_RUMBLE_CURVE` is the exponent applied to the amplitude before the strength (0.2 to 1.5, default 0.6; lower makes weak pulses stronger, 1 is linear). `XC3_RUMBLE_TRIGGERS=1` also drives the impulse triggers of an Xbox pad.
+Input comes from the SDL3 gamepad, the keyboard and the mouse, merged into one Switch controller (`runtime/input.c`). Buttons are ORed; each stick takes the source with the larger deflection. Keys and mouse buttons count only while the game window is in the foreground. `XC3_PAD_NUMBER` (`pad_number`, the *Controller* row on the Controls tab, read at start) selects which connected gamepad this game uses: `0` (Automatic) uses the first connected gamepad, `1`–`8` pins the game to that gamepad and keeps reading it while the window is unfocused (for two copies on one PC). `XC3_INPUT=none` disables both (automated runs). `XC3_*` settings can also be set in `xc3.ini` next to `xc3.exe` (`input = none`, `motion = 0`, `rumble = 0`); the environment overrides the file. `XC3_RUMBLE_STRENGTH` is the rumble strength in percent (0 to 300, default 130; 0 is the same as `rumble = 0`). `XC3_RUMBLE_CURVE` is the exponent applied to the amplitude before the strength (0.2 to 1.5, default 0.6; lower makes weak pulses stronger, 1 is linear). `XC3_RUMBLE_TRIGGERS=1` also drives the impulse triggers of an Xbox pad.
 
 `XC3_PAD_LAYOUT` (`pad_layout`, the *Button layout* row on the Controls tab, live) picks which face button is Switch A:
 
@@ -12,13 +12,15 @@ Under `xbox`, `runtime/palette.c` redraws the game's button diamonds to match, a
 
 The log names the layout in effect (`input: gamepad layout ...`); the menu shows it under *Automatic*.
 
-`XC3_PROMPTS` (`prompts`, the *Button prompts* row on the Controls tab, read at start) picks the glyphs the game draws for A, B, X and Y: `switch` (the game's own letters), `xbox`, `playstation`, or `auto` (default: PlayStation glyphs for a pad whose south button SDL reports labelled cross, Xbox letters for one labelled A, Switch letters otherwise). Each prompt shows the button that does the action under the layout in use: with `nintendo`, Switch X (north) shows as Y on an Xbox pad and as triangle on a PlayStation pad. `runtime/prompts.c` redraws the face-button cells of the game's two prompt atlases (`menu/image/icon_button.wilay` and `icon_button_y.wilay`) as the archive is read; nothing is written to disk. The log names the choice (`prompts: ... glyphs`).
+The native face-button artwork follows the physical bindings and `XC3_PROMPTS` (*Button prompts* on the Controls tab). Choose `switch`, `xbox`, `playstation`, or `auto` to follow the pad's SDL button labels. The game applies changes when it next loads the button atlas.
+
+Menu footers and the battle Arts palette update as you switch devices or change bindings. They show the active key, mouse button or chord, including `[Shift+1]` for the default first Fusion Art. Gamepads use their reported face labels, PlayStation shapes and family-specific shoulder names where available. Other buttons use their physical names.
 
 | Switch | Gamepad (by position, Nintendo layout) | Keyboard and mouse |
 |---|---|---|
 | Left stick | left stick | W A S D |
 | Right stick | right stick | mouse; arrow keys as a second source |
-| Y | west | left mouse button |
+| Y | west | left mouse button / Y |
 | ZL | left trigger (over 50%) | right mouse button, Z |
 | ZR | right trigger (over 50%) | F, X |
 | X | north | Space |
@@ -36,40 +38,42 @@ Esc is unbound in the game; it opens the settings menu and releases the mouse cu
 
 ## MMO controls
 
-`XC3_KBM_STYLE` (`kbm_style`, the *Keyboard and mouse style* row on the Controls tab, live) picks the keyboard and mouse
-scheme: `classic` (the table above) or `mmo`, which drives movement as most MMOs do (`runtime/input_mmo.c`).
+Select **MMO** (default) or **Classic** on the Controls tab, or set `kbm_style` in `xc3.ini`. Classic uses the table above.
 
 | Input | Does |
 |---|---|
-| W, S | run forward, back |
-| Q, E | strafe left, right |
-| A, D | turn the camera left, right; strafe while the right mouse button is held |
-| left or right mouse button held | the mouse turns the camera (the cursor hides while one is held) |
-| both mouse buttons | run forward |
-| R | autorun on or off; W or S stops it |
+| W, S / A, D | Move forward/back or strafe. Navigate menus or pan the Map and Affinity Chart. |
+| Drag left or right mouse button in the field | Rotate the camera. Release to restore the cursor. |
+| both mouse buttons held in 3D world | run forward |
+| Space | jump in the field |
+| Mouse wheel | Zoom the field camera or map. In menus, scroll lists, turn pages or adjust the selected time or level. |
+| Shift + mouse wheel | adjust camera height in 3D world |
+| PageUp / PageDown | page focused list scrollbars up / down |
+| Left / middle / right click in menus | Accept / alternate accept / back. Drag scrollbars, sliders, maps and the clock hand. On the Map, click a landmark to center it and click again to travel. Hold the crafting prompt to craft. |
+| 1–3 / 4–6 | Battle Arts bound to B / Y / X and D-Up / D-Right / D-Down. In a Chain Attack, choose a fighter and press its displayed Art 1–3 binding. |
+| Shift + 1–6 | Fusion Art (`ZR` + corresponding art) |
+| Q / E | Interlink (`D-Left`) / Talent Art (`A`); in menus: prev / next tab or character (`L` / `R`) |
+| Tab / Shift + Tab | cycle target forward (`R`) / reverse (`L`) |
+| ALT + 1–7 / ALT + scroll | switch to or cycle controlled party member (SP: absolute party order; MP: player's assigned characters) |
+| CTRL + 1–4 | Party Tactics: Focus Target (`ZL+Up`), Fusion First (`ZL+Right`), Follow Leader (`ZL+Down`), Combo Route (`ZL+Left`) |
+| F / G | Interact / Revive (`A`) & Menu Accept (1) / Camera Attention (`ZR`) & Menu Accept (2) |
+| Z / T | Combat Dash (`R3`) / Chain Attack (`Plus`) in battle |
+| M / R | toggle the overlay map / auto-run. Auto-run continues while the window is unfocused. Press R again or move to stop. Hold RMB to steer with the camera or LMB to look around. |
+| P or Mouse Back | menu Plus action, including Pin Items |
+| Esc / B | Pause (`Plus`) / Main Menu (`X`); `F1` still opens/closes the host settings menu |
+| J / O / Y / C / ' / ; / ] / I / K | Direct shortcuts to Quests, Area Map, Route Guide toggle, Characters (also Menu Back in menus), Training Drills, Tips, Options, Items, and Save |
 
-| Switch | Keys |
-|---|---|
-| Y, X, B, A, L, R | 1, 2, 3, 4, 5, 6 |
-| ZL, ZR | Left Shift, Left Ctrl |
-| B | Space |
-| A | F |
-| R | Tab |
-| D-pad | arrow keys |
-| Left stick click | Z |
-| Right stick click | V, middle mouse button |
-| Plus | I, C, Enter |
-| Minus | M |
-
-`mmo_bind_<button>` lines in `xc3.ini` replace a button's keys, as `bind_` lines do for the classic scheme: `key:<name>`
-entries (the key names under Remapping), `key:default` or `none`. Movement and the camera keys are fixed. A gamepad works
-as usual alongside either scheme.
+Every MMO action (movement, arts, combat, menu navigation, and direct shortcuts) is rebindable via `mmo_bind_<action>`
+lines in `xc3.ini` and the *Controls* tab of the `F1` menu (`XC3_MMO_BIND_*`). A gamepad works alongside either scheme.
+The native menu footer shows the current key, mouse button, or controller binding. Click or hold a footer action to use it.
+Click a field battle Art to use it, or an enemy row to target it. The fusion modifier also applies to mouse clicks.
+In a Chain Attack, click an order card and use the Art bindings to choose the attack.
 
 ## Window keys
 
 | Key | Gamepad | Action |
 |---|---|---|
-| F1 or Esc | Minus and Plus together | open or close the settings menu; the game gets no input while it is open |
+| F1 (also Esc in classic mode) | Minus and Plus together | open or close the settings menu; the game gets no input while it is open |
 | F10 | L3 + R3 (both stick clicks) | performance overlay: off, frame rate, full panel |
 | F11 | | borderless fullscreen on or off, saved to `xc3.ini` |
 
@@ -94,14 +98,14 @@ A pad that reports its face buttons swapped (A/B and X/Y, as some GuliKit models
 bind_A = pad:south, key:E
 bind_B = pad:east, key:lshift
 bind_X = pad:west, key:space
-bind_Y = pad:north, key:mouse_l
+bind_Y = pad:north, key:mouse_l, key:y
 ```
 
 ## Mouse camera
 
-Mouse motion (raw input) becomes right-stick deflection. Each presented frame takes the counts moved since the last frame, divides by the frame time and sets the deflection to `counts per second * XC3_MOUSE_SENS / 3000` of full, held for that frame, so the turn rate does not depend on the frame rate. This is not mouselook: the game's stick curve and dead zone still apply, so very slow movements do nothing and a fast flick saturates. The mouse deflection competes with the gamepad and arrow keys by the larger-deflection rule.
-
-`XC3_MOUSE_SENS` (0 to 10, default 1; higher turns faster, 0 turns the mouse camera and the cursor capture off). While the window is the foreground window the cursor is hidden and confined to the client area. It is released on focus loss, minimise, while F11 changes the window, during a size or move loop and while a text entry is open. Esc releases it by hand: the cursor shows, the mouse camera and mouse buttons stop, and the window can be moved, minimised or closed. A mouse click inside the client area captures it again; that click does not reach the game. Activating the window by a click on its title bar or border does not capture, so it can be dragged or closed right away; Alt+Tab or a click in the client area captures as before. `XC3_INPUT=none` disables the capture too.
+The field, battle and ship cameras use raw mouse movement and respect XC3's inversion, pitch limits and target lock.
+Set `XC3_MOUSE_SENS` from 0 to 10 (default 1). Higher values turn faster. Zero disables mouse look and drag capture.
+Losing focus, minimizing, pressing Esc or F11, or moving or resizing the window releases the cursor.
 
 The stick direction bits (`StickLLeft` to `StickRDown`) are derived from the sticks at 50% deflection. A gamepad plugged in later is picked up within one second; with none connected the log says `input: no gamepad`.
 

@@ -23,6 +23,8 @@
 #include "cfg.h"
 #include "fs.h"
 #include "host.h"
+#include "input.h"
+#include "mp.h"
 #include "ov.h"
 #include "platform/platform.h"
 
@@ -243,8 +245,11 @@ static int assume_focus(void) {
     }
     return (int)a;
 }
-void oe_set_focus(int in_focus) { plat_xchg32(&focus_state, in_focus || assume_focus() ? 1 : 2); }
-static void ov_focus_state(Cpu *c) { ret_x(c, (uint64_t)focus_state); }
+static int pin_focus(void) {
+    return assume_focus() || input_pad_number() > 0 || mp_game_in_party_battle();
+}
+void oe_set_focus(int in_focus) { plat_xchg32(&focus_state, in_focus || pin_focus() ? 1 : 2); }
+static void ov_focus_state(Cpu *c) { ret_x(c, (uint64_t)(pin_focus() ? 1 : focus_state)); }
 
 static volatile int32_t notify_resume, notify_operation, notify_performance;
 static void ov_resume_enabled(Cpu *c) { plat_xchg32(&notify_resume, (int32_t)(arg_x(c, 0) & 0xff)); }

@@ -29,7 +29,7 @@ enum {
     KEY_NUM_ADD, KEY_NUM_SUB, KEY_NUM_MUL, KEY_NUM_DIV, KEY_NUM_DECIMAL,
     // the punctuation keys of a US keyboard, by position; the character on the key follows the keyboard layout
     KEY_MINUS, KEY_EQUALS, KEY_LBRACKET, KEY_RBRACKET, KEY_SEMICOLON, KEY_APOSTROPHE, KEY_COMMA, KEY_PERIOD, KEY_SLASH,
-    KEY_BACKSLASH, KEY_GRAVE,
+    KEY_BACKSLASH, KEY_GRAVE, KEY_ESC,
     KEY_COUNT
 };
 
@@ -96,6 +96,8 @@ void input_mouse_stick(int32_t dx, int32_t dy, double dt_s, float sens, int32_t 
 // ---- the remapping rows' edits, on a copy of input_map. Pure.
 // action's keys (table order) / its gamepad buttons in layout, at most max; returns how many.
 int input_map_keys_of(const InputMap *m, int action, uint8_t *out, int max);
+int input_bindings_match(const uint8_t *a, int na, const uint8_t *b, int nb);
+int input_menu_key(const Binding *bindings, int count, int action, uint8_t *out); // menus consume left and right clicks for navigation
 int input_map_pads_of(const InputMap *m, int action, int layout, uint8_t *out, int max);
 // Key slot (0 or 1) of action becomes key; KEY_NONE clears the slot. A key another action has moves here: returns that
 // action, -1 when none lost it.

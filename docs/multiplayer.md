@@ -1,7 +1,97 @@
-# Multiplayer relay
+# Multiplayer
 
-Run `xc3.exe --relay` to listen on TCP and UDP port 24873. Set `mp_port` and `mp_password` in `xc3.ini` to override the defaults.
+Up to seven players can share a party in *Xenoblade Chronicles 3* 3.0.0. Each player uses their own save and camera.
+Party members must have the same add-on packs and be playing the same campaign.
+
+## Connect
+
+Open **F1 → Online**, enter your name and either host a relay or join one by address. To run a standalone relay,
+start `xc3.exe --relay`. On a LAN, other players connect to the host's LAN address. For internet play, forward TCP
+and UDP on the relay port or use a VPN. A TCP-only connection also works.
+
+The same settings are available under `[multiplayer]` in `xc3.ini`.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `mp_name` | empty | Unique player name, up to 23 UTF-8 bytes |
+| `mp_server` | empty | Relay hostname, `host:port` or `[ipv6]:port` |
+| `mp_host` | `0` | Set to `1` to run the relay inside this game |
+| `mp_port` | `24873` | Relay port for TCP and UDP |
+| `mp_password` | empty | Optional relay password, up to 23 UTF-8 bytes, sent in plain text |
+| `mp_wipe` | `own` | Respawn at your landmark. With `leader`, follow the leader after 20 seconds if you have visited their map. |
+
+### Two players on one machine
+
+Give each instance a different name and `--profile <folder>`. Host on the first and join `127.0.0.1` on the second.
+Set `pad_number = 1` and `pad_number = 2` respectively to keep each controller assigned while its window is unfocused.
+
+## Parties and saves
+
+The leader invites players from **Online**. Joining distributes the available characters, keeping controlled
+characters and Ouroboros pairs together where possible. Characters held by a player in combat can be reassigned
+after the battle. Outside combat, offer a character trade or gift from **Online**. The holder must accept.
+Leaving returns your roster to you. Disconnecting releases your characters to the remaining members.
+
+Each campaign has six directly playable characters. In the base game the holder of the seventh slot chooses the
+AI-controlled Hero. If all your characters are unavailable, you spectate and can change whom you watch from **Online**.
+
+Characters use their holder's level, class, Arts, skills, gems, accessories and outfit. Each game restores its own
+records for progression and saving. Your copy of a borrowed character earns local rewards. Story changes and Hero
+unlocks follow your save.
+
+## Encounters and story
+
+- Party members within 35 metres join a battle. The encounter owner runs the enemies, applies damage and reactions,
+  and reports defeats. Each player controls their characters' attacks. Players outside the party can watch
+  translucent enemies. Retrying a Named Grave respawns it for party members on the same map.
+- The encounter owner rolls enemy drops. Collecting an orb removes it for everyone and gives party members on that
+  map the collector's item and quantity, including bonuses. World items, gold and Ether Cylinders are also shared.
+- The player who starts an Interlink controls both forms until release. Their partner's player switches to another
+  available character or spectates. Both forms share the owner's heat gauge, warning and overheat.
+- The initiator chooses the first Chain Attack order. Later turns go to the holder of the character who finished
+  the previous order. The HUD displays the picker and their 50-second limit. Click an order card to select it.
+  In MMO controls, select a fighter and use its displayed Art 1–3 binding. The picker supplies TP, score,
+  damage ratio and reactivation. The result includes each participant's damage and overkill.
+- Tutorials use the local game's scripted conditions. When a lesson calls for a specific character's Art, their
+  holder's action counts for party members on the same lesson and enemy.
+- Nearby players at the same story point can join a scene. For an NPC conversation, use the local Talk prompt.
+  The starter's dialogue choices and skip input are shared. Event Theater replays stay local. If the story moves the
+  leader to another map, **Follow** offers travel to a landmark on that map once you have visited it.
+- Nearby party members share the leader's clock and weather. Opening a menu out of combat pauses your own game
+  and keeps you out of new encounters until you resume.
+
+See the [controls guide](controls.md#mmo-controls) for mouse, keyboard and gamepad bindings.
+
+## Protocol and animation
 
 Protocol v1 uses little-endian fields. TCP frames start with a 32-bit length and an 8-bit message type. The relay
 provides a UDP session cookie over TCP. A player entering a map or joining a party receives the latest poses.
 The message definitions are in [runtime/mp.h](../runtime/mp.h).
+
+| Update | Delivery |
+|---|---|
+| Position, facing, clip phase and movement speed | Latest timestamped motion sample over UDP when available |
+| Field, roster or Interlink form changes and corrections over 8 metres | Full TCP pose establishing a new motion baseline |
+| First stop after moving | Final position over TCP |
+| Attacks, cancellations, hits, pickups, defeats, tutorials, story and Chain Attack decisions | Reliable TCP messages |
+
+Each client estimates its offset to the relay clock from the shortest of eight recent round trips. Position, facing
+and clip phase use the same presentation time. Stable delivery adds no intentional buffer. Jitter can add up to
+33 ms, and extrapolation also stops at 33 ms. A teleport or change of owner clears movement history.
+Small phase errors adjust playback speed. Large field corrections seek the track. XC3 evaluates bones and blending
+locally. In battle each accepted action carries its target and sequence number, including repeated Arts and
+cancellations. XC3 plays the hit markers. Chain Attacks and scripted scenes take control of their actors and camera.
+
+For the tests, see [building.md](building.md#checks). The networking design draws on
+[snapshot interpolation](https://gafferongames.com/post/snapshot_interpolation/),
+[clock filtering](https://www.rfc-editor.org/rfc/rfc5905.html#section-10) and
+[Photon's animation synchronization guide](https://doc.photonengine.com/fusion/v2/concepts-and-patterns/animation).
+
+### Automated two-game tests
+
+Use `XC3_MP_INVITE=<name>[,name...]` on the host and `XC3_MP_ACCEPT=1` on joiners to form a party.
+`XC3_MP_TRADE="<want> <give>..."`, `XC3_MP_HAS=<bits>`, `XC3_MP_FOLLOW=1` and `XC3_MP_WATCH=1` exercise
+trades, roster allocation, travel and spectator switching. For battle and story tests, use `XC3_MP_LURE=<frame>`,
+`XC3_MP_TOUGH=1`, `XC3_MP_AUTOPILOT=1`, `XC3_MP_LINK=<slot>`, `XC3_MP_CHAIN=<ticks>`,
+`XC3_MP_TUTORIAL=<id>` or `XC3_MP_EVENT=<name>`. `XC3_NAV_PATH=<file>` follows waypoints from
+`tools/nav_path.py`. `XC3_NAV_LOG=1` logs the player's position.

@@ -49,8 +49,7 @@ hactool reads `-k <prod.keys>`; MSYS2 shells set `HOME`, which hides its default
 
 ## Build
 
-From the repository root, in PowerShell. Every step that depends on the game version takes it as `<ver>`: `v143` for
-1.4.3 or `v121` for 1.2.1. The tools default to `v121` when `--version` is left out. Saves load on either version.
+Run these commands from the repository root in PowerShell. The build name for XC3 3.0.0 is `upd`.
 
 1. Python environments (once). `.venv` runs the lifter and the build; `.venv-py314` runs the extraction scripts, which
    need the stdlib `compression.zstd` of Python 3.14:
@@ -62,14 +61,12 @@ From the repository root, in PowerShell. Every step that depends on the game ver
    uv pip install --python .venv-py314/Scripts/python.exe -r tools/requirements-py314.txt
    ```
 
-2. Copy `config.example.toml` to `config.local.toml` and set the paths to your base game, the update and your console's
-   keys file. `config.local.toml` is ignored by git. The tools read the keys file themselves.
+2. Set `$base`, `$update` and `$keys` to the paths of your base game, 3.0.0 update and console keys file.
 
-3. Extract and verify. This writes `build\extracted\v0` (1.0.0) and `build\extracted\<ver>` for each update in
-   `updates`, identified by its hash; a hash mismatch stops the run:
+3. Extract the base ExeFS and updated ExeFS and RomFS. To include expansion content, append `--dlc` followed by the add-on NSP paths.
 
    ```powershell
-   .venv-py314\Scripts\python tools\extract.py
+   .venv-py314\Scripts\python tools\extract_xc3.py --base $base --update $update --keys $keys
    ```
 
 4. Shader translator (once; no game files). This publishes `build\xlate\xc3_xlate.exe`:
@@ -78,23 +75,21 @@ From the repository root, in PowerShell. Every step that depends on the game ver
    .venv\Scripts\python tools\build_xlate.py
    ```
 
-5. Lift the modules to C, write the RomFS half of the frame-rate patches, then compile and link `build\<ver>\xc3.exe`:
+5. Lift the modules to C and build `build\upd\xc3.exe`.
 
    ```powershell
-   .venv\Scripts\python recomp\gen.py --exefs build\extracted\<ver>\exefs --out generated\<ver> --patches recomp\patches-<ver>.txt
-   .venv-py314\Scripts\python tools\make_romfs_patches.py --version <ver>
-   .venv\Scripts\python tools\build_game.py --version <ver>
+   .venv\Scripts\python recomp\gen.py --exefs build\extracted\upd\exefs --out generated\upd --patches recomp\patches-upd.txt
+   .venv\Scripts\python tools\build_game.py --version upd
    ```
 
    Lifting takes about 15 s, a clean compile about 200 s on 24 threads; later builds recompile only what changed.
    `--patches` builds in the frame-rate, resolution and other patch sets, switchable at run time. The link copies
    `SDL3.dll`, `libiconv-2.dll` and `libopus-0.dll` next to the exe.
 
-6. Prepare the shaders (once per build folder and translator). It needs `refs\MacNativeGames` (`tools\fetch_refs.sh`)
-   for the shared shader list:
+6. Prepare the shaders once per build folder and translator.
 
    ```powershell
-   .venv-py314\Scripts\python tools\prepare_shaders.py build\<ver> --version <ver>
+   .venv-py314\Scripts\python tools\prepare_shaders.py build\upd
    ```
 
    Without this step the first launch compiles shaders and pipelines during play and stutters until the caches fill.
@@ -104,18 +99,18 @@ From the repository root, in PowerShell. Every step that depends on the game ver
    The AMD driver keeps its pipeline cache per exe path and holds a limited amount: preparing another build folder can
    evict this one's. `xc3.exe --warm-shaders` rebuilds it from the shader cache.
 
-7. Run. Keep the window in the foreground; an unfocused window stalls the game.
+7. Run the game.
 
    ```powershell
-   build\<ver>\xc3.exe
+   build\upd\xc3.exe
    ```
 
 Settings live in `xc3.ini` next to `xc3.exe` ([xc3.ini.example](../xc3.ini.example) lists them). Saves go to
-`build\profile` for `v121` and `build\profile-<ver>` for other versions (`build_game.py --profile` changes it).
+`build\profile-upd` (`build_game.py --profile` changes it).
 
 ### Portable folder
 
-`.venv\Scripts\python tools\package_build.py --version <ver>` writes `build\<ver>-portable`, which runs on another of
+`.venv\Scripts\python tools\package_build.py --version upd` writes `build\upd-portable`, which runs on another of
 your machines without MSYS2, Python or .NET. `romfs.bin` stays out unless you pass `--with-romfs`; otherwise put it in
 `romfs\` next to the exe or point `XC3_ROMFS` at its folder. Run `xc3.exe --prepare-shaders` once in the copied
 folder. The folder holds code and data derived from your game: for your own machines only.
@@ -144,8 +139,7 @@ Requirements:
 The steps are the Windows ones with POSIX paths: `.venv/bin/python` in place of `.venv\Scripts\python`, and `xc3` in
 place of `xc3.exe`. `build_game.py` takes clang, lld and Ninja from PATH (or the ones in `<dir>/bin` with
 `--toolchain <dir>`) and links against the system libraries, with `libstdc++` static and an `$ORIGIN` rpath;
-`build_hactool.py` builds `hactool` with make. `tools/prepare_shaders.py` reads the shader list from
-`refs/MacNativeGames` at `origin/HEAD`, which must be the pinned commit with its history (the list format changed later).
+`build_hactool.py` builds `hactool` with make.
 
 Memory: on Windows the GPU imports guest memory and `GetWriteWatch` tracks the CPU's writes to it. On Linux,
 re-protecting imported memory invalidates the driver's userptr buffer on every submit (about 1.3 ms per 16 MiB on
@@ -179,8 +173,15 @@ change passes these, all run with `.venv`:
 | `tests\excl_mt.py` | the exclusive monitor helpers under contention and ABA, on several threads | no |
 | `tests\jumptables_check.py` | `recomp/jumptables.py` against a Unicorn oracle; must report 0 disagreements, on 1.4.3 too | yes |
 
-`tests\mp_check.py` builds and runs `tests\mp_check.c` with clang, without game files: the multiplayer party rules,
-the wire format, the relay and the game's client over TCP and UDP loopback, and the MMO key mapping.
+The following runtime checks also run with `.venv`. Tests requiring game files read `build\extracted\upd\exefs\main`.
+
+| Test | Checks | Game files |
+|---|---|---|
+| `tests\mp_check.py` | Party rules, TCP/UDP loopback, wire format, motion timing and MMO bindings | no |
+| `tests\story_sync_check.py` | Chain Attacks, shared battles, animation handoff, tutorials and story callbacks | no |
+| `tests\accessory_scroll_check.py` | Accessory selection and list position after inventory or character changes | no |
+| `tests\frame_time_check.py` | Portrait and particle timing at fixed and variable frame rates | yes |
+| `tests\event_queue_check.py` | Native event and deferred entity queue bounds | yes |
 
 Runtime probes, each a mode of `xc3.exe` (the list is at the top of `runtime/main.c`): `--probe-kernel`,
 `--probe-vkexec`, `--probe-nvn-tex` and `--probe-shader` cover most runtime changes.

@@ -121,6 +121,39 @@ static Arh *arhs;
 static size_t narh;
 static size_t unreadable;
 
+void romfs_archive_entries(const char *const paths[], RomfsArchiveEntry entries[], size_t count) {
+    for (size_t i = 0; i < count; i++) entries[i] = (RomfsArchiveEntry){NULL, -1};
+    size_t missing = count;
+    for (int pack = 4; pack >= 0 && missing; pack--) {
+        char path[2400];
+        uint64_t size = 0;
+        uint8_t *data;
+        if (pack) {
+            int length = snprintf(path, sizeof path, "%s/../aoc/%d/bf3_dlc%02d.arh", rt_config()->romfs, pack, pack);
+            if (length < 0 || length >= (int)sizeof path) continue;
+            data = plat_file_read(path, &size);
+            path[length - 1] = 'd';
+        }
+        else {
+            data = romfs_read_original("bf3.arh", &size);
+        }
+        Arh archive = {0};
+        if (data && arh_open(&archive, data, size)) {
+            for (size_t i = 0; i < count; i++) {
+                if (entries[i].offset >= 0) continue;
+                int64_t index = arh_find(&archive, paths[i]);
+                if (index < 0) continue;
+                int64_t offset;
+                memcpy(&offset, data + archive.file_off + (size_t)index * 0x18, sizeof offset);
+                if (offset < 0 || (pack && !(entries[i].addon = plat_file_open(path)))) continue;
+                entries[i].offset = offset;
+                missing--;
+            }
+        }
+        free(data);
+    }
+}
+
 static void arh_add(const char *label, uint8_t *b, uint64_t n) {
     if (!b) {
         rt_log("mods: cannot read %s; its entries are left out of the count", label);
@@ -152,7 +185,8 @@ static int aoc_arh(const char *name, int kind, uint64_t size, void *ctx) {
     if (snprintf(path, sizeof path, "%s/%s", l->dir, name) >= (int)sizeof path) return 1;
     snprintf(label, sizeof label, "aoc%s:/%s", l->index, name);
     uint64_t sz = 0;
-    arh_add(label, plat_file_read(path, &sz), sz);
+    uint8_t *bytes = plat_file_read(path, &sz);
+    arh_add(label, bytes, sz);
     return 1;
 }
 
@@ -160,7 +194,8 @@ static int aoc_arh(const char *name, int kind, uint64_t size, void *ctx) {
 // (fs_host.c mount_aoc: <romfs>/../aoc/<index>).
 static void arh_load_all(void) {
     uint64_t n = 0;
-    arh_add("rom:/bf3.arh", romfs_read_original("bf3.arh", &n), n);
+    uint8_t *bytes = romfs_read_original("bf3.arh", &n);
+    arh_add("rom:/bf3.arh", bytes, n);
     for (int i = 1; i < AOC_MAX; i++) {
         char dir[2100], index[8];
         if (snprintf(dir, sizeof dir, "%s/../aoc/%d", rt_config()->romfs, i) >= (int)sizeof dir) break;

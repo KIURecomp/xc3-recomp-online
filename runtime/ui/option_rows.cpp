@@ -241,6 +241,55 @@ bool opt_button(const char *id, UiTextId label, UiTextId desc, const char *value
     return row(id, label, desc, v) == 2;   // A or a click; left and right do nothing
 }
 
+bool opt_input(const char *id, UiTextId label, UiTextId desc, char *buf, size_t cap, const char *hint, bool password) {
+    const char *disabled = g_disable_next ? menu_text(g_disable_note) : NULL;
+    g_disable_next = false;
+    ImGui::PushID(id);
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    float fs = ImGui::GetFontSize(), w = ImGui::GetContentRegionAvail().x, h = floorf(fs * 2.2f);
+    float r = 9 * g_scale, pad = 16 * g_scale;
+    float in_w = floorf(w * 0.48f), in_h = ImGui::GetFrameHeight();
+    float in_x = p.x + w - pad - in_w, in_y = p.y + floorf((h - in_h) * 0.5f);
+
+    ImDrawList *dl = ImGui::GetWindowDrawList();
+    ImGui::SetCursorScreenPos(ImVec2(in_x, in_y));
+    ImGui::SetNextItemWidth(in_w);
+    ImGuiInputTextFlags flags = (password ? ImGuiInputTextFlags_Password : 0) |
+                                (disabled ? ImGuiInputTextFlags_ReadOnly : 0);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, IM_COL32(8, 18, 28, 200));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, IM_COL32(16, 36, 52, 220));
+    ImGui::PushStyleColor(ImGuiCol_FrameBgActive, IM_COL32(20, 48, 68, 240));
+    bool changed = ImGui::InputTextWithHint("##in", hint ? hint : "", buf, cap, flags);
+    ImGui::PopStyleColor(3);
+
+    bool to_key = g_focus_key[0] && !strcmp(id, g_focus_key);
+    if (g_take_first || to_key) {
+        ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+        if (g_take_first) ImGui::SetScrollY(0);
+        else ImGui::ScrollToItem(ImGuiScrollFlags_KeepVisibleEdgeY);
+        g_take_first = false;
+        if (to_key) g_focus_key[0] = 0;
+    }
+    bool active = ImGui::IsItemActive(), foc = ImGui::IsItemFocused();
+    bool hov = ImGui::IsMouseHoveringRect(p, ImVec2(p.x + w, p.y + h));
+    if (foc || active) desc_set(g_focus, desc, id, NULL, disabled);
+    if (hov) desc_set(g_hover, desc, id, NULL, disabled);
+    if (!g_first.text[0]) desc_set(g_first, desc, id, NULL, disabled);
+
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov || foc || active ? IM_COL32(255, 255, 255, 16) : IM_COL32(0, 0, 0, 28), r);
+    dl->AddRect(p, ImVec2(p.x + w, p.y + h),
+                hov || foc || active ? (disabled ? IM_COL32(90, 220, 245, 120) : kAccent) : IM_COL32(255, 255, 255, 38), r, 0,
+                hov || foc || active ? 2.0f : 1.0f);
+    ImVec4 clip(p.x, p.y, in_x - fs * 0.5f, p.y + h);
+    float ty = p.y + floorf((h - fs) * 0.5f);
+    dl->AddText(ImGui::GetFont(), fs, ImVec2(p.x + pad, ty), disabled ? kGrey : IM_COL32(230, 242, 250, 255),
+                menu_text(label), NULL, 0, &clip);
+    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y));
+    ImGui::Dummy(ImVec2(w, h));
+    ImGui::PopID();
+    return changed && !disabled;
+}
+
 void opt_group(UiTextId title) {
     ImGui::Dummy(ImVec2(0, 6 * g_scale));
     ImGui::TextColored(ImVec4(0.35f, 0.86f, 0.96f, 1), "%s", menu_text(title));

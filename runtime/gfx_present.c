@@ -22,6 +22,8 @@
 #include "fs.h"
 #include "gfx.h"
 #include "gfx_wsys.h"
+#include "input.h"
+#include "mp.h"
 #include "nvn_api.h"
 #include "ui/menu.h"
 #include "vk.h"
@@ -52,6 +54,10 @@ void gfx_window_mark_dirty(void) { plat_xchg32(&g_dirty, 1); }
 // The window gained or lost the focus: the game hears it as nn::oe's focus state and a notification message.
 void gfx_window_focus_changed(int in) {
     plat_xchg32(&g_focused, in);
+    if (!in && (input_pad_number() > 0 || mp_game_in_party_battle() || input_mmo_autorun())) {
+        oe_set_focus(1);
+        return;
+    }
     oe_set_focus(in);                          // pinned to 1 by XC3_ASSUME_FOCUS inside
     oe_push_message(OE_MSG_FOCUS_STATE_CHANGED);
     plat_inc32(&g_focus_msgs);
@@ -238,6 +244,16 @@ uint64_t gfx_vsync_ticks(void) { return (uint64_t)plat_cas64(&g_ticks, 0, 0); }
 uint64_t gfx_vsync_time_ns(uint64_t tick) { return (uint64_t)g_vs_start_ns + tick * VSYNC_NS / VSYNC_HZ; }
 
 // ---- focus
+static PlatMutex g_pic_lock = PLAT_MUTEX_INIT;
+static int g_pic_rect[4];
+
+int gfx_present_picture_rect(int out[4]) {
+    plat_mutex_lock(&g_pic_lock);
+    memcpy(out, g_pic_rect, sizeof g_pic_rect);
+    plat_mutex_unlock(&g_pic_lock);
+    return out[2] > 0 && out[3] > 0;
+}
+
 int gfx_window_focused(void) { return g_focused; }
 unsigned gfx_window_focus_messages(void) { return (unsigned)g_focus_msgs; }
 
@@ -802,12 +818,18 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     if (cx + cw > w) cw = w - cx;
     if (cy + ch > h) ch = h - cy;
     window_settings_live();
+    int to[4];   // where the picture goes in the swapchain image: {x, y, w, h}
+    gfx_fit_rect(cw, ch, (int)g_sc_ext.width, (int)g_sc_ext.height, to);
+    plat_mutex_lock(&g_pic_lock);
+    memcpy(g_pic_rect, to, sizeof to);
+    plat_mutex_unlock(&g_pic_lock);
     // The menu overlay: laid out before recording (its first frame starts the ImGui back end and uploads the font)
     const char *menu_shot = NULL;
     // HDR: the overlay draws into an RGBA8 image of ours (present_hdr), not into the HDR10 swapchain image
     int hdr = general && src && vk_hdr_active();
     MenuTarget mt = {c->instance, c->phys, c->device, c->gfx_family, c->gfx_queue,
-                     hdr ? VK_FORMAT_R8G8B8A8_UNORM : g_sc_fmt, g_sc_ext.width, g_sc_ext.height, cw, ch, g_scaler};
+                     hdr ? VK_FORMAT_R8G8B8A8_UNORM : g_sc_fmt, g_sc_ext.width, g_sc_ext.height, cw, ch, g_scaler,
+                     to[0], to[1], to[2], to[3]};
     int overlay = g_sc_view[idx] &&
                   menu_overlay_frame(__atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED), &mt, &menu_shot);
     static char shot_now[600];
@@ -830,8 +852,6 @@ static void present_image(VkImage src, VkImageLayout layout, VkFormat fmt, int w
     sync_barrier(cb, dst, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_TRANSFER_BIT, 0,
                  VK_PIPELINE_STAGE_2_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT);
     const int rect[4] = {cx, cy, cw, ch};
-    int to[4];   // where the picture goes in the swapchain image: {x, y, w, h}
-    gfx_fit_rect(cw, ch, (int)g_sc_ext.width, (int)g_sc_ext.height, to);
     int fsr = 0, hl = 0;
     if (hdr && present_hdr(cb, slot, src, fmt, w, h, rect, to, overlay, dst, &fsr, &hl)) {
         overlay = 0;   // drawn into the HDR picture already

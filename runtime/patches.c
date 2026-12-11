@@ -5,9 +5,20 @@
 // generated without --patches) there are no sets and every site runs the original.
 //
 // The patch page is the first 4 KiB page after main's image, inside the module window memory.c reserved: replacement
-// code reaches it with one adrp, as MacNativeGames' data page after main (games/totk/runtime/game_patches.c). Its
-// layout belongs to the sets that use it (frame_rate.c: +0 the 30 Hz ratio, +4 the frame step in seconds, +8 the
-// step in 60 Hz ticks).
+// code reaches it with one adrp, as MacNativeGames' data page after main (games/totk/runtime/game_patches.c).
+// Offset map:
+//   0x000..0x00b  frame_rate.c: 30 Hz menu step ratio (f32), real-time step (f32), frame rate (i32)
+//   0x00c..0x00f  effects: elapsed 30 Hz frames from the simulation clock
+//   0x050..0x06b  resolution.c: resbuf sizes (+0x50), scene scale (+0x58), UI canvas (+0x60), UI fit inv (+0x68)
+//   0x070..0x07f  frame_rate.c: frame-step object ptr (+0x70), event-player ptr (+0x78)
+//   0x7a0..0x7ab  world.c: push_hook dir (12 B)
+//   0x7c0..0x7ef  mp_game.c / mp_sync.c: scratch args (+0x7c0, 32 B), entity out (+0x7e0, 16 B)
+//   0x7f8..0x7ff  world.c: world_state world pointer (+0x7f8, 8 B)
+//   0x800..0x97f  tour.c: Skip Travel request (+0x800, 0x180 B)
+//   0xed0, 0xed8, 0xef8  follower damage, Arts palette, Named Grave confirmation
+//   0xf00..0xf50  host hook addresses: world_tick (+0xf00), orbs (+0xf10), modfiles (+0xf20),
+//                 save begin/end (+0xf30/+0xf38), push (+0xf48), hit (+0xf50)
+//   0xfe0, 0xff0  ov_zstd.c: host zstd hooks (HOST_USING_DDICT, HOST_MULTIFRAME)
 // Probe modes never call rt_patches_init: every set stays off.
 #include "cfg.h"
 #include "platform/platform.h"

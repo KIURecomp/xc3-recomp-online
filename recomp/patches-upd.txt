@@ -39,6 +39,48 @@ site realtime main f3e8 1e201821 @page:x9 bd400521
 site realtime main f400 9449c645 @page:x8 bd400500
 site realtime main 12506c4 2a090108 32000108
 site realtime main 335674 f9403668 @page:x8 f9003d13 f9403668
+# Exact ratio_to_30 at app+0x21c (avoids integer-FPS rounding drift on VRR / 59.94 / 143.8 Hz displays).
+site realtime main f438 1e201840 @page:x9 bd400120
+# Fabricator/item pickup toast & queue timers (40/fps -> 40/30s) and DropBurst pre/post frame waits (15f/60f).
+site realtime main 95bbb8 5e21d800 1e27d000
+site realtime main 95c104 5e21d800 1e27d000
+site realtime main 95e930 5e21d800 1e27d000
+site realtime main 95f1f4 5e21d800 1e27d000
+site realtime main d13a94 528001e8 @page:x8 b9400908 53017d08
+site realtime main d1435c 52800788 @page:x8 b9400908 531f7908
+# Ether Channel extraction timers (BDAT_frames * 1/30) and hold-gauge increment scaled by ratio_to_30.
+site realtime main 494400 bd421500 52911128 72a7a108 1e270100
+site realtime main 49447c bd421500 52911128 72a7a108 1e270100
+site realtime main 49456c bd421500 52911128 72a7a108 1e270100
+site realtime main 494638 bd421500 52911128 72a7a108 1e270100
+site realtime main 78b3f4 1e212800 @page:x8 bd400102 1e220821 1e212800
+# Supply Drop look-trigger 30fps counter derived from GimmickManager elapsed seconds (+0x580).
+site realtime main 4bbe98 11000508 bd458260 1e27d001 1e210800 1e390008
+# World/Area map stick zoom & pan speeds scaled by ratio_to_30.
+site realtime main a56c94 1e270101 1e270101 @page:x8 bd400102 1e220821
+site realtime main a56d98 1e269000 1e269000 @page:x9 bd400122 1e220800
+site realtime main a56e00 1e369003 1e369003 @page:x9 bd400125 1e250863
+# Cloth/hair Verlet physics: enable XC3's built-in variable-dt integrator (1074d60), ratio_to_30 inertia scaling
+# (1071870), >120 fps preroll preservation (1e42c), and ratio_to_30 Verlet drag scaling (1074f00/1074f80) so hair
+# and outfits run at true 30 Hz speed on both the Main Menu preview and the field at any frame rate.
+site realtime main 1074d60 3940014a 5280000a
+site realtime main 1071870 3d400103 1e2703e3
+site realtime main 1e42c 3901e67f d503201f
+site realtime main 1074f00 1e3f385f @page:x17 bd400227 1e270bff 1e3f385f
+site realtime main 1074f80 1e283848 @page:x17 bd400227 1e270908 1e283848
+# Renderer sky/weather/lighting blend steps, end credits scroll, ETHS/EVNT cooldown, camera & UI/auto-save float timers.
+site realtime main ee0de0 bc68692b bc68692b @page:x8 bd400100 1e20096b
+site realtime main ee104c bd400100 bd400100 @page:x8 bd400101 1e210800
+site realtime main ee110c bd400100 bd400100 @page:x8 bd400101 1e210800
+site realtime main f1ef24 bd400101 bd400101 @page:x8 bd400102 1e220821
+site realtime main f2834c bd400101 bd400101 @page:x9 bd400123 1e230821
+site realtime main a9d4d4 1e212800 @page:x9 bd400122 1e220800 1e212800
+site realtime main 49eb60 1e2e1001 @page:x8 bd400101
+site realtime main 248cd4 1e3e1002 @page:x8 bd400102 1e214042
+site realtime main 254b58 1e3e1001 @page:x8 bd400101 1e214021
+site realtime main 847694 1e3e1001 @page:x8 bd400101 1e214021
+site realtime main a3098c 1e3e1001 @page:x8 bd400101 1e214021
+site realtime main d3edb4 1e2e1001 @page:x8 bd400101
 
 # menus (XC3_MENU_TIME, frame_rate.c): the interface's animation follows the time each frame is shown. Every layout
 # (menus, the HUD, their fades) advances each frame by its own speed (+0x290) times the layout manager's rate (+0x80 of
@@ -62,12 +104,160 @@ site menus main 102ace8 bd408101 bd408101 @page:x8 1e210800 bd400101
 site menus main 102e38c bd408101 bd408101 @page:x8 1e210800 bd400101
 site menus main 102e54c bd408101 bd408101 @page:x8 1e210800 bd400101
 site menus main 1032ad8 bd408102 bd408102 @page:x8 1e220800 bd400102
+# Class portraits in the selection grid and character overview have their own integer timers.
+# Count 16.16 console frames, advance after the configured delay + 1, and keep the fractional remainder.
+site menus main 6ff924 11000509 @page:x9 bd400120 1e18c009 0b090108 2a0803e9
+site menus main 6ff930 6b09011f 11000529 53103d29 6b090108
+site menus main 6ff938 aa1303e0 b9004268 aa1303e0
+site menus main 6ff998 b900427f d503201f
+site menus main 731284 11000509 @page:x9 bd400120 1e18c009 0b090108 2a0803e9
+site menus main 731290 6b09011f 11000529 53103d29 6b090108
+site menus main 731298 f9404a61 b9009a68 f9404a61
+site menus main 731300 b9009a7f d503201f
 
-# tour (XC3_TOUR, tour.c): the map-jump tour hooks the world tick (main+0xf3c0, once a frame on the main thread)
-# before it reads the vsync count; x0 is the tick's object and x0 to x18 are dead at the site (a bl follows).
-# Hook site from Lucky7 (games/xc3/patches.py, the L8 tour).
-set tour XC3_TOUR 0
-site tour main f3d0 aa0003f3 aa0003f3 @call:f00
+# tick (XC3_WORLD_TICK, world.c): the world tick (main+0xf3c0, once a frame on the main thread) calls world.c
+# world_tick with its object in x0 before it reads the vsync count, for the map-jump tour (tour.c) and multiplayer
+# (mp_game.c); x0 to x18 are dead at the site (a bl follows). Hook site from Lucky7 (games/xc3/patches.py, the L8 tour).
+set tick XC3_WORLD_TICK 1
+# Keep pending entity IDs for the next update when all 64 native event slots are occupied.
+# Mask cursor XOR end to zero when full so the native b.eq defers the ID. main+0xd69854 caps the other enqueue path.
+site tick main d6af94 eb08015f f947b66b d346fd6b d100056b ca08014c 8a8bfd8c f100019f
+# The deferred list holds 128 distinct IDs. The hook appends and increments only when an ID fits and is new.
+site tick main d6a894 b904a11a @call:de8
+site tick main d6a89c 91000508 d503201f
+site tick main f3d0 aa0003f3 aa0003f3 @call:f00
+# Share the controlled actor's native battle tutorial reports.
+site tick main 19f010 91002014 91002014 @call:de0
+# The current order's controller supplies its displayed TP and accepted hit damage.
+site tick main 1a4c70 f9400100 f9400100 @call:e78
+# The native chain dispatch and the fighter HUD's accepted Art response.
+site tick main 1a4d94 510006e8 510006e8 @call:e40
+site tick main 1b09f0 97ffff67 @call:e38
+site tick main 6af5e8 910023e0 910023e0 @call:e80
+site tick main 6af454 79c2d008 79c2d008 @call:e00
+# XC3 draws the order TP gauge and this Art's bonus counter before settling the score.
+site tick main 6aeed8 1e380015 1e380015 @call:e58
+site tick main 6aeeec b9413275 b9413275 @call:e58
+site tick main 6af10c b9413674 b9413674 @call:e50
+site tick main 1b0294 b9005808 b9005808 @call:e88
+# Keep native chain Art playback before resolving the order and its continuation.
+site tick main 1a73d4 9401bb7d @call:ea0
+# Resolve the order once. Apply the final ratio after all native hero bonuses.
+site tick main 1a7454 94001626 @call:e68
+site tick main 1a8908 aa1a03fb aa1a03fb @call:e60
+# Phase 110 rolls reactivation. Stay in 110 until the controller's fighter results are ready.
+site tick main 1a7034 94001b36 @call:e48
+site tick main 1a703c 52800df7 2a0003f7
+# The Ouroboros movie can close through its event or its missing-actor fallback.
+site tick main c0d0e4 97d64da6 @call:e30
+site tick main 1a66d8 94001f59 @call:e30
+site tick main 1a7a44 52801937 @call:e08
+# Replay the controller's eligibility, offered order and forced reactivation before the native HUD consumes them.
+site tick main 1ae51c 97ffedfb @call:e20
+site tick main 1ae574 97ffafd8 @call:e18
+site tick main 1ae58c 97ffafd2 @call:e18
+site tick main 1ae5a0 97ffed15 @call:e10
+site tick main 1ae800 97fffd43 @call:e48
+site tick main 1a4f10 bd403e60 bd403e60 @call:ea8
+site tick main 1a4f34 94001375 @call:eb0
+site tick main 1a9ffc bd4086a0 bd4086a0 @call:eb8
+# Use the acting player's order cards before the native count check can end the attack.
+site tick main 1a650c 94000c19 @call:e90
+site tick main 1a8178 940004fe @call:e90
+site tick main 1a503c 94000ef3 @call:e98
+# Announce a confirmed order at the start of its native card animation.
+site tick main 886f88 79012268 79012268 @call:e70
+# After active world systems update, x0 holds the leader's current transform (or null) and the epilogue restores LR.
+site tick main 44d080 a9424ff4 a9424ff4 @call:ec0
+# The same set calls world.c save_begin_hook and save_end_hook where the game writes the save from the game data
+# (main+0x2fe510): once its frame is set up, and before its only return, where the registers the call changes (x30)
+# are loaded again. For that long multiplayer swaps the player's own character builds back into the game data.
+site tick main 2fe530 aa0003f3 aa0003f3 @call:f30
+site tick main 2ff2f8 a94a4ff4 a94a4ff4 @call:f38
+# And world.c push_hook where the game pushes a character the way it is to walk (main+0xb018a0): the replaced
+# instruction (ldp w11, w10, [x1]) runs before @call:f48, so push_hook redirects x1 to a patch-page direction vector
+# and updates w11, w10 and v0 without mutating the caller's memory.
+site tick main b018b4 2940282b 2940282b @call:f48
+# And world.c hit_hook in place of the game's one call of the function that applies a hit (main+0x1d6398, called at
+# main+0x209064), so that multiplayer can drop the hits of characters other members hold.
+site tick main 209064 97ff34cd @call:f50
+# Non-holder progression hooks: swap local PcRecords back around battle kill reward calculation (main+0x1ed808),
+# AddExpCpAndClassUnlock (main+0x312b04), AddBonusExpSingle (main+0x3132c4), and AddBonusExpParty (main+0x3137ac).
+site tick main 1ed830 528a3d08 528a3d08 @call:f58
+site tick main 1ee330 a9474ff4 a9474ff4 @call:f60
+site tick main 312b34 aa0003f3 aa0003f3 @call:f58
+site tick main 3132a8 a9454ff4 a9454ff4 @call:f60
+site tick main 3132d4 aa0103f4 aa0103f4 @call:f58
+site tick main 31333c a9424ff4 a9424ff4 @call:f60
+site tick main 3137c8 aa0003f3 aa0003f3 @call:f58
+site tick main 313884 a9444ff4 a9444ff4 @call:f60
+# Hero slot 6 lock (IsHeroSwapLocked, main+0x310c00): lock UI Hero swap for party members who do not hold slot 6.
+site tick main 310c18 53020900 53020900 @call:f68
+# Enemy authority queues the rolled table. The burst publishes each resolved native orb before spawning it.
+site tick main 1c6914 94011c4b @call:df0
+site tick main be93c8 97ffbaa5 @call:df8
+# Item, gold, direct info and Ether Cylinder pickups.
+site tick main b22304 97df27ad @call:f70
+site tick main b23180 97df5d62 @call:f78
+site tick main b24304 97df5901 @call:f78
+site tick main bd7f94 97dc5089 @call:f80
+site tick main 78b5fc 97ed82ef @call:f88
+site tick main 78b5c8 97f9fbdd @call:f90
+site tick main 209518 94273c4a @call:f98
+# BattleActor::decideAction call site (main+0x1bcba8 -> 0x1bcfdc): drive remote-held party members' exact arts.
+site tick main 1bcba8 9400010d @call:fa0
+# A mirrored Interlink keeps its owner's voluntary release decision. Forced breaks bypass this check.
+site tick main 22d3ec 39439108 39439108 @call:dd0
+# BattleActor clears or commits its current Auto-Attack or Art. All three sites have saved LR.
+site tick main 1c950c 91061677 91061677 @call:dd8
+site tick main 1c9d9c b9401aa8 b9401aa8 @call:dd8
+site tick main 1cb754 b9424308 b9424308 @call:dd8
+# MenuListBase::update (main+0x72b750): hover/click/scroll XC3's native menu/dialog/tab/grid classes with mouse.
+site tick main 72b760 aa0003f3 aa0003f3 @call:fa8
+# Reopening an accessory slot refreshes its existing inventory. Keep the row and scroll offset while its index is valid.
+# Start at the top when the character changes. Category changes and sorting reset the native list separately.
+site tick main 862660 f94f7e60 f94f7e60 2902fc1f
+# The unsigned index comparison also rejects the initial -1.
+site tick main 8647d0 2a1f03e1 29428801 b9402008 cb080028 8a88fc21
+site tick main 8647d4 2a1f03e2 8a88fc42
+# MapCameraController::update (main+0x60e760 -> 0x60d9e8): click-drag pan, wheel zoom, and icon clicks on Map/Affinity Chart.
+site tick main 60e7f4 97fffc7d @call:fb8
+# MenuCommonSortController::update (main+0x714a64): click Sort button & dropdown across all 13 Sort menus.
+site tick main 714a98 aa0003f3 aa0003f3 @call:fc0
+# MenuKeyGuide::update (main+0x7efc94): clickable and holdable footer button prompts across all XC3 screens.
+site tick main 7efca4 aa0003f4 aa0003f4 @call:fc8
+# Both battle palettes pass their widget in x0 and the update context in x19. Read the visible art sprites before updating.
+site tick main 87750c aa1303e1 aa1303e1 @call:ed8
+site tick main 90b1b4 aa1303e1 aa1303e1 @call:ed8
+# The Chain Attack HUD in x20 has updated both its field gauge and its three art rows.
+site tick main 885ae0 aa1403e0 aa1403e0 @call:ec8
+# Direct uncapped 1:1 mouse camera input right after Cam1::handleInput (field/battle) and Cam2::handleInput (ship).
+site tick main 24b154 94000642 @call:fd0
+site tick main 253e5c 9400032e @call:fd8
+# Masha Wave 3 crafted accessory lookup (ItemBox::findCrafted, main+0x2ec8d0) for remote peer builds.
+site tick main 2e6c94 9400170f @call:ee0
+site tick main 2e7894 9400140f @call:ee0
+site tick main 30d840 97ff7c24 @call:ee0
+site tick main 30dc28 97ff7b2a @call:ee0
+# BattleStatusHolder onStatusAdded (main+0x1c5514): forward peer buff refreshes so Activity/Healing Amulet triggers cleanly.
+site tick main 1fa918 97ff2aff @call:ee8
+site tick main 1fbad0 97ff2691 @call:ee8
+site tick main 200f40 97ff1175 @call:ee8
+site tick main 201810 97ff0f41 @call:ee8
+# HitManager::addAggro (main+0x20d9b8): forward local peer aggro deltas (Eff 77/78/89/190/275) to enemy owner.
+site tick main 1bbcf8 94014730 @call:ef0
+site tick main 1bbd24 94014725 @call:ef0
+site tick main 1dea08 9400bbec @call:ef0
+site tick main 1f1510 9400712a @call:ef0
+site tick main 1f167c 940070cf @call:ef0
+site tick main 200a40 940033de @call:ef0
+# The Named Grave confirmation has accepted Retry and applied its chosen level.
+site tick main 4c9e78 97ff8b86 @call:ef8
+# A replicated motion can leave a native action without pushing its speed override. Pop four bytes only when begin - end is negative.
+site tick main b8c224 d1001108 f9403289 cb080129 d37ffd29 cb090908
+site tick main b8c32c d1001108 f94032c9 cb080129 d37ffd29 cb090908
+# The hit result already holds full damage. Limit only the HP subtraction on a follower until the owner confirms defeat.
+site tick main 1d69cc 2a1903e1 2a1903e1 @call:ed0
 
 # canvas (XC3_UI_CANVAS, resolution.c): the interface's canvas. The layout manager's setup (main+0x10383e0, the object
 # at *main+0x1b65fc0 +0x48) makes its canvas (+0x7a0 width, +0x7ac height) the frame size it is given, at most the
@@ -123,3 +313,29 @@ site orbs main 494990 91000508 cb480d08 91000508
 # for a media with no archive, and the game reads the mod's file from rom: with its own size.
 set modfiles XC3_MOD_ARCHIVE 1
 site modfiles main 1258408 d37df129 d37df129 @call:f20
+
+# soundbone (XC3_SOUND_BONE_FIX, world.c): fixes SoundComponent::registerBoneSound (main+0xbbf40c). That function
+# branches past matching bone entries when strcmp returns 0 (cbz w0 at main+0xbbf4f0), so every bone-attached SE
+# allocates a fresh 0x840-byte slot instead of reusing the bone's slot, and neither the 64-entry outer array
+# (+0x6a0..+0x216a0, count at +0x216a0) nor each entry's 64 sub-slots (+0x30..+0x830, count at +0x830) is bounds-checked.
+# On the 65th concurrent bone SE, entry[64].sub[0] overwrites +0x216d0 (unordered_map node allocator id) with an
+# AkGameObjectID and crashes immediately in main+0xbc1fd0 -> main+0x128aa40. All 7 callers redirect to sound_bone_add_hook.
+set soundbone XC3_SOUND_BONE_FIX 1
+site soundbone main bbf1c8 94000091 @call:fb0
+site soundbone main bbf80c 97ffff00 @call:fb0
+site soundbone main bbfce0 97fffdcb @call:fb0
+site soundbone main bc0d70 97fff9a7 @call:fb0
+site soundbone main bc1234 97fff876 @call:fb0
+site soundbone main bc1468 97fff7e9 @call:fb0
+site soundbone main bc17bc 97fff714 @call:fb0
+
+# Keep the game's simulation step (app+0x21c, in 30 Hz frames) at page+0xc for the effect renderer.
+# It passes two 60 Hz frames per update, or zero while paused. Scale once before per-effect speed (main+0x11322d4).
+set effects XC3_EFFECT_TIME 1
+site effects main f440 bd021e60 bd021e60 @page:x9 bd000d20
+site effects main 2b7a4 1e202808 1e202808 @page:x8 bd400d00 1e200908
+
+# Missing costume cells return an empty string at main+0xd12f4c. Use the native class/character fallback
+# at main+0xcf8768 for empty and null names.
+set costume XC3_COSTUME_FIX 1
+site costume main cf89f8 aa0003f3 aa0003f3 @call:f40

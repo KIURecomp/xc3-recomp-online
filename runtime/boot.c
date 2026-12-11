@@ -14,6 +14,7 @@
 #include "gfx.h"
 #include "nvn_api.h"
 #include "vk.h"
+#include "world.h"
 #include "platform/platform.h"
 
 #define SYM_INIT_START "_ZN2nn4init5StartEmmPFvvES2_S2_"
@@ -365,7 +366,9 @@ void rt_boot(void) {
     ldr_load(rt_config()->exefs);
     rt_patches_init();
     frame_step_init();
+    world_init();
     tour_init();
+    mp_game_init();
     ether_orbs_init();
     mod_archive_boot();
     res_init();

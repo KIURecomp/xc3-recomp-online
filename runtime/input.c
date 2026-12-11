@@ -21,8 +21,11 @@
 #include "input_map.h"
 #include "input_mmo.h"
 #include "input_wsys.h"
+#include "mp.h"
+#include "mp_game.h"
 #include "nvn_api.h"
 #include "ui/menu.h"
+#include "ui_mouse.h"
 #include "vk.h"
 #include "platform/platform.h"
 
@@ -40,6 +43,7 @@ static SDL_Gamepad *pad;
 static uint64_t next_scan;
 static int pad_rumble;               // the open gamepad has rumble motors
 static volatile int32_t pad_labels[4];  // ... and the labels of its south, east, west, north buttons (PAD_LABEL_*), any thread
+static _Atomic int pad_family;
 static int pad_east_a;               // ... and labels its east face button A (logged)
 static int pad_layout = -1;          // PAD_LAYOUT_* in effect for the open gamepad, -1 to pick again; live (cfg_version)
 static unsigned pad_layout_seen;
@@ -121,13 +125,45 @@ static void script_load(void) {
     rt_log("input: script %s, %d events", path, script_n);
 }
 
-// The map-jump tour's input (tour.c): buttons ored in and the right stick's x while it is not 0.
+// The map-jump tour's input (tour.c), nav waypoint steerer (mp_game.c), and native UI mouse click pulse (ui_mouse.c).
 static uint64_t tour_buttons;
-static int32_t tour_rx;
+static int32_t tour_rx, tour_lx, tour_ly;
+static PlatMutex ui_pulse_lock = PLAT_MUTEX_INIT;
+static uint64_t ui_pulse_btn;
+static uint64_t ui_pulse_until_ns[64];
+static uint64_t ui_hold_btn;
+static volatile int32_t last_was_pad;
+
+void input_ui_pulse(uint64_t buttons, int frames) {
+    if (!buttons || frames <= 0) return;
+    // Hold for frames * 35 ms (at least 1 full 30 Hz XC3 menu tick regardless of 120-240 FPS host polling rate).
+    uint64_t until = plat_now_ns() + (uint64_t)frames * 35000000ull;
+    plat_mutex_lock(&ui_pulse_lock);
+    ui_pulse_btn |= buttons;
+    for (; buttons; buttons &= buttons - 1) {
+        int button = __builtin_ctzll(buttons);
+        if (until > ui_pulse_until_ns[button]) ui_pulse_until_ns[button] = until;
+    }
+    plat_mutex_unlock(&ui_pulse_lock);
+}
+
+void input_ui_hold(uint64_t buttons) {
+    plat_mutex_lock(&ui_pulse_lock);
+    ui_hold_btn = buttons;
+    plat_mutex_unlock(&ui_pulse_lock);
+}
+
+int input_last_was_pad(void) { return __atomic_load_n(&last_was_pad, __ATOMIC_RELAXED) != 0; }
+void input_mouse_activity(void) { __atomic_store_n(&last_was_pad, 0, __ATOMIC_RELAXED); }
 
 void input_tour(uint64_t buttons, int32_t rx) {
     __atomic_store_n(&tour_buttons, buttons, __ATOMIC_RELAXED);
     __atomic_store_n(&tour_rx, rx, __ATOMIC_RELAXED);
+}
+
+void input_tour_stick(int32_t lx, int32_t ly) {
+    __atomic_store_n(&tour_lx, lx, __ATOMIC_RELAXED);
+    __atomic_store_n(&tour_ly, ly, __ATOMIC_RELAXED);
 }
 
 static void script_apply(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
@@ -240,8 +276,8 @@ static void rec_apply(uint64_t b, const int32_t sl[2], const int32_t sr[2]) {
     if (wrote) fflush(rec);
 }
 
-static float mouse_sens = -1;              // XC3_MOUSE_SENS, 0 = mouse camera off; live (cfg_version)
-static unsigned mouse_sens_seen;
+static _Thread_local float mouse_sens = -1;
+static _Thread_local unsigned mouse_sens_seen;
 
 static float mouse_sens_get(void) {
     unsigned ver = cfg_version();
@@ -253,18 +289,75 @@ static float mouse_sens_get(void) {
 }
 
 
+static uint64_t cam_direct_frame;   // last gfx frame where Cam1/Cam2 consumed raw mouse deltas directly
+static PlatMutex mmo_ev_lock = PLAT_MUTEX_INIT;
+static float cam_zoom_accum, cam_height_accum;
+static _Atomic float camera_heading;
+static int mmo_sc_pending, mmo_party_slot_pending = -1, mmo_party_cycle_pending;
+static int mmo_page_pending, mmo_acc2_pending, mmo_lr_pending;
+
+void input_mouse_cam_take(int32_t *dx, int32_t *dy, float *sens_out) {
+    uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    __atomic_store_n(&cam_direct_frame, fr ? fr : 1, __ATOMIC_RELAXED);
+    if (!ikb_captured() || menu_is_open()) {
+        *dx = *dy = 0;
+        if (sens_out) *sens_out = 0.0f;
+        return;
+    }
+    ikb_mouse_take(dx, dy);
+    if (sens_out) *sens_out = mouse_sens_get();
+}
+
+void input_cam_wheel_take(float *zoom_out, float *height_out) {
+    plat_mutex_lock(&mmo_ev_lock);
+    if (zoom_out) *zoom_out = cam_zoom_accum;
+    if (height_out) *height_out = cam_height_accum;
+    cam_zoom_accum = cam_height_accum = 0.0f;
+    plat_mutex_unlock(&mmo_ev_lock);
+}
+
+void input_camera_heading(float heading) {
+    camera_heading = heading;
+}
+
+void input_mmo_world_actions(int *shortcut_row_out, int *party_slot_out, int *party_cycle_out) {
+    plat_mutex_lock(&mmo_ev_lock);
+    if (shortcut_row_out) *shortcut_row_out = mmo_sc_pending;
+    if (party_slot_out) *party_slot_out = mmo_party_slot_pending;
+    if (party_cycle_out) *party_cycle_out = mmo_party_cycle_pending;
+    mmo_sc_pending = 0;
+    mmo_party_slot_pending = -1;
+    mmo_party_cycle_pending = 0;
+    plat_mutex_unlock(&mmo_ev_lock);
+}
+
+void input_mmo_ui_actions(int *page_dir_out, int *accept2_out, int *menu_lr_out) {
+    plat_mutex_lock(&mmo_ev_lock);
+    if (page_dir_out) *page_dir_out = mmo_page_pending;
+    if (accept2_out) *accept2_out = mmo_acc2_pending;
+    if (menu_lr_out) *menu_lr_out = mmo_lr_pending;
+    mmo_page_pending = 0;
+    mmo_acc2_pending = 0;
+    mmo_lr_pending = 0;
+    plat_mutex_unlock(&mmo_ev_lock);
+}
+
 // The mouse camera as a right-stick sample, held for the whole presented frame. Under `lock`.
 static void mouse_camera(int32_t out[2]) {
     static uint64_t frame = ~0ull, t0;
     static int32_t held[2];
     uint64_t now = plat_now_ns();
+    uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
+    uint64_t dfr = __atomic_load_n(&cam_direct_frame, __ATOMIC_RELAXED);
     int32_t dx, dy;
     if (!ikb_captured()) {
         ikb_mouse_take(&dx, &dy);
         held[0] = held[1] = 0;
         frame = ~0ull;
+    } else if (dfr && dfr + 4 >= fr) {
+        // Direct Cam1/Cam2 hook is consuming raw mouse deltas uncapped; keep right-stick at 0.
+        held[0] = held[1] = 0;
     } else {
-        uint64_t fr = __atomic_load_n(&gfx_counters.frames, __ATOMIC_RELAXED);
         double age = frame == ~0ull ? 0 : (double)(now - t0) / 1e9;
         if (fr != frame) {
             double dt = age < 0.004 ? 0.004 : age > 0.1 ? 0.1 : age;
@@ -305,6 +398,7 @@ static void scan_pads(void) {
     if (pad) {
         SDL_CloseGamepad(pad); pad = NULL; sensor_pad = 0; sensor_ok = 0;
         plat_xchg32(&pad_layout_shown, -1);
+        pad_family = PAD_FAMILY_GENERIC;
         for (int i = 0; i < 4; i++) plat_xchg32(&pad_labels[i], PAD_LABEL_NONE);
         rt_log("input: gamepad disconnected");
     }
@@ -323,6 +417,14 @@ static void scan_pads(void) {
     }
     pad_rumble = SDL_GetBooleanProperty(SDL_GetGamepadProperties(pad), SDL_PROP_GAMEPAD_CAP_RUMBLE_BOOLEAN, false);
     pad_east_a = SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_EAST) == SDL_GAMEPAD_BUTTON_LABEL_A;
+    SDL_GamepadType type = SDL_GetGamepadType(pad);
+    if (type >= SDL_GAMEPAD_TYPE_PS3 && type <= SDL_GAMEPAD_TYPE_PS5) pad_family = PAD_FAMILY_PLAYSTATION;
+    else if (type >= SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO && type <= SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR) pad_family = PAD_FAMILY_NINTENDO;
+    else if (type == SDL_GAMEPAD_TYPE_XBOX360 || type == SDL_GAMEPAD_TYPE_XBOXONE) pad_family = PAD_FAMILY_XBOX;
+#if SDL_VERSION_ATLEAST(3, 4, 0)
+    else if (type == SDL_GAMEPAD_TYPE_STEAM) pad_family = PAD_FAMILY_STEAM;
+#endif
+    else pad_family = PAD_FAMILY_GENERIC;
     for (int i = 0; i < 4; i++) {
         SDL_GamepadButtonLabel lb = SDL_GetGamepadButtonLabel(pad, pad_sdl[PAD_SOUTH + i]);
         plat_xchg32(&pad_labels[i], lb == SDL_GAMEPAD_BUTTON_LABEL_A          ? PAD_LABEL_A
@@ -369,10 +471,10 @@ static void binds_refresh(void) {
     char now[sizeof binds_applied];
     now[0] = 0;
     size_t len = 0;
-    for (int a = 0; a < ACTION_COUNT + B_SL_LEFT; a++) {   // the bind_ lines, then the mmo_bind_ ones (buttons only)
-        char var[40];
+    for (int a = 0; a < ACTION_COUNT + MMO_ACTION_COUNT; a++) {   // the bind_ lines, then the mmo_bind_ ones
+        char var[48];
         if (a < ACTION_COUNT) snprintf(var, sizeof var, "XC3_BIND_%s", input_action_name(a));
-        else snprintf(var, sizeof var, "XC3_MMO_BIND_%s", input_action_name(a - ACTION_COUNT));
+        else snprintf(var, sizeof var, "XC3_MMO_BIND_%s", input_mmo_action_name(a - ACTION_COUNT));
         const char *s = cfg_get(var);
         if (len < sizeof now) {
             int w = snprintf(now + len, sizeof now - len, "%s\n", s ? s : "");
@@ -464,8 +566,8 @@ static int pad_read(uint64_t *b, int32_t sl[2], int32_t sr[2]) {
 static volatile int32_t g_block;
 static volatile int32_t g_menu;
 
-static int kbm_mmo;
-static unsigned kbm_ver = ~0u;
+static _Thread_local int kbm_mmo;
+static _Thread_local unsigned kbm_ver = ~0u;
 
 static int kbm_is_mmo(void) {
     unsigned v = cfg_version();
@@ -476,56 +578,135 @@ static int kbm_is_mmo(void) {
     return kbm_mmo;
 }
 
+int input_mmo_active(void) { return kbm_is_mmo(); }
+
+static int mmo_shift;
+static int mmo_autorun;
+
+int input_mmo_autorun(void) { return __atomic_load_n(&mmo_autorun, __ATOMIC_RELAXED); }
+
+int input_fusion_modifier(void) {
+    if (kbm_is_mmo() && !input_last_was_pad()) return __atomic_load_n(&mmo_shift, __ATOMIC_RELAXED);
+    return (input_held() & (1ull << B_ZR)) != 0;
+}
+
 static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     uint64_t b = 0;
+    int shift = 0;
     int32_t sl[2] = {0, 0}, sr[2] = {0, 0};
     plat_mutex_lock(&lock);
     if (!state) start();
     if (state > 0) {
         binds_refresh();
-        if (state == 1) pad_read(&b, sl, sr);
+        if (state == 1) {
+            uint64_t pb = 0;
+            int32_t psl[2] = {0, 0}, psr[2] = {0, 0};
+            if (pad_read(&pb, psl, psr)) {
+                b |= pb;
+                sl[0] = psl[0], sl[1] = psl[1], sr[0] = psr[0], sr[1] = psr[1];
+                if (pb || psl[0] || psl[1] || psr[0] || psr[1]) __atomic_store_n(&last_was_pad, 1, __ATOMIC_RELAXED);
+            }
+        }
         static MmoState mmo;
-        static int was_mouse_ok;
-        static uint8_t mouse_ignore[KEY_COUNT];
+        static int zoom_frames, zoom_dir;
+        static float wheel_remainder;
         int fg = ikb_foreground();
         int m_st = plat_cas32(&g_menu, 0, 0), b_st = plat_cas32(&g_block, 0, 0);
         int ui_open = m_st == 1 || b_st == 1;
         int is_mmo = kbm_is_mmo();
-        if (!is_mmo || !fg || m_st || b_st) mmo.autorun = mmo.toggle_held = 0;
-        if (!fg) was_mouse_ok = 0;
-        if (fg) {
+        if (!is_mmo || m_st || b_st) memset(&mmo, 0, sizeof mmo);
+        if (!fg || ui_open) zoom_frames = 0;
+        if (fg || mmo.autorun) {
             uint8_t down[KEY_COUNT] = {0};
-            // Mouse buttons count while captured, or in MMO mode with mouse_sens == 0 while foreground. A button
-            // already held when mouse input became active (focus click) is ignored until released.
-            int cap = ikb_captured();
-            int mouse_ok = cap || (is_mmo && mouse_sens_get() <= 0);
-            for (int k = 1; k < KEY_COUNT; k++) {
-                down[k] = ikb_down(k);
-                if (k < KEY_MOUSE_L || k > KEY_MOUSE_X2) continue;
-                if (mouse_ok && !was_mouse_ok) mouse_ignore[k] = down[k];
-                if (!down[k]) mouse_ignore[k] = 0;
-                if (!mouse_ok || mouse_ignore[k]) down[k] = 0;
+            int menu_context = ui_mouse_menu_open();
+            int wmask = fg && menu_context != MMO_CHAIN_ARTS ? ikb_world_mouse_mask() : 0;
+            int any_kb = 0;
+            for (int k = 1; fg && k < KEY_COUNT; k++) {
+                if (k == KEY_MOUSE_L) down[k] = (uint8_t)((wmask & 1) != 0);
+                else if (k == KEY_MOUSE_R) down[k] = (uint8_t)((wmask & 2) != 0);
+                else {
+                    down[k] = ikb_down(k);
+                    if (down[k]) any_kb = 1;
+                }
             }
-            was_mouse_ok = mouse_ok;
-            int32_t k[2], kl[2] = {0, 0}, kr[2] = {0, 0};
-            mouse_camera(k);
-            if (is_mmo) {   // input_mmo.h: skip while menu/swkbd open so autorun never locks menu close
-                if (!ui_open) b |= input_mmo(&mmo, down, k, kl, kr);
+            if (any_kb || wmask) __atomic_store_n(&last_was_pad, 0, __ATOMIC_RELAXED);
+            shift = is_mmo && !ui_open && (down[KEY_LSHIFT] || down[KEY_RSHIFT]) && !down[KEY_LCTRL] && !down[KEY_RCTRL] && !down[KEY_LALT];
+            int32_t k[2] = {0}, kl[2] = {0, 0}, kr[2] = {0, 0};
+            if (fg) mouse_camera(k);
+            if (is_mmo) {
+                if (!ui_open) {
+                    MmoEvents mev = {0};
+                    mmo.camera_heading = camera_heading;
+                    if (sl[0] || sl[1]) mmo.autorun = 0;
+                    b |= input_mmo(&mmo, down, k, menu_context, ui_mouse_map_open(),
+                                   mp_in_battle_now(0), kl, kr, &mev);
+                    if (mev.shortcut_row || mev.party_slot >= 0 || mev.page_dir || mev.menu_accept2 || mev.menu_lr) {
+                        plat_mutex_lock(&mmo_ev_lock);
+                        if (mev.shortcut_row) mmo_sc_pending = mev.shortcut_row;
+                        if (mev.party_slot >= 0) mmo_party_slot_pending = mev.party_slot;
+                        if (mev.page_dir) mmo_page_pending += mev.page_dir;
+                        if (mev.menu_accept2) mmo_acc2_pending = 1;
+                        if (mev.menu_lr) mmo_lr_pending = mev.menu_lr;
+                        plat_mutex_unlock(&mmo_ev_lock);
+                    }
+                }
             } else {
                 b |= input_map_buttons(down);
                 input_map_stick(down, 0, kl);
                 input_map_stick(down, 1, kr);
                 pick(&kr[0], &kr[1], k[0], k[1]);
             }
+            float wh = fg ? ikb_wheel_take() : 0;
+            if (ui_open || (is_mmo && !down[KEY_LALT])) wheel_remainder = 0;
+            else {
+                wheel_remainder += wh;
+                wh = truncf(wheel_remainder);
+                wheel_remainder -= wh;
+            }
+            if (wh && !ui_open) {
+                if (is_mmo) {
+                    plat_mutex_lock(&mmo_ev_lock);
+                    if (down[KEY_LALT]) {
+                        mmo_party_cycle_pending -= (int)wh;
+                    } else if (down[KEY_LSHIFT] || down[KEY_RSHIFT]) {
+                        cam_height_accum += wh;
+                    } else {
+                        cam_zoom_accum += wh;
+                    }
+                    plat_mutex_unlock(&mmo_ev_lock);
+                } else {
+                    zoom_dir = wh > 0 ? 1 : -1;
+                    zoom_frames = 6;
+                }
+            }
+            if (!is_mmo && zoom_frames > 0 && !ui_open) {
+                zoom_frames--;
+                b |= 1ull << B_ZL;
+                kr[1] = zoom_dir * STICK_MAX;
+            }
             pick(&sl[0], &sl[1], kl[0], kl[1]);
             pick(&sr[0], &sr[1], kr[0], kr[1]);
         }
+        __atomic_store_n(&mmo_autorun, mmo.autorun, __ATOMIC_RELAXED);
     }
     script_apply(&b, sl, sr);
     uint64_t tb = __atomic_load_n(&tour_buttons, __ATOMIC_RELAXED);
     int32_t trx = __atomic_load_n(&tour_rx, __ATOMIC_RELAXED);
+    int32_t tlx = __atomic_load_n(&tour_lx, __ATOMIC_RELAXED), tly = __atomic_load_n(&tour_ly, __ATOMIC_RELAXED);
     b |= tb;
     if (trx) sr[0] = trx;
+    if (tlx || tly) sl[0] = tlx, sl[1] = tly;
+    plat_mutex_lock(&ui_pulse_lock);
+    if (ui_pulse_btn) {
+        uint64_t now = plat_now_ns();
+        for (uint64_t pending = ui_pulse_btn; pending; pending &= pending - 1) {
+            int button = __builtin_ctzll(pending);
+            if (now >= ui_pulse_until_ns[button]) ui_pulse_btn &= ~(1ull << button);
+        }
+        b |= ui_pulse_btn;
+    }
+    b |= ui_hold_btn;
+    plat_mutex_unlock(&ui_pulse_lock);
     rec_apply(b, sl, sr);
     // Minus and Plus held together (gamepad or keys) open or close the menu and never reach the game
     static int combo_held;
@@ -533,7 +714,10 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     int toggle = input_menu_gate(&combo_held, menu_is_open(), &b, st);
     static int overlay_held;   // L3+R3 step the performance overlay (F10)
     int overlay = input_overlay_gate(&overlay_held, &b);
+    // Block combat pause menu (Minus) during a party battle, after the Minus+Plus menu combo has been checked.
+    if (mp_game_in_party_battle()) b &= ~(1ull << B_MINUS);
     sl[0] = st[0], sl[1] = st[1], sr[0] = st[2], sr[1] = st[3];
+    __atomic_store_n(&mmo_shift, shift, __ATOMIC_RELAXED);
     plat_mutex_unlock(&lock);
     if (toggle) menu_toggle();
     if (overlay) menu_perf_cycle();
@@ -547,7 +731,21 @@ int input_cursor_allowed(void) {
     return g_block != 1 && g_menu != 1 && mouse_sens_get() > 0 && !(in && !strcmp(in, "none"));
 }
 
+// Multiplayer (mp_game.c): bit 63 is take_on, low bits are take_buttons, updated atomically in one word.
+#define TAKE_ON_BIT (1ull << 63)
+static uint64_t take_word, held, guest_held;
+
+uint64_t input_held(void) { return __atomic_load_n(&held, __ATOMIC_RELAXED); }
+
+uint64_t input_guest_held(void) { return __atomic_load_n(&guest_held, __ATOMIC_RELAXED); }
+
+void input_take(int on, uint64_t buttons) {
+    uint64_t w = on ? (TAKE_ON_BIT | (buttons & ~TAKE_ON_BIT)) : 0;
+    __atomic_store_n(&take_word, w, __ATOMIC_RELEASE);
+}
+
 void input_block(int on) {
+    if (on) input_ui_hold(0);
     plat_xchg32(&g_block, on ? 1 : 2);
     ikb_cursor_update();
 }
@@ -555,6 +753,7 @@ void input_block(int on) {
 // The in-game menu (ui/menu.cpp) blocks the game's input the same way: g_menu 0 closed, 1 open, 2 closed, waiting for
 // the release. The cursor is released while it is open, for the menu's mouse.
 void input_menu(int open) {
+    if (open) input_ui_hold(0);
     plat_xchg32(&g_menu, open ? 1 : 2);
     if (!open) ikb_menu_closed();   // the capture before Esc comes back
     ikb_cursor_update();
@@ -568,7 +767,17 @@ static int blocked(volatile int32_t *flag, uint64_t buttons) {
 
 void input_poll(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
     poll_merged(buttons, lx, ly, rx, ry);
-    if (blocked(&g_block, *buttons) || blocked(&g_menu, *buttons)) *buttons = 0, *lx = *ly = *rx = *ry = 0;
+    int text = blocked(&g_block, *buttons), menu = blocked(&g_menu, *buttons);
+    uint64_t tw = __atomic_load_n(&take_word, __ATOMIC_ACQUIRE);
+    int taken = (tw & TAKE_ON_BIT) != 0;
+    __atomic_store_n(&held, (text || menu || taken) ? 0 : *buttons, __ATOMIC_RELAXED);
+    if (text) *buttons = 0;
+    else if (taken) *buttons = tw & ~TAKE_ON_BIT;
+    else if (menu) *buttons = 0;
+    __atomic_store_n(&guest_held, *buttons, __ATOMIC_RELAXED);
+    if (text || menu || taken) {
+        *lx = *ly = *rx = *ry = 0;
+    }
 }
 
 void input_poll_ui(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx, int32_t *ry) {
@@ -612,11 +821,21 @@ int input_pad_label(int pad_id) {
     return (int)plat_cas32(&pad_labels[pad_id - PAD_SOUTH], 0, 0);
 }
 
+int input_pad_family(void) { return pad_family; }
+
 void input_map_snapshot(InputMap *m) {
     plat_mutex_lock(&lock);
     if (!state) start();
     if (state > 0) binds_refresh();
     *m = input_map;
+    plat_mutex_unlock(&lock);
+}
+
+void input_mmo_snapshot(MmoMap *m) {
+    plat_mutex_lock(&lock);
+    if (!state) start();
+    if (state > 0) binds_refresh();
+    *m = input_mmo_map;
     plat_mutex_unlock(&lock);
 }
 

@@ -23,12 +23,21 @@ extern "C" {
 
 // ---- state, any thread
 int menu_is_open(void);
+int menu_overlay_interactive(void);       // 1 when a clickable HUD overlay (combat enemy list) is shown while menu closed
+int menu_overlay_hit(float x, float y);   // 1 when client pixel (x, y) lies inside an interactive HUD overlay
+enum { MENU_HOVER_ELLIPSE = 4, MENU_HOVER_HEXAGON = 8 };
+void menu_ui_hover_set(int active, const float canvas_uv[4], int kind);   // native UI hover highlight rect (16:9 canvas UV)
+enum { MENU_PROMPTS_MAX = 8 };
+enum { MENU_PROMPT_GUIDE, MENU_PROMPT_ARTS, MENU_PROMPT_CHAIN, MENU_PROMPT_COUNT };
+typedef struct { float uv[4]; uint16_t buttons; uint8_t hold; } MenuPrompt;
+void menu_ui_prompts(int surface, const MenuPrompt *prompts, int count, int secondary, int menu, int battle);
 void menu_toggle(void);                   // F1 / Esc on the keyboard, Minus+Plus on the pad
 void menu_perf_cycle(void);               // F10: the performance overlay off, fps, full
 
 // ---- events from the window adapter, used only while the menu is open. key: an ImGuiKey; coordinates in pixels of the
 // window's client area, which is the swapchain image.
 void menu_event_key(int key, int down);
+void menu_event_char(unsigned int codepoint);
 void menu_event_mouse_pos(float x, float y);
 void menu_event_mouse_button(int button, int down);   // 0 left, 1 right, 2 middle
 void menu_event_wheel(float dx, float dy);
@@ -45,6 +54,7 @@ typedef struct {
     uint32_t width, height;
     int image_w, image_h;                 // the game image this present shows (its crop)
     int scaler;                           // how the last present scaled it to the window: 0 not, 1 bilinear blit, 2 FSR 1
+    int pic_x, pic_y, pic_w, pic_h;       // where the game image sits in the swapchain image
 } MenuTarget;
 // Lays out this frame's overlay; 1 when there is something to draw. frame: the presented frame (0 unknown). *shot: a
 // path when the test hook wants this frame's swapchain image saved, else NULL. The first open starts ImGui's Vulkan
