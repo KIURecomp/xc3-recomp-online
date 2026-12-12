@@ -1271,6 +1271,7 @@ static void tutorial_actions(PlatSock peer, const MpParty *party) {
     MpTutorialAction received = {0};
     mp_get_str(&in, received.from);
     CHECK(mp_tutorial_action_get(&received, &in) && received.map == 9 && received.slot == dana && !strcmp(received.from, "Dana"));
+    CHECK(!mp_client_tutorial_kept());   // a game keeps no reports of its own: its lesson heard the actions themselves
 
     // Two identical hits at step 19 count twice. Step 25 can arrive while the reader is still on 19.
     action.slot = (uint8_t)alice;
@@ -1321,6 +1322,44 @@ static void tutorial_actions(PlatSock peer, const MpParty *party) {
     CHECK(!mp_client_tutorial_take(&received, 9, 1005, 7, 25, &action, 25));
     CHECK(!mp_client_tutorial_take(NULL, 0, 0, 0, 0, NULL, 0) && !mp_client_tutorial_pending());
     CHECK(!mp_client_tutorial_defeat(&defeat, &point));
+
+    // The reports stay after the fight. This run of lesson 5 heard its step 19, 25 and 29 reports from the queue.
+    CHECK(mp_client_tutorial_kept() && !mp_client_tutorial_kept_take(&received, 5, 19, 456, 19));
+    // A later run of the lesson, in Dana's own copy of the encounter, hears each of them once more.
+    mp_client_tutorial_rewind(5);
+    CHECK(!mp_client_tutorial_kept_take(&received, 5, 19, 457, 19));   // another enemy type is another encounter
+    CHECK(!mp_client_tutorial_kept_take(&received, 5, 17, 456, 17));   // still on a tips card
+    for (int hit = 0; hit < 3; hit++)
+        CHECK(mp_client_tutorial_kept_take(&received, 5, 19, 456, 19) && received.step == 19 && received.type == 10002 &&
+              received.payload[0] == 6 && received.payload[2] && !strcmp(received.from, "Alice"));
+    CHECK(!mp_client_tutorial_kept_take(&received, 5, 19, 456, 19));
+    CHECK(mp_client_tutorial_kept_take(&received, 5, 25, 456, 29) && received.step == 25 && received.type == 10002);
+    CHECK(mp_client_tutorial_kept_take(&received, 5, 25, 456, 29) && received.step == 29 && received.type == 10003 && received.payload[0] == 17);
+    CHECK(!mp_client_tutorial_kept_take(&received, 5, 25, 456, 29));
+    CHECK(mp_client_tutorial_kept_take(&received, 5, 29, 456, 29) && received.type == 10002);
+    CHECK(!mp_client_tutorial_kept_take(&received, 5, 29, 456, 29));   // step 25 already heard the started Art
+    // The queue dropped these two for the wrong step and lesson; they were kept all the same.
+    CHECK(mp_client_tutorial_kept_take(&received, 5, 18, 456, 18) && received.step == 18 && !mp_client_tutorial_kept_take(&received, 5, 18, 456, 18));
+    CHECK(mp_client_tutorial_kept_take(&received, 7, 25, 456, 25) && received.tutorial == 7 && !mp_client_tutorial_kept_take(&received, 7, 25, 456, 25));
+    // A report is heard once, from the queue or from the kept set, whichever asks first.
+    action.tutorial = 5, action.step = 19, action.type = 10002, action.payload[0] = 6, action.home[2] = 0;
+    for (int kept_first = 0; kept_first < 2; kept_first++) {
+        out.n = 0;
+        mp_tutorial_action_put(&out, &action);
+        CHECK(send_out(peer, MP_TUTORIAL_ACTION, &out));
+        for (int wait = 0; !mp_client_tutorial_pending() && wait < 500; wait++) plat_sleep_ms(2);
+        if (kept_first) {
+            CHECK(mp_client_tutorial_kept_take(&received, 5, 19, 456, 19) && !mp_client_tutorial_pending());
+            CHECK(!mp_client_tutorial_take(&received, 9, 1005, 5, 19, &action, 19));
+        }
+        else {
+            CHECK(mp_client_tutorial_take(&received, 9, 1005, 5, 19, &action, 19));
+            CHECK(!mp_client_tutorial_kept_take(&received, 5, 19, 456, 19));
+        }
+    }
+    // Only the lesson that starts over is rewound.
+    mp_client_tutorial_rewind(7);
+    CHECK(!mp_client_tutorial_kept_take(&received, 5, 19, 456, 19) && mp_client_tutorial_kept_take(&received, 7, 25, 456, 25));
 }
 
 static void client(uint16_t port, PlatSock a) {
@@ -1573,6 +1612,15 @@ static void client(uint16_t port, PlatSock a) {
     send_out(a, MP_DEFEAT, &o);
     me.map = 3, o = (MpOut){0}, mp_pose_put(&o, &me), send_out(a, MP_POSE, &o);
     CHECK(view_until(&v, alice_away));   // a party member's pose comes from any map
+    // Alice's lesson report from another map is kept for later and stays out of the queue for a shared fight.
+    MpTutorialAction elsewhere = {.map = 3, .enemy = 456, .tutorial = 5, .step = 40, .story = 1005, .type = 10000,
+                                  .slot = (uint8_t)mp_party_pick(&v.party, mp_party_find(&v.party, "Alice"), 0)};
+    MpOut report = {0};
+    mp_tutorial_action_put(&report, &elsewhere);
+    CHECK(send_out(a, MP_TUTORIAL_ACTION, &report));
+    int kept_elsewhere = 0;
+    for (int wait = 0; !kept_elsewhere && wait < 500; wait++, plat_sleep_ms(2)) kept_elsewhere = mp_client_tutorial_kept_take(&elsewhere, 5, 40, 456, 40);
+    CHECK(kept_elsewhere && elsewhere.map == 3 && !mp_client_tutorial_pending());
     CHECK(expect(a, MP_LOOT_GONE));
     loot_in = (MpIn){rbuf, rbuf + rn, 0};
     CHECK(mp_loot_get(&loot, MP_LOOT_GONE, &loot_in) && loot.key == orb.key);
@@ -1682,6 +1730,7 @@ static void client(uint16_t port, PlatSock a) {
     // PEER_NS (8 s) must actually expire silent peers
     CHECK(view_until(&v, no_peers));
     CHECK(!mp_client_loot_send(MP_LOOT_TAKE, &orb));
+    CHECK(!mp_client_tutorial_kept());   // the party's lesson reports went with the party
     // switching mode reconnects Dana in Future Redeemed
     uint32_t mode_gen = mp_client_gen();
     mp_client_mode(MP_MODE_FR);

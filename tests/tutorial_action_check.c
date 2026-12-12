@@ -10,6 +10,8 @@ static MpParty party;
 static Enemy foe = {.handle = 99, .type = 456, .home = {1, 2, 3}};
 static MpTutorialAction sent;
 static int sends, deliveries, pending, active_foe = 1;
+static struct { MpTutorialAction action; int count, fed; } kept;   // what the client keeps of the party's reports
+static int rewinds;
 
 static void set_pointer(void *p, void *value) { memcpy(p, &value, sizeof value); }
 int plat_mem_read(uint64_t p, void *out, size_t n) { if (!p) return 0; memcpy(out, (void *)(uintptr_t)p, n); return 1; }
@@ -35,6 +37,14 @@ int mp_client_tutorial_take(MpTutorialAction *out, uint32_t zone, uint16_t point
     if (!pending || !target || zone != sent.map || point != sent.story || id != sent.tutorial || step != sent.step || target->enemy != sent.enemy) return 0;
     *out = sent;
     pending = 0;
+    return 1;
+}
+int mp_client_tutorial_kept(void) { return kept.count != 0; }
+void mp_client_tutorial_rewind(uint16_t id) { rewinds++; if (id == kept.action.tutorial) kept.fed = 0; }
+int mp_client_tutorial_kept_take(MpTutorialAction *out, uint16_t id, uint16_t step, uint32_t enemy, uint16_t accepted) {
+    if (kept.fed >= kept.count || id != kept.action.tutorial || step != kept.action.step || enemy != kept.action.enemy) return 0;
+    *out = kept.action;
+    kept.fed++;
     return 1;
 }
 void mp_client_send(int type, const MpOut *out) {
@@ -102,6 +112,52 @@ int main(void) {
     me.flags = 0;
     lesson_receive(&c, (uintptr_t)world, &me, 0);
     assert(!pending && deliveries == 1 && !mp_tutorial_handoff(18));
+
+    // The holder finished the lesson and went on. Its two step 19 reports are kept, from its own enemy on its map;
+    // nothing is queued. This game reaches the lesson later with its own copy of the encounter.
+    kept.action = sent;
+    kept.action.map = 7; kept.action.nth = 3; kept.action.home[0] = 50;
+    kept.count = 2;
+    memset(&story, 0, sizeof story);
+    rewinds = 0;
+    me.flags = MP_POSE_BATTLE;
+    lesson[0x58] = 17;
+    lesson_receive(&c, (uintptr_t)world, &me, 0);
+    assert(deliveries == 1 && rewinds == 1);   // the lesson's run begins; another enemy type hears nothing
+    foe.type = 456;
+    lesson_receive(&c, (uintptr_t)world, &me, 0);
+    assert(deliveries == 1);                   // tips cards before the step: the reports wait
+    lesson[0x58] = 19;
+    lesson_receive(&c, (uintptr_t)world, &me, 0);
+    lesson_receive(&c, (uintptr_t)world, &me, 0);
+    assert(deliveries == 3 && kept.fed == 2 && rewinds == 1 && !pending);   // each report once
+    kept.count = 3;                            // one more arrives while this game is on the step
+    lesson_receive(&c, (uintptr_t)world, &me, 0);
+    assert(deliveries == 4);
+    lesson[0x58] = 20;
+    lesson_receive(&c, (uintptr_t)world, &me, 0);
+    set_pointer(manager + 0x38, NULL);         // an unreadable lesson during the battle is not a new run
+    lesson_receive(&c, (uintptr_t)world, &me, 0);
+    set_pointer(manager + 0x38, lesson);
+    lesson_receive(&c, (uintptr_t)world, &me, 0);
+    assert(deliveries == 4 && rewinds == 1);
+    lesson[0x58] = 2;                          // the fight was lost and the lesson starts over
+    lesson_receive(&c, (uintptr_t)world, &me, 0);
+    assert(deliveries == 4 && rewinds == 2 && !kept.fed);
+    lesson[0x58] = 19;
+    lesson_receive(&c, (uintptr_t)world, &me, 0);
+    assert(deliveries == 7 && rewinds == 2);
+    me.flags = 0;                              // the lesson ended with its battle; its next run hears them again
+    set_pointer(manager + 0x38, NULL);
+    lesson_receive(&c, (uintptr_t)world, &me, 0);
+    assert(!mp_tutorial_handoff(18));
+    me.flags = MP_POSE_BATTLE;
+    set_pointer(manager + 0x38, lesson);
+    lesson_receive(&c, (uintptr_t)world, &me, 0);
+    lesson_receive(&c, (uintptr_t)world, &me, 0);
+    assert(deliveries == 10 && rewinds == 3 && sends == 1);
+    me.flags = 0;
+    lesson_receive(&c, (uintptr_t)world, &me, 0);
     uint8_t waiting[0x98] = {0}, using_art[0x98] = {0};
     uint64_t wait_methods[12] = {0}, art_methods[12] = {0};
     uint64_t steps[] = {(uintptr_t)waiting, 0, (uintptr_t)using_art};

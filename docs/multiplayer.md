@@ -53,7 +53,9 @@ unlocks follow your save.
   In MMO controls, select a fighter and use its displayed Art 1–3 binding. The picker supplies TP, score,
   damage ratio and reactivation. The result includes each participant's damage and overkill.
 - Tutorials use the local game's scripted conditions. When a lesson calls for a specific character's Art, their
-  holder's action counts for party members on the same lesson and enemy.
+  holder's action counts for party members on the same lesson and enemy. Each game keeps these actions while it
+  is in the party, so a member who reaches that lesson step later, alone with its own copy of the enemy, has it
+  completed too. A player who joins the party after the holder's lesson has none of them.
 - Nearby players at the same story point can join a scene. For an NPC conversation, use the local Talk prompt.
   The starter's dialogue choices and skip input are shared. A member who is spectating joins too. A game whose own
   story does not start the scene within half a second has its main-story step finished by the game's quest code,

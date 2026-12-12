@@ -30,6 +30,15 @@ typedef struct Message {
 typedef struct { Message *first, *last; int count; } MessageQueue;
 static MessageQueue outgoing, items, encounters, loot, tutorials;
 static int encounter_head, tutorial_pending;
+// The lesson reports party members sent while this game was in the party: one entry for each different report of
+// a lesson step, with how often it came (count) and how many of those the local lesson has heard in its current
+// run (fed). The `tutorials` queue serves a fight the members share and is emptied when that fight or the map
+// ends; these stay, so a member who reaches the step later, in its own copy of the encounter, still gets them.
+// The oldest entry gives way to a new one. No lesson asks for more than a few equal reports, so the count stops
+// at TUTORIAL_REPEATS and a long fight's auto-attacks do not replay by the hundred.
+enum { TUTORIAL_KEPT = 256, TUTORIAL_REPEATS = 64 };
+static struct { MpTutorialAction action; uint8_t count, fed; } kept[TUTORIAL_KEPT];
+static int kept_n, kept_next, tutorial_kept;
 static uint32_t action_version;
 static int dead, rejected, link_atomic;
 static int want_online, hosting_local, thread_started, req_gen;
@@ -99,6 +108,37 @@ static Message *pop(MessageQueue *q) {
 
 static void clear_queue(MessageQueue *q) {
     while (q->first) free(pop(q));
+}
+
+static void clear_kept(void) {
+    kept_n = kept_next = 0;
+    __atomic_store_n(&tutorial_kept, 0, __ATOMIC_RELEASE);
+}
+
+// The same report of the same lesson step from the same member. The enemy counts by type: a member who fights
+// later has its own copy of the encounter, and the map, ordinal and home of the sender's copy say nothing about it.
+static int kept_same(const MpTutorialAction *a, const MpTutorialAction *b) {
+    return a->tutorial == b->tutorial && a->step == b->step && a->type == b->type && a->slot == b->slot && a->enemy == b->enemy &&
+           !memcmp(a->payload, b->payload, sizeof a->payload) && mp_name_eq(a->from, b->from);
+}
+
+static int kept_find(const MpTutorialAction *action) {
+    for (int i = 0; i < kept_n; i++)
+        if (kept_same(&kept[i].action, action)) return i;
+    return -1;
+}
+
+static void keep_report(const MpTutorialAction *action) {
+    int i = kept_find(action);
+    if (i < 0) {
+        i = kept_next;
+        kept_next = (kept_next + 1) % TUTORIAL_KEPT;
+        if (kept_n < TUTORIAL_KEPT) kept_n++;
+        kept[i].action = *action;
+        kept[i].count = kept[i].fed = 0;
+    }
+    if (kept[i].count < TUTORIAL_REPEATS) kept[i].count++;
+    __atomic_store_n(&tutorial_kept, 1, __ATOMIC_RELEASE);
 }
 
 static int take_next(MessageQueue *q, void *out) {
@@ -275,6 +315,7 @@ static void take(int type, MpIn *in, uint64_t received_ns) {
                 view.offer_from[0] = 0, theirs_new = theirs_have = 0;
                 clear_queue(&encounters);
                 clear_queue(&tutorials);
+                clear_kept();
             }
             else if (*view.offer_from) {
                 int me = mp_party_find(&party, name), from = mp_party_find(&party, view.offer_from);
@@ -320,8 +361,11 @@ static void take(int type, MpIn *in, uint64_t received_ns) {
         MpTutorialAction action = {0};
         mp_get_str(in, action.from);
         int member = mp_party_find(&view.party, action.from);
-        if (member >= 0 && mp_tutorial_action_get(&action, in) && view.party.owner[action.slot] == member && action.map == pose.map)
-            push(&tutorials, type, &action, sizeof action);
+        if (member >= 0 && mp_tutorial_action_get(&action, in) && view.party.owner[action.slot] == member) {
+            // Kept from any map; only a member on the sender's map can be in the sender's fight.
+            keep_report(&action);
+            if (action.map == pose.map) push(&tutorials, type, &action, sizeof action);
+        }
     } else if (type == MP_LOOT_SPAWN || type == MP_LOOT_TAKE || type == MP_LOOT_GONE) {
         while (in->p < in->end) {
             MpLoot drop;
@@ -570,6 +614,8 @@ static void reset_session(int link) {
     clear_queue(&loot);
     clear_queue(&encounters);
     clear_queue(&tutorials);
+    // A reconnect keeps the lesson reports: the relay's next MP_PARTY drops them if the party is gone.
+    if (!link) clear_kept();
     builds_new = builds_sent = theirs_new = theirs_have = 0;
     pose_new = pose_motion_sends = pose_staged = pose_force = 0;
     pose.map = queued_pose.map = 0;
@@ -956,13 +1002,63 @@ int mp_client_tutorial_take(MpTutorialAction *out, uint32_t map, uint16_t story,
         if (!next) tutorials.last = previous;
         tutorials.count--;
         ready = same && matches && eligible && out;
-        if (ready) *out = *action;
+        if (ready) {
+            *out = *action;
+            // The local lesson hears this one now, so its kept copy is not replayed.
+            int i = kept_find(action);
+            if (i >= 0 && kept[i].fed < kept[i].count) kept[i].fed++;
+        }
         free(message);
         if (ready) break;
     }
     __atomic_store_n(&tutorial_pending, tutorials.first != NULL, __ATOMIC_RELEASE);
     plat_mutex_unlock(&lock);
     return ready;
+}
+
+int mp_client_tutorial_kept(void) {
+    return __atomic_load_n(&tutorial_kept, __ATOMIC_ACQUIRE);
+}
+
+void mp_client_tutorial_rewind(uint16_t tutorial) {
+    if (!mp_client_tutorial_kept()) return;
+    plat_mutex_lock(&lock);
+    for (int i = 0; i < kept_n; i++)
+        if (kept[i].action.tutorial == tutorial) kept[i].fed = 0;
+    plat_mutex_unlock(&lock);
+}
+
+int mp_client_tutorial_kept_take(MpTutorialAction *out, uint16_t tutorial, uint16_t step, uint32_t enemy, uint16_t accepted_art_step) {
+    if (!mp_client_tutorial_kept() || !tutorial) return 0;
+    int found = 0;
+    plat_mutex_lock(&lock);
+    int me = mp_party_find(&view.party, name);
+    // From the oldest entry on, so reports of one step replay in the order their kinds first came.
+    for (int n = 0; n < kept_n && !found; n++) {
+        int i = kept_n < TUTORIAL_KEPT ? n : (kept_next + n) % TUTORIAL_KEPT;
+        const MpTutorialAction *action = &kept[i].action;
+        // The step rule is the live one (mp_client_tutorial_take).
+        int eligible = action->step == step || (action->type == 10003 && action->step == accepted_art_step && accepted_art_step > step);
+        if (kept[i].fed >= kept[i].count || action->tutorial != tutorial || action->enemy != enemy || !eligible) continue;
+        // The sender must still be in the party. Whoever holds the character now performs its Arts in its own lesson.
+        if (me < 0 || mp_party_find(&view.party, action->from) < 0 || view.party.owner[action->slot] == me) continue;
+        kept[i].fed++;
+        *out = *action;
+        found = 1;
+        // A copy still queued for the sender's fight would count the same report again.
+        for (Message *message = tutorials.first, *previous = NULL; message; previous = message, message = message->next) {
+            if (!kept_same((const MpTutorialAction *)message->data, action)) continue;
+            if (previous) previous->next = message->next;
+            else tutorials.first = message->next;
+            if (!message->next) tutorials.last = previous;
+            tutorials.count--;
+            free(message);
+            break;
+        }
+        __atomic_store_n(&tutorial_pending, tutorials.first != NULL, __ATOMIC_RELEASE);
+    }
+    plat_mutex_unlock(&lock);
+    return found;
 }
 
 int mp_client_encounter_take(MpEncounter *event, int defeats_only) {

@@ -69,7 +69,7 @@ enum {
     MP_REMATCH, MP_DEFEAT, // reliable encounter events for party members on the same map
     MP_UDP_PROBE, MP_MOTION, MP_PEER_MOTION, // UDP endpoint probe and client/relay motion snapshots
     MP_LOOT_SPAWN, MP_LOOT_TAKE, MP_LOOT_GONE, // resolved enemy drop, first pickup, expired local copy
-    MP_TUTORIAL_ACTION, // native battle lesson action from the character's holder
+    MP_TUTORIAL_ACTION, // native battle lesson action from the character's holder, for party members on any map
 };
 enum {
     MP_BUILDS = MP_CHARS, MP_BUILD_BYTES = 0x3100,
@@ -129,6 +129,11 @@ int mp_client_tutorial_pending(void);
 int mp_client_tutorial_defeat(const MpEncounter *defeat, uint16_t *point);
 int mp_client_tutorial_take(MpTutorialAction *out, uint32_t map, uint16_t story, uint16_t tutorial, uint16_t step,
                             const MpTutorialAction *target, uint16_t accepted_art_step);
+// The party's lesson reports stay for the session, for a member who reaches a lesson step after the sender left it.
+int mp_client_tutorial_kept(void);                  // lock-free: some are stored
+int mp_client_tutorial_kept_take(MpTutorialAction *out, uint16_t tutorial, uint16_t step, uint32_t enemy,
+                                 uint16_t accepted_art_step);   // 1 with the next one this run of the lesson has not heard
+void mp_client_tutorial_rewind(uint16_t tutorial);  // a new run of the lesson hears them all again
 void mp_party_put(MpOut *o, const MpParty *p);
 int mp_party_get(MpParty *p, MpIn *in);   // 1 when well formed (n = 0: not in a party)
 

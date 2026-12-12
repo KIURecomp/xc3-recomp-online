@@ -39,6 +39,7 @@ typedef struct {
     int ticks, tut_fought, tut_asked;
     uint32_t tutorial_handoff_map;
     int tutorial_battle;
+    uint16_t lesson_id, lesson_step;   // the lesson run the kept party reports are counted against, 0 for none
 } StoryState;
 
 typedef struct {
@@ -148,15 +149,42 @@ int mp_tutorial_handoff(uint32_t map) {
     return map && map == story.tutorial_handoff_map;
 }
 
+// Lets the local lesson hear one report of a party member. The native battle never executes the hit a second time.
+static void lesson_report(Cpu *c, uint64_t lesson, const MpTutorialAction *action) {
+    struct { uint64_t vtable; uint32_t type; uint8_t payload[12]; } report = {
+        .vtable = world_rd64(MOD_MAIN_BASE + 0x1b4c9c0) + 0x10, .type = action->type
+    };
+    memcpy(report.payload, action->payload, sizeof action->payload);
+    rt_call(c, world_rd64(world_rd64(lesson) + 0x18), 2, lesson, (uint64_t)(uintptr_t)&report);
+}
+
+// A lesson only counts the Arts of one character, and holds the enemy at 10% HP until its steps are done. The
+// character's holder reports its actions to the party. A member in the holder's fight hears them from the live
+// queue, matched by lesson, step, story point and enemy instance. A member who reaches the step later, alone with
+// its own copy of the encounter, hears the kept ones, matched by lesson, step and enemy type. Kept reports replay
+// as soon as the local lesson is on their step, without waiting for a live one: each is an action the holder
+// really performed on that step, and the client counts every report at most once for a run of the lesson
+// whichever way it arrives. The cost: in a fight repeated together with the holder, the member's lesson passes
+// such a step on the holder's earlier actions, before the holder repeats them.
 static void lesson_receive(Cpu *c, uint64_t g, const MpPose *me, int staged) {
     int battle = (me->flags & MP_POSE_BATTLE) != 0;
     if (!battle && story.tutorial_battle) mp_client_tutorial_take(NULL, 0, 0, 0, 0, NULL, 0);
     story.tutorial_battle = battle;
     if (battle || story.tutorial_handoff_map != me->map) story.tutorial_handoff_map = 0;
-    if (!mp_client_tutorial_pending()) return;
+    int live = mp_client_tutorial_pending(), kept = mp_client_tutorial_kept();
+    if (!live && !kept) return;
     uint16_t id = 0, step = 0;
     uint64_t lesson = active_lesson(g, &id, &step);
+    // A lesson that starts, or starts over after a lost fight (its step goes back), hears the kept reports again.
+    // Within one run a report is never replayed. A lesson missing during a battle is not taken for its end.
+    if (lesson) {
+        if (id != story.lesson_id || step < story.lesson_step) mp_client_tutorial_rewind(id);
+        story.lesson_id = id;
+        story.lesson_step = step;
+    }
+    else if (!battle) story.lesson_id = 0;
     if (!battle) {
+        if (!live) return;
         if (staged || story.played) story.tutorial_handoff_map = me->map;
         if (!lesson && !mp_tutorial_handoff(me->map)) mp_client_tutorial_take(NULL, 0, 0, 0, 0, NULL, 0);
         return;
@@ -170,14 +198,8 @@ static void lesson_receive(Cpu *c, uint64_t g, const MpPose *me, int staged) {
         if (!mp_actor_in_player_battle(mp_battle_actor(c, enemies[i].handle))) continue;
         MpTutorialAction target = {0}, action;
         lesson_target(&target, &enemies[i]);
-        while (mp_client_tutorial_take(&action, me->map, point, id, step, &target, accepted)) {
-            // Only the local lesson hears the report. The native battle never executes the hit a second time.
-            struct { uint64_t vtable; uint32_t type; uint8_t payload[12]; } report = {
-                .vtable = world_rd64(MOD_MAIN_BASE + 0x1b4c9c0) + 0x10, .type = action.type
-            };
-            memcpy(report.payload, action.payload, sizeof action.payload);
-            rt_call(c, world_rd64(world_rd64(lesson) + 0x18), 2, lesson, (uint64_t)(uintptr_t)&report);
-        }
+        while (live && mp_client_tutorial_take(&action, me->map, point, id, step, &target, accepted)) lesson_report(c, lesson, &action);
+        while (kept && mp_client_tutorial_kept_take(&action, id, step, target.enemy, accepted)) lesson_report(c, lesson, &action);
     }
 }
 

@@ -620,7 +620,8 @@ static void handle(Client *c, int type, MpIn *in) {
         }
         for (int index = 0; index < party->n; index++) {
             Client *to = by_name(party->m[index].name);
-            if (to && to != c && to->map == c->map) reply(to, type, &body);
+            // A lesson report also goes to members on other maps: they keep it for when they reach that lesson.
+            if (to && to != c && (type == MP_TUTORIAL_ACTION || to->map == c->map)) reply(to, type, &body);
         }
     } else if (type == MP_LOOT_SPAWN || type == MP_LOOT_TAKE || type == MP_LOOT_GONE) {
         handle_loot(c, type, in);
