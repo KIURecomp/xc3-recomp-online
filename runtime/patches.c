@@ -16,6 +16,7 @@
 //   0x7f8..0x7ff  world.c: world_state world pointer (+0x7f8, 8 B)
 //   0x800..0x97f  tour.c: Skip Travel request (+0x800, 0x180 B)
 //   0xed0, 0xed8, 0xef8  follower damage, Arts palette, Named Grave confirmation
+//   0xf08  mp_game.c: model swap ends the motion states first
 //   0xf00..0xf50  host hook addresses: world_tick (+0xf00), orbs (+0xf10), modfiles (+0xf20),
 //                 save begin/end (+0xf30/+0xf38), push (+0xf48), hit (+0xf50)
 //   0xfe0, 0xff0  ov_zstd.c: host zstd hooks (HOST_USING_DDICT, HOST_MULTIFRAME)

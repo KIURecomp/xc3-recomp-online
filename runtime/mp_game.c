@@ -99,6 +99,19 @@ static TestState tst = {.lure_from = -1};
 static uint32_t model_rows[128];
 static _Thread_local int replaying_grave;
 
+// Replaces the first component removal of a character's model swap (main+0xbceea4, the branch FN_PC_SWAP starts;
+// patches-upd.txt, main+0xbcf138). That job removes the components and then ends the behaviour's motion states
+// (main+0xb3b920), but the action state's exit (main+0xb8c140) reads the MotionComponent without a null test: a
+// swap that arrives while the character is in an Art, as a peer's changed build does, crashed there. So the states
+// end here, with every component still present; the job's own call then finds none left.
+static void pc_swap_ends_states(Cpu *c) {
+    uint64_t entity = c->x[0], type = c->x[1];
+    uint64_t beh = entity ? mp_component(c, entity, TRANSFORM_TYPE) : 0, vtable = beh ? world_rd64(beh) : 0;
+    if (vtable == MOD_MAIN_BASE + PC_BEHAVIOR_VTABLE || vtable == MOD_MAIN_BASE + HERO_BEHAVIOR_VTABLE)
+        rt_call(c, MOD_MAIN_BASE + 0xb5c8c0, 1, beh + 0x5f8);
+    rt_call(c, MOD_MAIN_BASE + 0x42b94, 2, entity, type);
+}
+
 static void grave_accepted(Cpu *c) {
     mp_rematch_started();
     if (mp_on && !replaying_grave && ps.region_map) {
@@ -143,6 +156,7 @@ void mp_game_init(void) {
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xdd0, mp_link_release_check);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xed0, mp_follower_damage);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xef8, grave_accepted);
+    rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xf08, pc_swap_ends_states);
     int32_t aoc[32];
     int n = fs_aoc_list(aoc, 0, 32);
     uint32_t mask = 0;
@@ -1248,8 +1262,9 @@ static Avatar *avatar_for(const char *name) {
     return free_slot;
 }
 
-// Pure cosmetic PC/Hero model stand-in via FN_SPAWN: zero EnemyAI, Battler, physics or skirmish-ally registration,
-// so non-party players never collide with or perturb the local player's own party members.
+// Pure cosmetic PC/Hero model stand-in via FN_SPAWN: no EnemyAI, physics or skirmish-ally registration, so non-party
+// players never collide with or perturb the local player's own party members. Its battler is the base class, whose
+// side (v+0x80) is null: see avatar_drivers_off.
 static uint32_t spawn_avatar(Cpu *c, uint64_t g, const MpPose *p) {
     uint32_t row = model_row(g, p->chr);
     if (!row) return 0;
@@ -1259,8 +1274,23 @@ static uint32_t spawn_avatar(Cpu *c, uint64_t g, const MpPose *p) {
     return (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_SPAWN, 2, g + 0x208, (uint64_t)(uintptr_t)args);
 }
 
+// Keeps the stand-in's behaviour drivers off. One of them runs the motion states, picked from the kind of clip
+// playing, and the state for one clip kind (its update, main+0xb7cfd0) reads the battler's side without a null test:
+// a stand-in has the base battler, whose side is null, so a clip of that kind crashed the game showing it. The
+// stand-in's place and clips come from avatar_motion, so its drivers have nothing to add. The behaviour's update
+// (main+0xb19f60) walks the pointers at +0x2b0, counted at +0x2c8, and skips a driver whose byte +8 is 0. The game
+// adds a new entity's drivers over its first frames, so this runs every frame.
+static void avatar_drivers_off(Cpu *c, uint64_t g, uint32_t handle) {
+    uint64_t e = mp_entity(c, g, handle), beh = e ? mp_component(c, e, TRANSFORM_TYPE) : 0, drivers[3];
+    uint32_t n = 0;
+    if (!beh || !plat_mem_read(beh + 0x2c8, &n, 4) || n > 3 || !plat_mem_read(beh + 0x2b0, drivers, sizeof drivers)) return;
+    for (uint32_t i = 0; i < n; i++)
+        if (drivers[i]) *(uint8_t *)(uintptr_t)(drivers[i] + 8) = 0;
+}
+
 static void avatar_motion(Cpu *c, uint64_t g, Avatar *a, const MpPeer *peer) {
     const MpPose *p = &peer->pose;
+    avatar_drivers_off(c, g, a->handle);
     mp_smooth_step(&a->sm, p->pos, p->yaw, p->mot_hash, p->baseline, p->sample_ms, peer->sample_ns, peer->ns, plat_now_ns());
     mp_entity_place(c, g, a->handle, a->sm.pos, a->sm.yaw, 1, 1);
     mp_anim_apply(c, g, a->handle, p->mot_hash, p->mot_time_q, p->move_speed_q, -1, &a->sm, &a->animation);

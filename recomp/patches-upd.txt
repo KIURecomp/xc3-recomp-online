@@ -257,6 +257,8 @@ site tick main 4c9e78 97ff8b86 @call:ef8
 # A replicated motion can leave a native action without pushing its speed override. Pop four bytes only when begin - end is negative.
 site tick main b8c224 d1001108 f9403289 cb080129 d37ffd29 cb090908
 site tick main b8c32c d1001108 f94032c9 cb080129 d37ffd29 cb090908
+# A character's model swap removes its components and only then ends its motion states. End them first: the action state's exit reads the MotionComponent.
+site tick main bcf138 97d1ce97 @call:f08
 # The hit result already holds full damage. Limit only the HP subtraction on a follower until the owner confirms defeat.
 site tick main 1d69cc 2a1903e1 2a1903e1 @call:ed0
 

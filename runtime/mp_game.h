@@ -150,6 +150,8 @@
 #define MOTION_TYPE      0x1b4ac68ull   // component type: MotionComponent (ml::AnmController wrapper)
 #define FADE_VTABLE      0x1b03240ull   // fade component (alpha +0x60)
 #define ENEMY_AI_VTABLE  0x1b04590ull   // enemy AI state machine (base set-enabled at v+0x18)
+#define PC_BEHAVIOR_VTABLE   0x1b05bb0ull   // a playable character's behaviour (motion state stack at +0x5f8)
+#define HERO_BEHAVIOR_VTABLE 0x1b061b8ull   // the same for the class derived from it (the Hero)
 #define SYS_TIME         0x1b4cb20ull   // main+0xe8a1b0, u16 hour and minute at +0x34
 #define SYS_WEATHER      0x1b517f8ull   // main+0xe8a1d4, row +0xf58, easing +0x150, roll timer +0x178
 #define LINKS            0x1b4c878ull   // interlinks array (3 pairs, stride 0xf0)
