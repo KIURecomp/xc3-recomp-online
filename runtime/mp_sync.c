@@ -14,15 +14,17 @@
 
 #define BUILD_OUT_NS    250000000ull    // rate-limit outbound build scans to ~4 Hz unless roster changed
 #define JOIN_TIMEOUT_NS 5000000000ull   // max wait for a peer's event to start in our story before reverting
-#define JOIN_ASK_NS 2000000000ull       // after this long the follower plays the event itself: its own story does not start it
+#define CATCH_UP_NS 3000000000ull       // between attempts to catch up with a party member who went on
+#define JOIN_ASK_NS 500000000ull        // after this long the follower's quest step is finished for it
 
 typedef struct {
     uint8_t ask[0x400];
     uint8_t before[FLAGS_END - FLAGS_1BIT];   // the game's flags when this run of story events began
     uint8_t played, presses, done, with_joined, join_active, join_restore, skipping;
-    uint8_t join_asked;            // this join already played the event itself
-    char join_event[MP_NAME];      // that event's name, for the request
-    struct { char name[MP_NAME]; uint32_t event; } seen[MP_SEEN];
+    uint8_t join_asked;            // this join already finished the follower's quest step
+    struct { char name[MP_NAME]; uint32_t event; uint16_t level; } seen[MP_SEEN];   // level: the story point this game last shared with them
+    uint16_t level_point;          // this game's story point when the levels were last carried
+    uint64_t catch_at;             // the last attempt to catch up with a member who went on
     char with[MP_NAME], last[MP_NAME];
     char followed[MP_NAME];   // whose scenes this game followed last, until the two games' results are compared
     uint16_t point, last_point, was_btn, replay_buttons;
@@ -210,6 +212,163 @@ static int event_theater(Cpu *c, uint64_t g) {
            (rt_call(c, MOD_MAIN_BASE + 0xd22464, 3, tasks, (uint64_t)type, (uint64_t)1) & 1);
 }
 
+// ---- a follower's main-story step
+
+#define QUEST_STEPS_MAX 8
+
+// A row of the BDAT table the game keeps under this id (main+0x2cbc20, main+0xd132cc), and the table for strings.
+static uint64_t quest_row(uint64_t data, uint32_t table, uint32_t id, uint64_t *blob) {
+    uint64_t obj = world_rd64(data + 0x23a000 + 0x1480 + 8ull * table), t = obj ? world_rd64(obj + 0x18) : 0;
+    uint32_t h[8];   // +0xc rows, +0x10 first id, +0x20 row data, +0x24 row size, +0x28 strings
+    if (!t || !plat_mem_read(t + 0xc, h, sizeof h) || id < h[1] || id - h[1] >= h[0]) return 0;
+    if (blob) *blob = t;
+    return t + h[5] + (uint64_t)(id - h[1]) * h[6];
+}
+
+static uint32_t quest_u(uint64_t at, int bytes) {   // rows are packed: fields are unaligned
+    uint32_t v = 0;
+    return at && plat_mem_read(at, &v, (size_t)bytes) ? v : 0;
+}
+
+// The event's file name without folder and extension: the quest code asks for "fev/fev01095005", a pose may say either.
+static int quest_same_event(const char *a, const char *b) {
+    const char *s;
+    if ((s = strrchr(a, '/'))) a = s + 1;
+    if ((s = strrchr(b, '/'))) b = s + 1;
+    size_t n = strcspn(a, "."), m = strcspn(b, ".");
+    return n && n == m && !memcmp(a, b, n);
+}
+
+static int quest_type_forced(uint32_t type) {   // Battle, Event, Reach, Condition
+    return type == 0 || type == 2 || type == 4 || type == 11;
+}
+
+static int quest_stop(const char *why, const char *event, int done) {
+    static const char *last;
+    if (why != last) rt_log("mp: quest step for %s: %s (%d purposes completed)", event, why, done);
+    last = why;
+    return done;
+}
+
+// Completes the purposes of the active main-story quest up to and including the one whose CallEventA is `event`
+// (NULL: the next one that has an event),
+// when every purpose before it has no event of its own. The game then starts the event itself at its next quest
+// update. Call from the world tick, in the field. Returns the number of purposes completed.
+static int quest_step_complete(Cpu *c, uint64_t g, const char *event) {
+    static uint8_t list[0x28];      // main+0xce519c: u16 quest ids[16], u64 count at +0x20
+    static uint32_t done_value;     // main+0xcef23c reads a u32 through its second argument
+    static const uint8_t again[6] = {0, 0, 1, 2, 1, 2};   // main+0x14e0554, the action for a re-checked purpose
+    uint64_t qm = mp_game_system(g, SYS_QUEST), data = mp_game_system(g, SYS_DATA);
+    const char *wanted = event;
+    if (!event) event = "the next scene";
+    if (!qm || !data || !*event || *event == '#') return quest_stop("no quest manager or event name", event, 0);
+    // u64 counts of queued CallEvents (+0x2d0) and undelivered task messages (+0x1f8), the byte "an event the purpose
+    // waits for is playing" (+0x374), and bit 1 of the word at +0x488, set while messages are being delivered.
+    if (world_rd64(qm + 0x2d0) || world_rd64(qm + 0x1f8) || quest_u(qm + 0x374, 1) || (quest_u(qm + 0x488, 4) & 2))
+        return quest_stop("the quest manager is busy", event, 0);
+
+    // The active quests: an unordered_map at +0x58, first node at +0x70; node +0 next, +0x10 quest id, and the
+    // entry inline at +0x18: +0 quest id (u32), +8 current purpose (u32), +0x10 four task objects.
+    uint64_t entry = 0, strings = 0;
+    uint32_t path[QUEST_STEPS_MAX];
+    int steps = 0;
+    for (uint64_t node = world_rd64(qm + 0x70), guard = 0; node && !entry && guard < 1024; node = world_rd64(node), guard++) {
+        uint64_t e = node + 0x18, quest = quest_row(data, TAB_QST_LIST, quest_u(e, 4), NULL);
+        if (!quest || quest_u(quest + 6, 1) != 0) continue;            // QST_List +6 QuestCategory: 0 = main story
+        uint32_t p = quest_u(e + 8, 4);
+        for (steps = 0; steps < QUEST_STEPS_MAX; steps++) {
+            uint64_t row = quest_row(data, TAB_QST_PURPOSE, p, &strings);
+            if (!row) break;
+            path[steps] = p;
+            uint32_t name = quest_u(row + 0xa, 4);                      // CallEventA: offset into the string block
+            const char *call = name ? (const char *)(uintptr_t)(strings + quest_u(strings + 0x28, 4) + name) : "";
+            if (*call) {
+                if (!wanted || quest_same_event(call, wanted)) entry = e;
+                break;                                                  // another event comes first: not ours to skip
+            }
+            p = quest_u(row + 8, 2);                                    // NextPurposeA; 0x7530 and 0x7531 end the quest
+            if (!p || p >= 0x7530) break;
+        }
+        if (entry) steps++;
+    }
+    if (!entry) return quest_stop("no main-story purpose within reach calls it", event, 0);
+
+    // Before touching anything: every purpose on the way must be finishable through branch A by task types that
+    // are safe to force. QST_Task +4: 1 = every slot is needed, 2 = any one; slots of 11 bytes from +5:
+    // +0 type, +1 id (u16), +5 branch (1 = A, 2 = B, 0 = not counted), +9 flag index (u16).
+    for (int i = 0; i < steps; i++) {
+        uint64_t row = quest_row(data, TAB_QST_PURPOSE, path[i], NULL);
+        uint64_t task = quest_row(data, TAB_QST_TASK, quest_u(row + 6, 2), NULL);
+        if (!task) return quest_stop("a purpose has no task row", event, 0);
+        int all = quest_u(task + 4, 1) == 1, first = 0, usable = 0;
+        for (int k = 0; k < 4; k++) {
+            uint64_t slot = task + 5 + 11ull * k;
+            uint32_t branch = quest_u(slot + 5, 1);
+            if (!quest_u(slot + 1, 2) || !branch) continue;
+            if (!first) first = (int)branch;
+            if (all && !quest_type_forced(quest_u(slot, 1))) return quest_stop("a task on the way is not one to force", event, 0);
+            usable |= branch == 1 && quest_type_forced(quest_u(slot, 1));
+        }
+        if (all ? first != 1 : !usable) return quest_stop("a purpose on the way does not end through branch A", event, 0);
+    }
+
+    int done = 0;
+    for (int i = 0; i < steps; i++) {
+        if (quest_u(entry + 8, 4) != path[i]) return quest_stop("the quest did not move to the expected purpose", event, done);
+        uint64_t row = quest_row(data, TAB_QST_PURPOSE, path[i], NULL);
+        uint64_t task_row = quest_row(data, TAB_QST_TASK, quest_u(row + 6, 2), NULL);
+        int all = quest_u(task_row + 4, 1) == 1, forced = 0;
+        uint64_t tasks[4];
+        // First look, then write: main+0xce4fb4 takes the branch of the first finished task when any one is enough.
+        for (int k = 0; k < 4; k++) {
+            uint64_t t = tasks[k] = world_rd64(entry + 0x10 + 8ull * k);
+            uint32_t branch = t ? quest_u(t + 0x3c, 4) : 0;
+            int finished = t && quest_u(data + 0x8700 + quest_u(t + 0x40, 4), 1) == 0xff;
+            if (!all && finished && branch && branch != 1) return quest_stop("this game already finished the purpose another way", event, done);
+            int can = t && branch && (finished || quest_type_forced(quest_u(t + 0x30, 4)));
+            if (all && t && branch && !can) return quest_stop("a task of the purpose is not one to force", event, done);
+            if (!all && branch == 1 && can) forced = 1;
+        }
+        if (!all && !forced) return quest_stop("no branch A task of the purpose is one to force", event, done);
+        forced = 0;
+        for (int k = 0; k < 4; k++) {
+            uint64_t t = tasks[k];
+            uint32_t branch = t ? quest_u(t + 0x3c, 4) : 0;
+            if (!t || !branch || (!all && (branch != 1 || forced))) continue;
+            forced = 1;
+            if (quest_u(data + 0x8700 + quest_u(t + 0x40, 4), 1) == 0xff) continue;
+            if (!quest_type_forced(quest_u(t + 0x30, 4))) { forced = 0; continue; }
+            done_value = 0xff;
+            rt_call(c, MOD_MAIN_BASE + FN_TASK_SET, 2, t, (uint64_t)(uintptr_t)&done_value);
+            rt_call(c, MOD_MAIN_BASE + FN_TASK_LOG, 2, t, (uint64_t)0);
+        }
+        // Once only: with a CallEvent it also puts the event in the manager's queue (+0x2a0).
+        uint32_t code = (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_PURPOSE_CHECK, 3, qm, entry, (uint64_t)0) & 0xff;
+        if (code < 1 || code > 6) return quest_stop("the game does not take the purpose as finished", event, done);
+        memset(list, 0, sizeof list);
+        // 1 and 2 flag the purpose, delete its tasks and start the next purpose in the same entry; 3 to 6 delete the
+        // tasks and leave the rest to the event (only the last purpose here has one).
+        rt_call(c, MOD_MAIN_BASE + FN_PURPOSE_END, 4, qm, (uint64_t)(uintptr_t)list, entry, (uint64_t)code);
+        done++;
+        // The quests whose new purpose was already finished, as main+0xce1020 handles them after a message.
+        uint64_t count = 0;
+        for (uint64_t k = 0; memcpy(&count, list + 0x20, 8), k < count && k < 16; k++) {
+            uint16_t quest = 0;
+            memcpy(&quest, list + 2 * k, 2);
+            uint64_t e = 0;
+            for (uint64_t node = world_rd64(qm + 0x70), guard = 0; node && guard < 1024; node = world_rd64(node), guard++)
+                if (quest_u(node + 0x10, 4) == quest) { e = node + 0x18; break; }
+            if (!e) continue;
+            uint32_t next = (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_PURPOSE_CHECK, 3, qm, e, (uint64_t)1) & 0xff;
+            if (next >= 1 && next <= 6)
+                rt_call(c, MOD_MAIN_BASE + FN_PURPOSE_END, 4, qm, (uint64_t)(uintptr_t)list, e, (uint64_t)again[next - 1]);
+        }
+        if (code > 2 && i + 1 < steps) return quest_stop("the purpose waits for its event", event, done);
+    }
+    rt_log("mp: completed %d main-story purposes so this game's quest starts %s", done, event);
+    return done;
+}
+
 void mp_story_cancel_join(void) {
     if (story.join_active) {
         story.join_active = 0;
@@ -320,6 +479,11 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
     }
 
     int wait = 0, with_here = 0, my_slot = mp_slot_of(me->chr);
+    if (now != story.level_point) {
+        for (int t = 0; t < MP_SEEN; t++)
+            if (story.seen[t].level && story.seen[t].level == story.level_point) story.seen[t].level = now;
+        story.level_point = now;
+    }
     // A starter can finish several movies while a follower is still loading the first one.
     for (int k = 0; playing && mine >= 0 && k < MP_STORY_RING; k++) {
         const MpStorySkip *skip = &v->skipped[k];
@@ -357,6 +521,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         if (idx < 0 && free_idx >= 0) {
             idx = free_idx;
             story.seen[idx].event = 0;
+            story.seen[idx].level = 0;
         }
         int starts = can_join && !*story.with && mate && !p->event_follower && p->event_id && p->event_id != story.last_id &&
                      (idx < 0 || story.seen[idx].event != p->event_id);
@@ -379,6 +544,17 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             snprintf(story.with, sizeof story.with, "%s", name);
             rt_log("mp: %s plays the story event %s from this point of the story; you are moved there, where this game's story starts it",
                    name, event);
+        }
+        // A member this game was level with went on without it: their scene was over before this game could join (a
+        // skip takes a second), or this game was busy. The game's quest code finishes this game's step and the game
+        // plays the next scene itself, until the two are level again. Level means this game saw the member on this map
+        // at its own story point or an earlier one: a friend who arrives far ahead in the story pulls nobody along.
+        if (idx >= 0 && mine >= 0 && mp_party_find(&v->party, name) >= 0 && p->story && p->story <= now) story.seen[idx].level = now;
+        else if (idx >= 0 && mine >= 0 && mp_party_find(&v->party, name) >= 0 && can_join && !*story.with && p->story > now && story.seen[idx].level == now &&
+                 mp_elapsed_ns(now_ns, story.catch_at) >= CATCH_UP_NS) {
+            story.catch_at = now_ns;
+            if (quest_step_complete(c, g, NULL))
+                rt_log("mp: %s went on from point %u of the story without this game; its step is finished so it plays the next scene", name, now);
         }
         if (mate && *story.with && mp_name_eq(story.with, name)) {
             with_here = 1;
@@ -413,12 +589,12 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                 // Keep the native Talk prompt available. A blind interact can open an unrelated camp or container.
                 if (held || (story.join_at != now_ns && mp_dist2(me->pos, story.join_pos) > 0.25f)) story.join_restore = 0;
                 with_here = mp_elapsed_ns(now_ns, story.join_at) < JOIN_TIMEOUT_NS;
-                // An event that follows a finished quest step, not a place, starts only in a game that finished the
-                // step itself; one that was moved here mid-step would stay a story point behind for good.
+                // The scene belongs to a step of the main story, and this game starts it only when its own copy of the
+                // step is finished: it was brought here, so it never walked into its own area or ended its own fight.
+                // The game's quest code finishes the step, and then starts the scene itself.
                 if (!story.join_asked && mp_elapsed_ns(now_ns, story.join_at) >= JOIN_ASK_NS) {
                     story.join_asked = 1;
-                    snprintf(story.join_event, sizeof story.join_event, "%s", event);
-                    play = story.join_event;
+                    quest_step_complete(c, g, event);
                 }
             } else if (!*event && !playing) {
                 with_here = 0;
@@ -471,8 +647,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
     rt_call(c, MOD_MAIN_BASE + FN_ASK_NEW, 1, (uint64_t)(uintptr_t)story.ask);
     rt_call(c, MOD_MAIN_BASE + FN_ASK_NAME, 2, (uint64_t)(uintptr_t)story.ask, (uint64_t)(uintptr_t)play);
     rt_call(c, MOD_MAIN_BASE + FN_ASK, 2, events, (uint64_t)(uintptr_t)story.ask);
-    if (play == story.join_event) rt_log("mp: this game's story does not start %s here; it plays it with %s, from point %u of the story", play, story.with, story.point);
-    else rt_log("mp: plays the story event %s for the test tool, from point %u of the story", play, story.point);
+    rt_log("mp: plays the story event %s for the test tool, from point %u of the story", play, story.point);
 }
 
 // ---- shared drops and pickups

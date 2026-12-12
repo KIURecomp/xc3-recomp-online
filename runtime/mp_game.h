@@ -125,6 +125,14 @@
 #define FN_TUTORIAL      0xe6321cull    // show tutorial (manager, &id, &0, force)
 #define FN_EVENTS        0xe8a3ccull    // event system getter (&world; queue at +0xb48: first +0x58, end +0x60)
 #define FN_EVENT_NAME    0x34e28cull    // event name string (queued_event)
+#define SYS_QUEST        0x1b51878ull   // GOT slot int -> quest manager (getter main+0xe8a45c)
+#define FN_TASK_SET      0xcef23cull    // set a quest task's progress (task, &u32 value); 0xff = done
+#define FN_TASK_LOG      0xcef340ull    // show the task's progress in the quest log (task, 0)
+#define FN_PURPOSE_CHECK 0xce4fb4ull    // are the purpose's tasks done? (qm, entry, 0) -> 0 no, 1..6 yes; queues CallEvent
+#define FN_PURPOSE_END   0xce519cull    // act on that result (qm, list, entry, code): flag the purpose, start the next
+#define TAB_QST_LIST     0xdc           // ids of the BDAT tables the game keeps under SYS_DATA + 0x23a000
+#define TAB_QST_PURPOSE  0xdd
+#define TAB_QST_TASK     0xde
 #define FN_ASK_NEW       0x3a5514ull    // init event request (ask[0x400])
 #define FN_ASK_NAME      0x3a57a8ull    // set event request name (ask, name)
 #define FN_ASK           0x3a47d0ull    // submit event request (events, ask)
