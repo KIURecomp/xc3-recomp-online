@@ -31,6 +31,8 @@ uint64_t world_rd64(uint64_t at) {
 }
 uint64_t mp_game_system(uint64_t g, uint64_t slot) { return slot == SYS_DATA ? (uintptr_t)game_data : slot == 0x1b517e8; }
 uint32_t mp_body_of(uint64_t g, int slot) { return 1; }
+static int spectating;
+int mp_game_spectating(void) { return spectating; }
 void mp_entity_place(Cpu *c, uint64_t g, uint32_t body, const float pos[3], float yaw, float alpha, int move) { placements++; }
 
 int plat_mem_read(uint64_t at, void *dst, size_t size) {
@@ -177,6 +179,27 @@ static void Check_Field_Join(void) {
     }
 }
 
+// A member watching a character someone else holds joins that member's scene only as a spectator.
+static void Check_Spectator_Join(void) {
+    memset(&story, 0, sizeof story);
+    MpPose *peer = &view.peers[0].pose;
+    view.party.owner[0] = 0;
+    local_x = 0, held = 0;
+    peer->event_id = 10200;
+    int before = placements;
+    Tick(0, 0);
+    assert(placements == before);
+    spectating = 1;
+    Tick(0, 0);
+    assert(placements == before + 1 && !taken);
+    mp_story_cancel_join();
+    spectating = 0;
+    view.party.owner[0] = 1;
+    peer->event_id = 0;
+    clock_ns += JOIN_TIMEOUT_NS;
+    Tick(0, 0);
+}
+
 static void Check_Late_Skips(void) {
     memset(&story, 0, sizeof story);
     MpPose *peer = &view.peers[0].pose;
@@ -234,6 +257,7 @@ int main(void) {
     Check_Scenes();
     Check_Flags();
     Check_Field_Join();
+    Check_Spectator_Join();
     Check_Late_Skips();
     Check_Story_Hero();
     puts("story sync checks passed");

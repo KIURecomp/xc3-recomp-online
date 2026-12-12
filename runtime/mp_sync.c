@@ -14,11 +14,14 @@
 
 #define BUILD_OUT_NS    250000000ull    // rate-limit outbound build scans to ~4 Hz unless roster changed
 #define JOIN_TIMEOUT_NS 5000000000ull   // max wait for a peer's event to start in our story before reverting
+#define JOIN_ASK_NS 2000000000ull       // after this long the follower plays the event itself: its own story does not start it
 
 typedef struct {
     uint8_t ask[0x400];
     uint8_t before[FLAGS_END - FLAGS_1BIT];   // the game's flags when this run of story events began
     uint8_t played, presses, done, with_joined, join_active, join_restore, skipping;
+    uint8_t join_asked;            // this join already played the event itself
+    char join_event[MP_NAME];      // that event's name, for the request
     struct { char name[MP_NAME]; uint32_t event; } seen[MP_SEEN];
     char with[MP_NAME], last[MP_NAME];
     char followed[MP_NAME];   // whose scenes this game followed last, until the two games' results are compared
@@ -333,7 +336,8 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         *take_buttons = btn = 1u << B_X;
         break;
     }
-    int can_join = field && mine >= 0 && my_slot >= 0 && v->party.owner[my_slot] == mine;
+    // A member with no playable character (the holder of the Hero slot alone) watches someone else's: it joins too.
+    int can_join = field && mine >= 0 && my_slot >= 0 && (v->party.owner[my_slot] == mine || mp_game_spectating());
     if (!field && !playing) mp_story_cancel_join();
     for (int t = 0; t < MP_SEEN; t++) {
         if (!story.seen[t].name[0]) continue;
@@ -368,6 +372,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             memcpy(story.join_pos, p->pos, 12);
             story.join_at = now_ns;
             story.join_active = story.join_restore = 1;
+            story.join_asked = 0;
             mp_entity_place(c, g, story.join_body, p->pos, p->yaw, 1, 1);
             story.replay_buttons = 0;
             story.with_joined = 0;
@@ -408,6 +413,13 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                 // Keep the native Talk prompt available. A blind interact can open an unrelated camp or container.
                 if (held || (story.join_at != now_ns && mp_dist2(me->pos, story.join_pos) > 0.25f)) story.join_restore = 0;
                 with_here = mp_elapsed_ns(now_ns, story.join_at) < JOIN_TIMEOUT_NS;
+                // An event that follows a finished quest step, not a place, starts only in a game that finished the
+                // step itself; one that was moved here mid-step would stay a story point behind for good.
+                if (!story.join_asked && mp_elapsed_ns(now_ns, story.join_at) >= JOIN_ASK_NS) {
+                    story.join_asked = 1;
+                    snprintf(story.join_event, sizeof story.join_event, "%s", event);
+                    play = story.join_event;
+                }
             } else if (!*event && !playing) {
                 with_here = 0;
             } else if (!playing && story.join_active) {
@@ -459,7 +471,8 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
     rt_call(c, MOD_MAIN_BASE + FN_ASK_NEW, 1, (uint64_t)(uintptr_t)story.ask);
     rt_call(c, MOD_MAIN_BASE + FN_ASK_NAME, 2, (uint64_t)(uintptr_t)story.ask, (uint64_t)(uintptr_t)play);
     rt_call(c, MOD_MAIN_BASE + FN_ASK, 2, events, (uint64_t)(uintptr_t)story.ask);
-    rt_log("mp: plays the story event %s for the test tool, from point %u of the story", play, story.point);
+    if (play == story.join_event) rt_log("mp: this game's story does not start %s here; it plays it with %s, from point %u of the story", play, story.with, story.point);
+    else rt_log("mp: plays the story event %s for the test tool, from point %u of the story", play, story.point);
 }
 
 // ---- shared drops and pickups
