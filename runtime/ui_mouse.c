@@ -1521,7 +1521,7 @@ static void screen_tips_and_tutorial(Cpu *c, uint64_t win, int is_tut) {
     if (is_tut) {
         int32_t kind = 0;
         plat_mem_read(win + 0xd28, &kind, 4);
-        uint64_t tw = kind == 5 ? world_rd64(win + 0xac8) : 0;
+        uint64_t tw = kind == 5 ? world_rd64(win + 0xb50) : 0;   // the tips card of the first slot
         if (!tw) return;
         uint64_t inner = world_rd64(tw + 0x4a0);
         uint32_t n = 0;
