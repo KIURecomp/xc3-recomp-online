@@ -55,7 +55,9 @@ unlocks follow your save.
 - Tutorials use the local game's scripted conditions. When a lesson calls for a specific character's Art, their
   holder's action counts for party members on the same lesson and enemy.
 - Nearby players at the same story point can join a scene. For an NPC conversation, use the local Talk prompt.
-  The starter's dialogue choices and skip input are shared. After a scene it followed, a game logs any difference
+  The starter's dialogue choices and skip input are shared. A member who is spectating joins too. A game whose own
+  story does not start the scene within two seconds plays it itself: a scene that follows a finished quest step
+  starts only where that step was finished. After a scene it followed, a game logs any difference
   from the starter's story point or flag changes. Event Theater replays stay local. If the story moves the
   leader to another map, **Follow** offers travel to a landmark on that map once you have visited it.
 - Nearby party members share the leader's clock and weather. Opening a menu out of combat pauses your own game
