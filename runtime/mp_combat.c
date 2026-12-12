@@ -904,6 +904,12 @@ static void inject_action(uint64_t actor, uint8_t kind, uint8_t aslot, uint8_t f
         uint64_t status = world_rd64(actor + 0x38);
         aslot %= 3;   // the auto-attack has three steps; a peer's byte goes no further into the game's table
         uint64_t entry = status ? status + 0xa8 + aslot * 0x30 : 0; // main+0x1951d4
+        // The auto-attack state (main+0x1c9ccc) looks the step's art up in the Arts table without a bounds check, and
+        // the game's own request (main+0x1bddf4) refuses a step with no art. A peer's step this character has no art
+        // for (an empty slot has id 0, the "none" slot type 2) is dropped: entering it reads outside the table.
+        uint16_t art = 0;
+        uint8_t type = 0xff;
+        if (!entry || !plat_mem_read(entry + 0x22, &art, 2) || !plat_mem_read(entry + 0x24, &type, 1) || !art || type > 1) return;
         uint8_t aid8 = 0;
         uint16_t aid = (entry && plat_mem_read(entry + 0x2c, &aid8, 1) && aid8) ? aid8 : (uint16_t)(0xb + aslot);
         uint32_t idx32 = aslot;
