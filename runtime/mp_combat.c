@@ -18,6 +18,7 @@
 #define CHAIN_FACE_MASK ((1u << B_A) | (1u << B_B) | (1u << B_X) | (1u << B_Y))
 #define CHAIN_ART_MASK  ((1u << B_X) | (1u << B_Y) | (1u << B_B))
 #define CHAIN_BARRIER_NS (5 * SEC_NS)
+#define CHAIN_STALL_NS (60 * SEC_NS)   // the longest a choice waits for a game that does not catch up
 #define CHAIN_TP_REMOTE (UINT64_C(1) << 63)
 #define CHAIN_TP_READY (UINT64_C(1) << 62)
 #define CHAIN_TP_CUE (UINT64_C(1) << 61)
@@ -2771,6 +2772,7 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                     waiting_party = 1;
                 }
             }
+            if (mp_elapsed_ns(now, ch.barrier_at) >= CHAIN_STALL_NS) waiting_party = ch.wait_finish = 0;
         }
 
         const MpPick *next = NULL;

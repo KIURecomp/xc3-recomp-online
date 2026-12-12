@@ -140,7 +140,7 @@ static void cursor_apply(void) {
         rt_log("input: relative mouse mode %s failed (%s)", want ? "on" : "off", SDL_GetError());
         return;
     }
-    if (!want) SDL_WarpMouseInWindow(win, drag_origin_x, drag_origin_y);
+    if (!want && focused) SDL_WarpMouseInWindow(win, drag_origin_x, drag_origin_y);   // not into a window left behind
     plat_xchg32(&mouse_dx, 0);
     plat_xchg32(&mouse_dy, 0);
     rem_x = rem_y = 0;
