@@ -8,9 +8,10 @@
 // exists: the Vulkan instance asks for SDL's surface extensions first (gfx_window_vk_extensions), the window comes with
 // gfx_window_start (wsys_open).
 //
-// XC3_WINDOW_SIZE is in pixels. On a display that scales windows (Wayland, HiDPI) the window asks for its pixels in
-// the display's units (SDL_GetWindowDisplayScale), and SDL reports mouse positions in those units: input_sdl.c and the
-// menu scale them back (gfx_window_sdl_density).
+// XC3_WINDOW_SIZE is in pixels. Where a window's units are larger than pixels (Wayland on a scaled display) the window
+// asks for its pixels in those units, and SDL reports mouse positions in them: input_sdl.c and the menu scale them back
+// (gfx_window_sdl_density). The units come from the pixel density: the display scale also holds X11's content scale,
+// which leaves the units pixels.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -77,9 +78,9 @@ static int is_fullscreen(void) { return (SDL_GetWindowFlags(g_win) & SDL_WINDOW_
 
 // The window's size in its units for w x h pixels.
 static void set_pixel_size(int w, int h) {
-    float scale = SDL_GetWindowDisplayScale(g_win);
-    if (!(scale > 0)) scale = 1;
-    SDL_SetWindowSize(g_win, (int)(w / scale + 0.5f), (int)(h / scale + 0.5f));
+    float density = SDL_GetWindowPixelDensity(g_win);
+    if (!(density > 0)) density = 1;
+    SDL_SetWindowSize(g_win, (int)(w / density + 0.5f), (int)(h / density + 0.5f));
 }
 
 static void set_fullscreen(int on) {
