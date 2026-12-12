@@ -7,7 +7,9 @@ static uint64_t clock_ns = 1, held, guest_held;
 static uint32_t event_id, point = 1001, theater_type = 97;
 static uint8_t theater_registered, theater_playing;
 static float local_x;
-static uint8_t page[0x1000];
+static uint8_t page[0x1000], game_data[FLAGS_END];
+static const char *logged;   // the last log line's format
+static uint32_t local_set;
 static MpView view;
 static int taken, placements;
 
@@ -19,7 +21,7 @@ uint64_t input_held(void) { return held; }
 uint64_t input_guest_held(void) { return guest_held; }
 void plat_mutex_lock(PlatMutex *lock) {}
 void plat_mutex_unlock(PlatMutex *lock) {}
-void rt_log(const char *format, ...) {}
+void rt_log(const char *format, ...) { logged = format; }
 uint32_t world_event(void) { return event_id; }
 uint64_t world_rd64(uint64_t at) {
     if (at == MOD_MAIN_BASE + 0x1b64a90) return (uintptr_t)&theater_registered;
@@ -27,7 +29,7 @@ uint64_t world_rd64(uint64_t at) {
     assert(0);
     return 0;
 }
-uint64_t mp_game_system(uint64_t g, uint64_t slot) { return slot == 0x1b517e8; }
+uint64_t mp_game_system(uint64_t g, uint64_t slot) { return slot == SYS_DATA ? (uintptr_t)game_data : slot == 0x1b517e8; }
 uint32_t mp_body_of(uint64_t g, int slot) { return 1; }
 void mp_entity_place(Cpu *c, uint64_t g, uint32_t body, const float pos[3], float yaw, float alpha, int move) { placements++; }
 
@@ -52,6 +54,7 @@ static void Tick(uint32_t id, unsigned flags) {
     taken = 0;
     mp_story_share(NULL, 0, &view, &local, &taken, &buttons);
     guest_held = taken ? buttons : held;
+    local_set = local.set;
     if (theater_playing && id) assert(!local.event_id && !local.event[0] && (local.flags & MP_POSE_PAUSED));
     else assert(local.event_id == id && (!id || local.event_held == guest_held));
 }
@@ -122,6 +125,32 @@ static void Check_Scenes(void) {
     Tick(10020, 0);
     assert(!taken && !placements);
     theater_playing = 0;
+}
+
+// A follower whose scene changed other game flags than the starter's says so once both are done with it. A starter
+// who is past a later scene by then is not compared.
+static void Check_Flags(void) {
+    static const uint32_t other[] = {0, 1, 0x10001};   // the same flags, other flags, a later scene
+    MpPose *peer = &view.peers[0].pose, before = *peer;
+    for (int k = 0; k < 3; k++) {
+        memset(&story, 0, sizeof story);
+        peer->event_id = 10030;
+        strcpy(peer->event, "#10030");
+        Tick(10030, 0);
+        assert(taken && story.with_joined);
+        game_data[FLAGS_1BIT + 9] ^= 4;
+        Tick(0, 0);
+        assert(local_set >> 16 == 10030 && mp_game_story_wait());
+        peer->event_id = 0;
+        peer->event[0] = 0;
+        peer->set = local_set ^ other[k];
+        logged = NULL;
+        Tick(0, 0);
+        assert(!story.with[0] && !logged);
+        Tick(0, 0);
+        assert(!logged == (k != 1));
+    }
+    *peer = before;
 }
 
 static void Check_Field_Join(void) {
@@ -203,6 +232,7 @@ static void Check_Story_Hero(void) {
 
 int main(void) {
     Check_Scenes();
+    Check_Flags();
     Check_Field_Join();
     Check_Late_Skips();
     Check_Story_Hero();

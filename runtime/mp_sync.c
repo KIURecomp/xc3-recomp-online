@@ -17,15 +17,17 @@
 
 typedef struct {
     uint8_t ask[0x400];
+    uint8_t before[FLAGS_END - FLAGS_1BIT];   // the game's flags when this run of story events began
     uint8_t played, presses, done, with_joined, join_active, join_restore, skipping;
     struct { char name[MP_NAME]; uint32_t event; } seen[MP_SEEN];
     char with[MP_NAME], last[MP_NAME];
+    char followed[MP_NAME];   // whose scenes this game followed last, until the two games' results are compared
     uint16_t point, last_point, was_btn, replay_buttons;
     uint16_t ring[MP_STORY_RING];
     float pre_pos[3], pre_yaw;
     uint8_t has_pre;
     float join_pos[3], join_prev_pos[3], join_prev_yaw;
-    uint32_t join_map, join_body, last_id;
+    uint32_t join_map, join_body, last_id, set;
     uint64_t wait_at, join_at, entered_at, previous_exit;
     struct { uint32_t id; uint64_t ns; } finished[MP_STORY_RING];
     uint8_t finishes;
@@ -228,11 +230,25 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
     int playing = ev_id != 0, mine = mp_me_in(&v->party);
     int field = !playing && !(me->flags & (MP_POSE_BATTLE | MP_POSE_PAUSED));
     int new_event = playing && (!story.played || ev_id != story.last_id);
+    uint64_t data = mp_game_system(g, SYS_DATA);
+    const uint8_t *flags = data ? (const uint8_t *)(uintptr_t)(data + FLAGS_1BIT) : NULL;
     if (story.played && story.last_id != ev_id) {
         unsigned slot = story.finishes++ % MP_STORY_RING;
         story.finished[slot].id = story.last_id;
         story.finished[slot].ns = now_ns;
     }
+    if (flags && playing && !story.played) {
+        memcpy(story.before, flags, sizeof story.before);
+        story.followed[0] = 0;
+        story.set = 0;
+    } else if (flags && !playing && story.played) {
+        // The last event's id over a checksum of the flag bits the run changed. The other bits are each save's own.
+        uint32_t h = 2166136261u;
+        for (uint32_t i = 0; i < sizeof story.before; i++)
+            if (flags[i] != story.before[i]) h = (h ^ i ^ (uint32_t)(flags[i] ^ story.before[i]) << 24) * 16777619u;
+        story.set = story.last_id << 16 | ((h ^ h >> 16) & 0xffff);
+    }
+    me->set = story.set;
     me->event_id = ev_id;
     if (!playing) {
         story.point = now;
@@ -393,12 +409,16 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                 if (held || (story.join_at != now_ns && mp_dist2(me->pos, story.join_pos) > 0.25f)) story.join_restore = 0;
                 with_here = mp_elapsed_ns(now_ns, story.join_at) < JOIN_TIMEOUT_NS;
             } else if (!*event && !playing) {
-                if (story.with_joined && p->story != now)
-                    rt_log("mp: story point mismatch with %s: local %u, remote %u", name, now, p->story);
                 with_here = 0;
             } else if (!playing && story.join_active) {
                 with_here = 0;
             }
+        }
+        // The scenes this game followed are over in both games, wherever they left the starter.
+        if (story.set && p->set >> 16 == story.set >> 16 && mp_name_eq(story.followed, name)) {
+            if (p->story != now) rt_log("mp: story point mismatch with %s: local %u, remote %u", name, now, p->story);
+            else if (p->set != story.set) rt_log("mp: story event %u changed other flags here than for %s", story.set >> 16, name);
+            story.followed[0] = 0;
         }
         wait |= mate && field && story.last_id && p->event_id == story.last_id && p->story == story.last_point;
         if (idx >= 0) {
@@ -410,6 +430,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         if (story.join_active && story.join_restore && field && !held && me->map == story.join_map && mp_dist2(me->pos, story.join_pos) <= 0.25f &&
             my_slot >= 0 && mp_body_of(g, my_slot) == story.join_body)
             mp_entity_place(c, g, story.join_body, story.join_prev_pos, story.join_prev_yaw, 1, 1);
+        if (story.with_joined) memcpy(story.followed, story.with, MP_NAME);
         story.with[0] = 0;
         story.with_joined = 0;
         story.join_active = 0;

@@ -259,6 +259,7 @@ typedef struct {
     uint8_t event_follower;         // taking story input from a party member
     uint16_t press_ring[MP_STORY_RING];   // recent button presses (oldest..newest indexed by presses % MP_STORY_RING)
     uint8_t presses;                      // total button press count (wraps at 256)
+    uint32_t set;   // the last story event they played, over a checksum of the flags its run of scenes changed; 0 during one
     uint8_t timed;
     uint32_t relay_offset_ms;   // adding this to sample_ms places it on the relay's monotonic clock
     uint32_t state_ms;          // native battle state can precede the latest motion at the relay

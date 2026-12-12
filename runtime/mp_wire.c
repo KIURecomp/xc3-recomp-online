@@ -384,7 +384,7 @@ void mp_pose_put(MpOut *o, const MpPose *p) {
     }
     mp_put_u32(o, p->sample_ms);
     if (p->flags & MP_POSE_BATTLE) mp_put_u32(o, p->state_ms);
-    put_u16(o, p->story);
+    put_u16(o, p->story), mp_put_u32(o, p->set);
     if (has_event) {
         mp_put_str(o, p->event), mp_put_u8(o, p->presses);
         mp_put_u32(o, p->event_id), put_u16(o, p->event_held), mp_put_u8(o, p->event_follower);
@@ -547,7 +547,7 @@ int mp_pose_get(MpPose *p, MpIn *in) {
     }
     p->sample_ms = mp_get_u32(in);
     p->state_ms = (wflags & MP_POSE_BATTLE) ? mp_get_u32(in) : p->sample_ms;
-    p->story = get_u16(in);
+    p->story = get_u16(in), p->set = mp_get_u32(in);
     if (wflags & MP_POSE_HAS_EVENT) {
         mp_get_str(in, p->event), p->presses = (uint8_t)mp_get_u8(in);
         p->event_id = mp_get_u32(in), p->event_held = get_u16(in), p->event_follower = (uint8_t)mp_get_u8(in);
@@ -635,7 +635,7 @@ static int effects_changed(const MpEffect *a, const MpEffect *b, unsigned count)
 int mp_pose_needs_keyframe(const MpPose *a, const MpPose *b) {
     if (!a->map || ((a->flags ^ b->flags) & ~MP_POSE_DRAWN) ||
         a->region[0] != b->region[0] || a->region[1] != b->region[1] || a->weather != b->weather || a->clock != b->clock ||
-        a->fused != b->fused || a->fused_forms != b->fused_forms || a->gauge != b->gauge || a->story != b->story || strncmp(a->event, b->event, MP_NAME) ||
+        a->fused != b->fused || a->fused_forms != b->fused_forms || a->gauge != b->gauge || a->story != b->story || a->set != b->set || strncmp(a->event, b->event, MP_NAME) ||
         a->grants_n != b->grants_n || b->grants_n > MP_GRANTS || mp_pose_jumped(a, b)) return 1;
     for (int pair = 0; pair < 3; pair++) {
         uint8_t was = a->fused_heat[pair], now = b->fused_heat[pair];
