@@ -16,9 +16,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+import msys2
+
 ROOT = Path(__file__).resolve().parent.parent
 EXE = ROOT / "build" / "xlate" / ("xc3_xlate.exe" if os.name == "nt" else "xc3_xlate")
-SPIRV_VAL = (Path(r"C:\msys64\ucrt64\bin\spirv-val.exe") if os.name == "nt"
+SPIRV_VAL = (msys2.UCRT / "spirv-val.exe" if os.name == "nt"
              else Path(shutil.which("spirv-val") or "/usr/bin/spirv-val"))
 
 PT = 7 << 16  # predicate "always"

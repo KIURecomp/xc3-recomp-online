@@ -1,22 +1,18 @@
 """Exercise the game's multiplayer callbacks without game files."""
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'recomp'))
-from layout import FIRST_BASE, write
+sys.path[:0] = [str(ROOT / 'recomp'), str(ROOT / 'tools')]
+from layout import FIRST_BASE, write  # noqa: E402
+from msys2 import clang_env  # noqa: E402
 
 
 def main():
-    env = dict(os.environ)
-    if os.name == 'nt':
-        ucrt = Path(env.get('MSYS2_ROOT', r'C:\msys64')) / 'ucrt64/bin'
-        env['PATH'] = str(ucrt) + os.pathsep + env['PATH']
-    cc = env.get('CC') or shutil.which('clang', path=env['PATH']) or 'clang'
+    cc, env = clang_env()
     (ROOT / 'build').mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=ROOT / 'build', prefix='story-check-') as temp:
         work = Path(temp)
@@ -28,7 +24,7 @@ def main():
             subprocess.run([cc, '-O1', '-ffunction-sections', '-fdata-sections', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables',
                             '-Wl,--gc-sections', '-I', ROOT / 'runtime', '-I', work, ROOT / 'tests' / (name + '.c'),
                             ROOT / 'runtime/mp_party.c', *(ROOT / 'runtime' / src for src in sources), '-o', exe], env=env, check=True)
-            subprocess.run([exe], env=env, check=True)
+            subprocess.run([exe], env=env, check=True, timeout=120)
 
 
 if __name__ == '__main__':

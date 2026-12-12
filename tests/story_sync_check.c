@@ -94,9 +94,9 @@ static void Check_Scenes(void) {
     assert(taken && !guest_held && story.presses == 1 && story.ring[0] == accept);
     peer->story = point;
     Tick(0, 0);
-    assert(taken && mp_game_story_wait(NULL));
+    assert(taken && mp_game_story_wait());
     Tick(0, MP_POSE_BATTLE);
-    assert(!taken && !mp_game_story_wait(NULL));
+    assert(!taken && !mp_game_story_wait());
     peer->event_id = 0;
     peer->event[0] = 0;
     Tick(0, 0);

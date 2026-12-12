@@ -34,7 +34,7 @@ Menu footers and the battle Arts palette update as you switch devices or change 
 | Plus | Start | Tab |
 | Minus | Back | M |
 
-Esc is unbound in the game; it opens the settings menu and releases the mouse cursor (see Mouse camera). Z and X duplicate ZL and ZR so menu pages turn with two neighbouring keys; the menu tabs (L, R) are Q and R. The mouse wheel is unbound. The bindings are the tables of `input_map` in `runtime/input_map.c`: the keys (platform-neutral key ids) and one gamepad table per layout (gamepad inputs by position); `runtime/input.c` and the window backend translate keyboard, mouse and SDL buttons.
+Esc is unbound in the game; it opens the settings menu. Z and X duplicate ZL and ZR so menu pages turn with two neighbouring keys; the menu tabs (L, R) are Q and R. The mouse wheel zooms the camera (ZL with the right stick). The bindings are the tables of `input_map` in `runtime/input_map.c`: the keys (platform-neutral key ids) and one gamepad table per layout (gamepad inputs by position); `runtime/input.c` and the window backend translate keyboard, mouse and SDL buttons.
 
 ## MMO controls
 
@@ -54,13 +54,13 @@ Select **MMO** (default) or **Classic** on the Controls tab, or set `kbm_style` 
 | Shift + 1–6 | Fusion Art (`ZR` + corresponding art) |
 | Q / E | Interlink (`D-Left`) / Talent Art (`A`); in menus: prev / next tab or character (`L` / `R`) |
 | Tab / Shift + Tab | cycle target forward (`R`) / reverse (`L`) |
-| ALT + 1–7 / ALT + scroll | switch to or cycle controlled party member (SP: absolute party order; MP: player's assigned characters) |
+| ALT + 1–6 / ALT + scroll | switch to or cycle controlled party member (SP: absolute party order; MP: player's assigned characters) |
 | CTRL + 1–4 | Party Tactics: Focus Target (`ZL+Up`), Fusion First (`ZL+Right`), Follow Leader (`ZL+Down`), Combo Route (`ZL+Left`) |
 | F / G | Interact / Revive (`A`) & Menu Accept (1) / Camera Attention (`ZR`) & Menu Accept (2) |
 | Z / T | Combat Dash (`R3`) / Chain Attack (`Plus`) in battle |
 | M / R | toggle the overlay map / auto-run. Auto-run continues while the window is unfocused. Press R again or move to stop. Hold RMB to steer with the camera or LMB to look around. |
 | P or Mouse Back | menu Plus action, including Pin Items |
-| Esc / B | Pause (`Plus`) / Main Menu (`X`); `F1` still opens/closes the host settings menu |
+| Esc / B | Pause (`Plus`) / Main Menu (`X`); `F1` opens and closes the settings menu |
 | J / O / Y / C / ' / ; / ] / I / K | Direct shortcuts to Quests, Area Map, Route Guide toggle, Characters (also Menu Back in menus), Training Drills, Tips, Options, Items, and Save |
 
 Every MMO action (movement, arts, combat, menu navigation, and direct shortcuts) is rebindable via `mmo_bind_<action>`
@@ -105,7 +105,9 @@ bind_Y = pad:north, key:mouse_l, key:y
 
 The field, battle and ship cameras use raw mouse movement and respect XC3's inversion, pitch limits and target lock.
 Set `XC3_MOUSE_SENS` from 0 to 10 (default 1). Higher values turn faster. Zero disables mouse look and drag capture.
-Losing focus, minimizing, pressing Esc or F11, or moving or resizing the window releases the cursor.
+The cursor stays free in both styles: hold the left or right mouse button in the field and drag to turn the camera.
+The cursor is hidden during the drag and returns where it was. Losing focus, opening a menu, F11, or moving or
+resizing the window ends the drag.
 
 The stick direction bits (`StickLLeft` to `StickRDown`) are derived from the sticks at 50% deflection. A gamepad plugged in later is picked up within one second; with none connected the log says `input: no gamepad`.
 

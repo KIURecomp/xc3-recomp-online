@@ -116,8 +116,6 @@ static int shown_layout(void) {
     return l >= 0 ? l : input_pad_layout_pick(cfg_value("XC3_PAD_LAYOUT"));
 }
 
-static bool is_mmo_style(void) { return !strcmp(cfg_value("XC3_KBM_STYLE"), "mmo"); }
-
 int binds_prompt(uint16_t buttons, bool hold, int menu, bool battle, int secondary, char *out, size_t size) {
     static unsigned version = ~0u;
     static InputMap bindings;
@@ -132,7 +130,7 @@ int binds_prompt(uint16_t buttons, bool hold, int menu, bool battle, int seconda
     int count = 0, shape = 0;
     if (!pad && input_mmo_active()) {
         count = input_mmo_prompt(&mmo, buttons, menu, battle, secondary, inputs);
-        if ((!count && menu == MMO_MENU) || (hold && menu == MMO_MENU && secondary >= 0 && buttons == (1u << secondary))) {
+        if (menu == MMO_MENU && (!count || (hold && secondary >= 0 && buttons == (1u << secondary)))) {
             inputs[0] = KEY_MOUSE_L;
             count = 1;
         }
@@ -171,29 +169,24 @@ int binds_prompt(uint16_t buttons, bool hold, int menu, bool battle, int seconda
     return shape >= PAD_LABEL_CROSS ? shape : 1;
 }
 
-static void write_binding(const char *key, const char *line) {
-    const char *current = cfg_get(key);
-    if (!strcmp(line, current ? current : "")) return;
-    if (*line) cfg_set(key, line);
-    else cfg_reset(&key, 1);
+// The settings key of an action's row without XC3_: BIND_<name>, or MMO_BIND_<name> for an action of the MMO style.
+static const char *bind_key(int a, bool mmo, char *out, size_t n) {
+    snprintf(out, n, "%s%s", mmo ? "MMO_BIND_" : "BIND_", mmo ? input_mmo_action_name(a) : input_action_name(a));
+    return out;
 }
 
-static void write_lines(const InputMap *m) {
-    for (int a = 0; a < ACTION_COUNT; a++) {
-        char var[40], line[256];
-        snprintf(var, sizeof var, "XC3_BIND_%s", input_action_name(a));
-        input_map_line(m, a, line, sizeof line);
-        write_binding(var, line);
-    }
-    opt_save_soon();
-}
-
-static void write_mmo_lines(const MmoMap *m) {
-    for (int a = 0; a < MMO_ACTION_COUNT; a++) {
-        char var[48], line[256];
-        snprintf(var, sizeof var, "XC3_MMO_BIND_%s", input_mmo_action_name(a));
-        input_mmo_line(m, a, line, sizeof line);
-        write_binding(var, line);
+// Sets the XC3_BIND_* lines m gives or, with m NULL, the XC3_MMO_BIND_* lines mm gives: each line that differs from
+// the one set; a line at the defaults goes away.
+static void write_lines(const InputMap *m, const MmoMap *mm = nullptr) {
+    for (int a = 0; a < (m ? ACTION_COUNT : MMO_ACTION_COUNT); a++) {
+        char key[48], var[56], line[256];
+        snprintf(var, sizeof var, "XC3_%s", bind_key(a, !m, key, sizeof key));
+        if (m) input_map_line(m, a, line, sizeof line);
+        else input_mmo_line(mm, a, line, sizeof line);
+        const char *name = var, *now = cfg_get(var);
+        if (!strcmp(line, now ? now : "")) continue;
+        if (*line) cfg_set(var, line);
+        else cfg_reset(&name, 1);
     }
     opt_save_soon();
 }
@@ -213,7 +206,7 @@ static void change(int action, bool is_mmo_row, int cell, int id) {
         input_mmo_snapshot(&mm);
         int lost = input_mmo_set_key(&mm, action, cell, id);
         if (lost >= 0) set_note(action, true, UI_BINDS_TAKEN, key_label(id, buf, sizeof buf), input_mmo_action_label(lost));
-        write_mmo_lines(&mm);
+        write_lines(nullptr, &mm);
         return;
     }
     InputMap m;
@@ -231,18 +224,9 @@ static void change(int action, bool is_mmo_row, int cell, int id) {
 static void reset_binds(void) {
     char names[ACTION_COUNT + MMO_ACTION_COUNT][48];
     const char *keys[ACTION_COUNT + MMO_ACTION_COUNT];
-    int total = 0;
-    for (int a = 0; a < ACTION_COUNT; a++) {
-        snprintf(names[total], sizeof names[total], "BIND_%s", input_action_name(a));
-        keys[total] = names[total];
-        total++;
-    }
-    for (int a = 0; a < MMO_ACTION_COUNT; a++) {
-        snprintf(names[total], sizeof names[total], "MMO_BIND_%s", input_mmo_action_name(a));
-        keys[total] = names[total];
-        total++;
-    }
-    int n = cfg_reset(keys, total);
+    for (int i = 0; i < ACTION_COUNT + MMO_ACTION_COUNT; i++)
+        keys[i] = bind_key(i < ACTION_COUNT ? i : i - ACTION_COUNT, i >= ACTION_COUNT, names[i], sizeof names[i]);
+    int n = cfg_reset(keys, ACTION_COUNT + MMO_ACTION_COUNT);
     opt_save_soon();
     g_note_action = -1;
     rt_log("menu: reset %d button bindings", n);
@@ -250,7 +234,7 @@ static void reset_binds(void) {
 
 static void binding_row(int action, bool mmo, const char *const cells[3], const bool enabled[3]) {
     char key[48];
-    snprintf(key, sizeof key, "%s%s", mmo ? "MMO_BIND_" : "BIND_", mmo ? input_mmo_action_name(action) : input_action_name(action));
+    bind_key(action, mmo, key, sizeof key);
     const char *label = mmo ? input_mmo_action_label(action) : action_label(action);
     const char *note = g_note_mmo == mmo && g_note_action == action && plat_now_ns() < g_note_until ? g_note : nullptr;
     int cell = opt_bind_row(key, label, mmo ? UI_BINDS_MMO_NOTE : action_desc(action), cells, enabled, note);
@@ -316,9 +300,8 @@ static void capture_window(void) {
         ImGui::TextDisabled("%s", t);
         if (g_cap.done && now - g_cap.done > kDoneNs) {
             ImGui::CloseCurrentPopup();
-            char id[64];
-            if (g_cap.is_mmo_row) snprintf(id, sizeof id, "MMO_BIND_%s#%d", input_mmo_action_name(g_cap.action), g_cap.cell);
-            else snprintf(id, sizeof id, "BIND_%s#%d", input_action_name(g_cap.action), g_cap.cell);
+            char key[48], id[64];
+            snprintf(id, sizeof id, "%s#%d", bind_key(g_cap.action, g_cap.is_mmo_row, key, sizeof key), g_cap.cell);
             opt_focus_key(id);   // back on the cell it came from
             g_cap.action = -1;
         }
@@ -334,7 +317,7 @@ void binds_rows(float scale) {
     InputMap m;
     MmoMap mm;
     input_map_snapshot(&m);
-    bool mmo = is_mmo_style();
+    bool mmo = input_mmo_active();
     if (mmo) input_mmo_snapshot(&mm);
     int layout = shown_layout();
     opt_group(UI_BINDS_GROUP_BUTTONS);

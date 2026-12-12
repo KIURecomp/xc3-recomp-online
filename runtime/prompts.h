@@ -1,7 +1,12 @@
-// Button prompts for Xbox and PlayStation pads: the game's glyph atlases patched as RomFS reads them (prompts.c).
+// The game's interface textures as it reads them from RomFS (prompts.c): the button glyph atlases are patched to show
+// the pad in use and its button bindings, and the status icons are decoded for the menu's enemy list (ui/menu.cpp).
 #pragma once
 #include <stdint.h>
 
+// The status icons of the enemy list: cells of STATUS_ICON_SIZE pixels, STATUS_ICON_COLS to a row. The numbers under
+// STATUS_BREAK are the cells of the game's menu/image/icon_enhance.wilay, STATUS_BREAK to STATUS_BURST those of
+// icon_enemy_state.wilay; the states from STATUS_KNOCKBACK on have no cell and draw_foe_effect (ui/menu.cpp) draws
+// them. prompts_load_status decodes both files, read through the RomFS handle or from an add-on's copy.
 enum {
     STATUS_ICON_SIZE = 28, STATUS_ICON_COLS = 11, STATUS_ICON_ROWS = 7,
     STATUS_BREAK = 66, STATUS_TOPPLE, STATUS_LAUNCH, STATUS_DAZE, STATUS_SLEEP, STATUS_BIND, STATUS_SMASH, STATUS_BURST,

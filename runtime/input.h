@@ -14,8 +14,10 @@ uint64_t input_held(void);                  // local buttons delivered at the la
 int input_fusion_modifier(void);
 void input_take(int on, uint64_t buttons);   // multiplayer: the game gets these buttons and none of the player's
 uint64_t input_guest_held(void);             // buttons returned by the game's last controller read
-void input_tour(uint64_t buttons, int32_t rx);   // tour.c: buttons ored in and the right stick's x, 0 to stop
-void input_tour_stick(int32_t lx, int32_t ly);   // nav test tool: left-stick override, 0 to release
+// tour.c and the test walkers of mp_game.c (XC3_NAV_PATH, XC3_MP_AUTOPILOT): buttons ored in and the right stick's x,
+// 0 to stop; input_tour_stick replaces the left stick while x or y is not 0.
+void input_tour(uint64_t buttons, int32_t rx);
+void input_tour_stick(int32_t lx, int32_t ly);
 void input_ui_pulse(uint64_t buttons, int frames);   // ui_mouse.c: brief button pulse for native UI mouse clicks
 void input_ui_hold(uint64_t buttons);                // ui_mouse.c: continuously held button mask while LMB is held
 void input_mouse_cam_take(int32_t *dx, int32_t *dy, float *sens_out);   // world.c: raw uncapped mouse deltas for Cam1/Cam2
@@ -27,8 +29,8 @@ int input_mmo_active(void);                                             // 1 whe
 int input_mmo_autorun(void);
 int input_last_was_pad(void);                    // 1 when the most recent input came from a gamepad (suppresses mouse hover)
 void input_mouse_activity(void);                 // window thread: mouse moved/clicked (clears input_last_was_pad)
-// The in-game menu (ui/menu.h): input_menu(1) when it opens (input_poll reports nothing, the cursor is released), (0) when
-// it closes (nothing until every button and stick direction is released). Independent of input_block.
+// The in-game menu (ui/menu.h): input_menu(1) when it opens (input_poll reports nothing, the mouse camera gives up the
+// cursor), (0) when it closes (nothing until every button and stick direction is released). Independent of input_block.
 void input_menu(int open);
 // The gamepad alone, for the menu: Switch button bits and the left stick (up +y). 0 without a connected gamepad.
 // Minus+Plus combo and the neutral pad while the menu is open (input_map.c, window-system free): *held is the caller's memory
@@ -65,9 +67,8 @@ int input_flight_key(void);
 
 // Mouse camera and cursor (input_win.c, Win32 window thread). The window procedure calls input_window_msg first for raw
 // mouse input, cursor hiding and confinement; it returns 1 with *res set when the message is handled. input_cursor_suspend(1)
-// releases the cursor around an F11 window change, (0) captures it again once the client area has its new size.
+// ends a camera drag and keeps the cursor free around an F11 window change or a size or move loop, (0) ends that.
 void input_cursor_suspend(int on);
-int input_cursor_released(void);   // Esc or a non-client activation released the cursor (probe)
 
 // Rumble: SDL_RumbleGamepad on the open gamepad, low (heavy, left) and high (light, right) motor 0..65535 for ms
 // milliseconds. 1 if a gamepad with rumble took it. Callable from any thread.

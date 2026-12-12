@@ -312,21 +312,8 @@ void wsys_probe_focus(int in) {
     run_on_window(probe_event, &e);
 }
 
-void wsys_probe_escape(void) {
-    SDL_Event e = {.key = {.type = SDL_EVENT_KEY_DOWN, .scancode = SDL_SCANCODE_ESCAPE, .key = SDLK_ESCAPE, .down = true,
-                           .windowID = SDL_GetWindowID(g_win)}};
-    run_on_window(probe_event, &e);
-    e.key.type = SDL_EVENT_KEY_UP, e.key.down = false;
-    run_on_window(probe_event, &e);
-}
-
-// SDL reports no activation by a title bar click: only the client click exists.
-int wsys_probe_click(int where) {
-    if (where == 2) return 0;
+void wsys_probe_press(void) {
     SDL_Event e = {.button = {.type = SDL_EVENT_MOUSE_BUTTON_DOWN, .button = SDL_BUTTON_LEFT, .down = true,
                               .windowID = SDL_GetWindowID(g_win)}};
     run_on_window(probe_event, &e);
-    e.button.type = SDL_EVENT_MOUSE_BUTTON_UP, e.button.down = false;
-    run_on_window(probe_event, &e);
-    return 1;
 }

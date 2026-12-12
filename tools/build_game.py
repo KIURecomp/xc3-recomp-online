@@ -69,6 +69,7 @@ from pathlib import Path
 import romfs_index
 from build_shaders import stale as stale_shaders
 from check_content import GENERATED_MARKER
+from msys2 import UCRT
 
 WIN = os.name == 'nt'
 if not WIN:
@@ -77,7 +78,6 @@ ROOT = Path(__file__).resolve().parent.parent
 # In a git worktree (tools/worktree.py) build/ and generated/ are junctions into the main checkout, and resolve() follows
 # them. MAIN_ROOT is where they land, so resolved paths still print and compare relative to a root.
 MAIN_ROOT = (ROOT / 'build').resolve().parent
-UCRT = Path(os.environ.get('MSYS2_ROOT', r'C:\msys64')) / 'ucrt64' / 'bin'
 EXE = 'xc3.exe' if WIN else 'xc3'
 
 

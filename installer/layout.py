@@ -36,7 +36,7 @@ from pathlib import Path
 
 WIN = os.name == 'nt'
 EXE = '.exe' if WIN else ''
-UCRT = Path(r'C:\msys64\ucrt64\bin')
+UCRT = Path(os.environ.get('MSYS2_ROOT', r'C:\msys64')) / 'ucrt64' / 'bin'   # dev mode's Ninja
 SUPPORTED = ('3.0.0',)   # updates the installer builds; the check identifies the player's by hash
 BASE = '1.0.0'           # the base game's version, checked by hash too
 GAME_EXE = 'xc3' + EXE   # the game's name in the install folder

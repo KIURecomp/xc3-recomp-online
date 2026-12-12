@@ -317,10 +317,4 @@ void wsys_resize(int cw, int ch) {
 
 void wsys_probe_focus(int in) { SendMessageW(g_hwnd, WM_ACTIVATEAPP, in ? TRUE : FALSE, 0); }
 
-void wsys_probe_escape(void) { SendMessageW(g_hwnd, WM_KEYDOWN, VK_ESCAPE, 0); }
-
-int wsys_probe_click(int where) {
-    if (where == 0) SendMessageW(g_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, 0);
-    else SendMessageW(g_hwnd, WM_MOUSEACTIVATE, (WPARAM)g_hwnd, MAKELPARAM(where == 1 ? HTCLIENT : HTCAPTION, WM_LBUTTONDOWN));
-    return 1;
-}
+void wsys_probe_press(void) { SendMessageW(g_hwnd, WM_LBUTTONDOWN, MK_LBUTTON, 0); }

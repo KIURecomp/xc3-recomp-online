@@ -20,7 +20,7 @@ enum {
 
 typedef struct {
     uint8_t prev_sc[9];
-    uint8_t prev_alt_num[7];
+    uint8_t prev_alt_num[6];
     uint8_t prev_pg_up, prev_pg_dn, prev_acc2;
     uint8_t prev_menu_lr[2];
     uint8_t autorun, prev_autorun, prev_move;
@@ -31,7 +31,7 @@ typedef struct MmoMap { Binding keys[INPUT_BINDING_MAX]; int nkeys; } MmoMap;
 
 typedef struct {
     int shortcut_row;     // MNU_ShortCut row_id (1..18) pressed on field this poll, 0 none
-    int party_slot;       // ALT+1..7 target 0-based index, -1 none
+    int party_slot;       // Alt+1..6: the party slot to switch to, 0-based; -1 none
     int page_dir;         // +1 PageUp, -1 PageDown, 0 none
     int menu_accept2;     // 1 on menu Accept (2) press
     int menu_lr;          // -1 Prev Tab / Left, +1 Next Tab / Right (Control Guide / custom screens)
@@ -53,5 +53,3 @@ enum { MMO_FIELD, MMO_MENU, MMO_CHAIN_ARTS };
 uint64_t input_mmo(MmoState *st, const uint8_t down[KEY_COUNT], const int32_t mouse[2],
                    int menu_open, int map_open, int in_battle,
                    int32_t sl[2], int32_t sr[2], MmoEvents *ev_out);
-
-static inline int input_mmo_look(const uint8_t down[KEY_COUNT]) { return down[KEY_MOUSE_L] || down[KEY_MOUSE_R]; }

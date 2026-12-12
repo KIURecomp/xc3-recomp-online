@@ -264,7 +264,8 @@
 # docs/multiplayer.md. Your name (shorter than 24 bytes in UTF-8) and the relay to join: a name or an address, with
 # :port when it is not mp_port. mp_host = 1 runs the relay inside this game. Forward mp_port for TCP and UDP on your
 # router. TCP alone also works. xc3.exe --relay runs a relay without a game. mp_password is optional (< 24 bytes).
-# Multiplayer is off while mp_name is empty, or mp_server too when mp_host is 0. Connection keys take effect at the next start.
+# Multiplayer is off while mp_name is empty, or mp_server too when mp_host is 0. These lines are read at the start;
+# the Online page of the F1 menu connects at once.
 # mp_name =
 # mp_server =
 # mp_host = 0

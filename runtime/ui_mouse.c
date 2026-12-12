@@ -33,7 +33,7 @@
 #define FN_MAP_MOVE_TO      0x60ee34ull    // MapCameraController::moveTo(ctrl, &px, smooth, reset_hover)
 #define FN_MAP_PICK_MARKER  0x60dc40ull
 #define FN_SORT_OPEN        0x714924ull    // MenuCommonSortController::open(sort_ctrl)
-#define FN_PLAY_SE_SIMPLE   0x648de4ull    // UiSound::playSeSimple(se_id)
+#define FN_PLAY_SE_SIMPLE   0x648de4ull    // plays the sound named at main+0x14b7660; x0 = tick_world
 
 // Items "New" marker clearing (MenuItem 0x1afb578).
 #define FN_ITEM_INFO_INIT   0x59e5ecull
@@ -155,8 +155,8 @@ typedef struct {
 } MouseEvents;
 
 static PlatMutex ev_lock = PLAT_MUTEX_INIT;
-static MouseEvents mev;
-static MouseEvents frame_ev;
+static MouseEvents mev;   // what the window thread has reported, under ev_lock
+static MouseEvents ev;    // the events ui_mouse_tick took from mev for this frame; main thread only
 
 static volatile int menu_open_atomic;
 static volatile int map_open_atomic;
@@ -171,6 +171,10 @@ static int click_consumed, wheel_consumed, has_input_listener = 1, top_modal_act
 static int frame_page_dir, frame_accept2, frame_menu_lr;
 static uint64_t hold_btn_mask;
 static int guide_sec_btn = B_Y;   // Menu Accept (2) target button from MenuKeyGuide (B_Y or B_X)
+// The pointer as ui_mouse_tick samples it for the screen handlers: its position on the 16:9 canvas (0 outside the
+// picture), whether it is inside, and whether a handler found it over a control.
+static float cu, cv;
+static int in_canv, hover_hud;
 
 // Scrollbar & Options slider drag state.
 static uint64_t sb_drag_list;
@@ -179,7 +183,7 @@ static int opt_drag_cat = -1, opt_drag_idx = -1;
 static float opt_drag_u0, opt_drag_u1;
 static int opt_drag_min, opt_drag_max;
 
-// Change Time clock drag state.
+// Change Time clock drag and Craft Gems rank wheel state.
 static int clock_dragging;
 static uint64_t gem_wheel_frame;
 static int gem_wheel_steps;
@@ -187,7 +191,7 @@ static uint64_t gem_wheel_next;
 
 static uint64_t items_window;
 
-// Multi-step tab queue (for Items L/R & ZL/ZR).
+// Multi-step tab queue (Items L/R and ZL/ZR tabs, Quests tabs).
 static int step_btn = -1, step_rem;
 static uint64_t step_next, step_owner, step_seen;
 
@@ -200,6 +204,14 @@ static int chain_want_idx = -1, chain_want_phase = -1, chain_steps_left;
 static uint64_t chain_step_next;
 
 static int clamp_i(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
+static float clamp01(float t) { return t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t; }
+
+// Each hands the frame's left click or wheel motion to the first handler that asks for it.
+static int take_click(void) { return ev.lmb_click && !click_consumed && (click_consumed = 1); }
+static int take_wheel(void) { return fabsf(ev.wheel) >= 0.5f && !wheel_consumed && (wheel_consumed = 1); }
+
+// Holds the pad buttons of mask down. ui_mouse_tick passes 0 to release them once the left mouse button is up.
+static void hold_buttons(uint64_t mask) { input_ui_hold(hold_btn_mask = mask); }
 
 static void play_ui_se(Cpu *c) {
     if (c && tick_world) rt_call(c, MOD_MAIN_BASE + FN_PLAY_SE_SIMPLE, 1, tick_world);
@@ -284,9 +296,8 @@ void ui_mouse_wheel(float dy, float x, float y) {
 }
 
 void ui_mouse_cancel(void) {
-    int had = 0;
     plat_mutex_lock(&ev_lock);
-    had = mev.lmb_down;
+    int had = mev.lmb_down;
     mev = (MouseEvents){.x = mev.x, .y = mev.y};
     plat_mutex_unlock(&ev_lock);
     if (had) input_ui_hold(0);
@@ -299,17 +310,19 @@ int ui_mouse_wants_click(float x, float y) {
     (void)x;
     (void)y;
     if (menu_is_open() || input_last_was_pad()) return 0;
-    return __atomic_load_n(&menu_open_atomic, __ATOMIC_ACQUIRE) ||
-           __atomic_load_n(&hover_hit_atomic, __ATOMIC_ACQUIRE);
+    return ui_mouse_menu_open() || __atomic_load_n(&hover_hit_atomic, __ATOMIC_ACQUIRE);
 }
 
 // ---- Stepper & coordinate helpers
 
-static void queue_steps(uint64_t owner, int btn, int count) {
+// Queues the pad presses that take a ring of n tabs from cur to target the shorter way round; tick_steps sends them.
+static void queue_steps(uint64_t owner, int cur, int target, int n, int prev_btn, int next_btn) {
+    if (n <= 1 || cur == target || cur < 0 || target < 0) return;
+    int fwd = (target - cur + n) % n, bwd = (cur - target + n) % n;
+    int count = fwd <= bwd ? fwd : bwd;
     if (count <= 0) return;
-    if (count > 12) count = 12;
-    step_btn = btn;
-    step_rem = count;
+    step_btn = fwd <= bwd ? next_btn : prev_btn;
+    step_rem = count > 12 ? 12 : count;
     step_next = 0;
     step_owner = owner;
     step_seen = frame_seq;
@@ -325,26 +338,6 @@ static void tick_steps(uint64_t owner) {
     step_next = now + 80000000ull;
 }
 
-static void wrap_steps(int cur, int target, int n, int prev_btn, int next_btn, int *btn_out, int *cnt_out) {
-    if (n <= 1 || cur == target || cur < 0 || target < 0) { *btn_out = -1; *cnt_out = 0; return; }
-    int fwd = (target - cur + n) % n;
-    int bwd = (cur - target + n) % n;
-    if (fwd <= bwd) { *btn_out = next_btn; *cnt_out = fwd; }
-    else { *btn_out = prev_btn; *cnt_out = bwd; }
-}
-
-static int client_to_canvas_uv(float mx, float my, float *cu_out, float *cv_out) {
-    int pic[4] = {0};
-    if (!gfx_present_picture_rect(pic) || pic[2] <= 0 || pic[3] <= 0) return 0;
-    float u = (mx - (float)pic[0]) / (float)pic[2];
-    float v = (my - (float)pic[1]) / (float)pic[3];
-    if (u < 0.0f || u > 1.0f || v < 0.0f || v > 1.0f) return 0;
-    float fit = res_ui_fit();
-    *cu_out = 0.5f + (u - 0.5f) / (fit > 0.01f ? fit : 1.0f);
-    *cv_out = v;
-    return 1;
-}
-
 static int client_to_uv(float mx, float my, float *u_out, float *v_out) {
     int pic[4] = {0};
     if (!gfx_present_picture_rect(pic) || pic[2] <= 0 || pic[3] <= 0) return 0;
@@ -356,8 +349,29 @@ static int client_to_uv(float mx, float my, float *u_out, float *v_out) {
     return 1;
 }
 
+static int client_to_canvas_uv(float mx, float my, float *cu_out, float *cv_out) {
+    float u;
+    if (!client_to_uv(mx, my, &u, cv_out)) return 0;
+    float fit = res_ui_fit();
+    *cu_out = 0.5f + (u - 0.5f) / (fit > 0.01f ? fit : 1.0f);
+    return 1;
+}
+
+// The frame's pointer on the canvas, taken where the button went down on the frame of a click.
+static int pointer_canvas_uv(float *u, float *v) {
+    return client_to_canvas_uv(ev.lmb_click ? ev.click_x : ev.x, ev.lmb_click ? ev.click_y : ev.y, u, v);
+}
+
 static int pt_in_rect(float u, float v, const float r[4]) {
     return u >= r[0] && u <= r[2] && v >= r[1] && v <= r[3];
+}
+
+// 1 with the tick's pointer inside rect: flags the interface as hovered and highlights the rectangle.
+static int hover_rect(const float rect[4], int kind) {
+    if (!pt_in_rect(cu, cv, rect)) return 0;
+    hover_hud = 1;
+    set_hover_hint(rect, kind);
+    return 1;
 }
 
 static float median_f(const float *a, int n) {
@@ -384,8 +398,7 @@ static int part_node_visible(uint64_t p) {
 
 static float part_node_alpha(uint64_t p) {
     float a = 1.0f;
-    if (!p || !plat_mem_read(p + 0x1ac, &a, 4) || !isfinite(a)) return 1.0f;
-    return a;
+    return p && plat_mem_read(p + 0x1ac, &a, 4) && isfinite(a) ? a : 1.0f;
 }
 
 static int part_ancestors_visible(uint64_t p, float *alpha_out) {
@@ -483,18 +496,14 @@ static int part_canvas_uv_rect_sprite(uint64_t root, float out[4], uint64_t *spr
             }
             continue;
         }
-        float leaf[4];
+        float leaf[4], cr[4];
         if (!read_part_uv(p, leaf)) continue;
-        uint64_t clip = world_rd64(p + 0x2e0);
-        if (clip) {
-            float cr[4];
-            if (read_part_uv(clip, cr)) {
-                if (cr[0] > leaf[0]) leaf[0] = cr[0];
-                if (cr[1] > leaf[1]) leaf[1] = cr[1];
-                if (cr[2] < leaf[2]) leaf[2] = cr[2];
-                if (cr[3] < leaf[3]) leaf[3] = cr[3];
-                if (leaf[0] >= leaf[2] || leaf[1] >= leaf[3]) continue;
-            }
+        if (read_part_uv(world_rd64(p + 0x2e0), cr)) {   // clip rectangle
+            if (cr[0] > leaf[0]) leaf[0] = cr[0];
+            if (cr[1] > leaf[1]) leaf[1] = cr[1];
+            if (cr[2] < leaf[2]) leaf[2] = cr[2];
+            if (cr[3] < leaf[3]) leaf[3] = cr[3];
+            if (leaf[0] >= leaf[2] || leaf[1] >= leaf[3]) continue;
         }
         if (leaf[2] - leaf[0] > 0.95f && leaf[3] - leaf[1] > 0.95f) continue;
         if (sprite && vt == MOD_MAIN_BASE + 0x1b2f9b0) *sprite = p;
@@ -604,14 +613,15 @@ static uint64_t menu_window_mgr(uint64_t self) {
     return mm ? world_rd64(mm + 0x60) : 0;
 }
 
-static int stack_nonempty(uint64_t obj, uint64_t beg_off, uint64_t end_off) {
-    uint64_t b = world_rd64(obj + beg_off), e = world_rd64(obj + end_off);
+static int stack_nonempty(uint64_t vec) {
+    uint64_t b = world_rd64(vec), e = world_rd64(vec + 8);
     return b && e > b;
 }
 
-// Recursively collect active screen windows from a 16-byte {ptr, owned} vector, descending into MenuFlowWindow
-// (+0x178/+0x180), MenuWindowLayer (+0x40/+0x48), and MenuSystemOverlay (+0x98/+0xa0).
-static void collect_vec(uint64_t beg, uint64_t end, uint64_t *out, int *n, int max, int depth) {
+// Recursively collect active screen windows from the {begin, end} vector of 16-byte {ptr, owned} entries at vec,
+// descending into the vectors of MenuFlowWindow (+0x178), MenuWindowLayer (+0x40) and MenuSystemOverlay (+0x98).
+static void collect_vec(uint64_t vec, uint64_t *out, int *n, int max, int depth) {
+    uint64_t beg = world_rd64(vec), end = world_rd64(vec + 8);
     if (!beg || end <= beg || depth > 5) return;
     uint64_t cnt = (end - beg) / 16ull;
     if (cnt > 48) cnt = 48;
@@ -620,59 +630,48 @@ static void collect_vec(uint64_t beg, uint64_t end, uint64_t *out, int *n, int m
         if (!w) continue;
         uint64_t vt = world_rd64(w);
         uint64_t vo = vt > MOD_MAIN_BASE ? vt - MOD_MAIN_BASE : 0;
-        if (vo == VT_FLOW_WIN) {
-            collect_vec(world_rd64(w + 0x178), world_rd64(w + 0x180), out, n, max, depth + 1);
-        } else if (vo == VT_WIN_LAYER) {
-            collect_vec(world_rd64(w + 0x40), world_rd64(w + 0x48), out, n, max, depth + 1);
-        } else if (vo == VT_SYS_OVERLAY) {
-            collect_vec(world_rd64(w + 0x98), world_rd64(w + 0xa0), out, n, max, depth + 1);
-        } else {
-            out[(*n)++] = w;
-        }
+        uint64_t sub = vo == VT_FLOW_WIN ? 0x178 : vo == VT_WIN_LAYER ? 0x40 : vo == VT_SYS_OVERLAY ? 0x98 : 0;
+        if (sub) collect_vec(w + sub, out, n, max, depth + 1);
+        else out[(*n)++] = w;
     }
 }
 
 static int mwm_collect_all(uint64_t mwm, uint64_t *out, int max) {
-    int n = 0;
-    if (!mwm) return 0;
     // Highest priority first: modal stack -> main menu stack -> overlays -> base stack.
-    collect_vec(world_rd64(mwm + 0x1d8), world_rd64(mwm + 0x1e0), out, &n, max, 0);
-    collect_vec(world_rd64(mwm + 0x190), world_rd64(mwm + 0x198), out, &n, max, 0);
-    collect_vec(world_rd64(mwm + 0x40), world_rd64(mwm + 0x48), out, &n, max, 0);
-    collect_vec(world_rd64(mwm + 0x148), world_rd64(mwm + 0x150), out, &n, max, 0);
+    static const uint16_t stacks[4] = {0x1d8, 0x190, 0x40, 0x148};
+    int n = 0;
+    for (int i = 0; mwm && i < 4; i++) collect_vec(mwm + stacks[i], out, &n, max, 0);
     return n;
 }
 
 static uint64_t mwm_find_vt(uint64_t mwm, uint64_t vt_off) {
     uint64_t wins[48];
     int n = mwm_collect_all(mwm, wins, 48);
-    for (int i = 0; i < n; i++) {
-        uint64_t vt = world_rd64(wins[i]);
-        if (vt == MOD_MAIN_BASE + vt_off) return wins[i];
-    }
+    for (int i = 0; i < n; i++)
+        if (world_rd64(wins[i]) == MOD_MAIN_BASE + vt_off) return wins[i];
     return 0;
 }
 
-static void menu_stack_probe(uint64_t self, int *any_modal, int *top_modal, int *has_listener) {
-    *any_modal = 0;
-    *top_modal = 0;
-    *has_listener = 1;
+// Records in top_modal_active and has_input_listener what the window stacks and the input manager show. Returns 1
+// while a submenu, a modal window or the tutorial is open.
+static int menu_stack_probe(uint64_t self) {
+    int sub = 0, top = 0, tut = 0;
     uint64_t mwm = menu_window_mgr(self);
     if (mwm) {
-        int sub = stack_nonempty(mwm, 0x190, 0x198) || stack_nonempty(mwm, 0x1a8, 0x1b0);
-        int top = stack_nonempty(mwm, 0x1d8, 0x1e0) || stack_nonempty(mwm, 0x1f0, 0x1f8);
+        sub = stack_nonempty(mwm + 0x190) || stack_nonempty(mwm + 0x1a8);
+        top = stack_nonempty(mwm + 0x1d8) || stack_nonempty(mwm + 0x1f0);
         uint64_t tw = mwm_find_vt(mwm, VT_WIN_TUTORIAL);
-        int tut = 0;
         if (tw) {
-            // VT_WIN_TUTORIAL is a persistent overlay in mwm+0x40; slots +0xd28 / +0x19e0 hold -1 when idle, 3/5 when open.
+            // VT_WIN_TUTORIAL is a persistent overlay in mwm+0x40. Its slots +0xd28 and +0x19e0 hold -1 when idle and
+            // 3 or 5 when open.
             int32_t k0 = -1, k1 = -1;
             plat_mem_read(tw + 0xd28, &k0, 4);
             plat_mem_read(tw + 0x19e0, &k1, 4);
             tut = (k0 == 3 || k0 == 5 || k1 == 3 || k1 == 5);
         }
-        if (sub || top || tut) *any_modal = 1;
-        if (top || tut) *top_modal = 1;
     }
+    top_modal_active = top || tut;
+    has_input_listener = 1;
     uint64_t uis = ui_subsystem(self, UI_SYS_IDX_GOT);
     uint64_t im = uis ? world_rd64(uis + 0x48) : 0;
     if (im) {
@@ -685,8 +684,9 @@ static void menu_stack_probe(uint64_t self, int *any_modal, int *top_modal, int 
             uint64_t nxt = world_rd64(sent + 0x08);
             if (nxt && nxt != sent) { has_r = 1; break; }
         }
-        *has_listener = has0 || has1 || has_r;
+        has_input_listener = has0 || has1 || has_r;
     }
+    return sub || top || tut;
 }
 
 // ---- Viewport-only scroll & MenuScrollBar click-drag
@@ -699,8 +699,8 @@ static void list_set_scroll(Cpu *c, uint64_t list, int new_scroll) {
     memcpy((void *)(uintptr_t)(list + 0x10), &saved_last, 4);
 }
 
-static int handle_scrollbar(Cpu *c, uint64_t list, int max_scroll, const MouseEvents *ev, float cu, float cv, int in_pic) {
-    if (max_scroll <= 0) return 0;
+// u, v and in_pic are the caller's pointer sample; max_scroll is positive.
+static int handle_scrollbar(Cpu *c, uint64_t list, int max_scroll, float u, float v, int in_pic) {
     uint64_t sb = world_rd64(list + 0x180);
     if (!sb) return 0;
     uint8_t en = 0;
@@ -722,17 +722,14 @@ static int handle_scrollbar(Cpu *c, uint64_t list, int max_scroll, const MouseEv
         if (th[0] - 0.006f < hit[0]) hit[0] = th[0] - 0.006f;
         if (th[2] + 0.006f > hit[2]) hit[2] = th[2] + 0.006f;
     }
-    int over = in_pic && pt_in_rect(cu, cv, hit);
+    int over = in_pic && pt_in_rect(u, v, hit);
     if (over) {
         list_hover_frame = frame_seq;
         set_hover_hint(has_th ? th : tr, sb_drag_list == list ? 2 : 1);
     }
-    if (over && ev->lmb_click && !click_consumed) {
-        sb_drag_list = list;
-        click_consumed = 1;
-    }
+    if (over && take_click()) sb_drag_list = list;
     if (sb_drag_list == list) {
-        if (!ev->lmb_down) {
+        if (!ev.lmb_down) {
             sb_drag_list = 0;
             return 0;
         }
@@ -740,9 +737,7 @@ static int handle_scrollbar(Cpu *c, uint64_t list, int max_scroll, const MouseEv
         set_hover_hint(has_th ? th : tr, 2);
         float th_h = has_th ? (th[3] - th[1]) : (tr[3] - tr[1]) * th_scale;
         float span = (tr[3] - tr[1]) - th_h;
-        float t = span > 0.005f ? (cv - (tr[1] + 0.5f * th_h)) / span : 0.0f;
-        if (t < 0.0f) t = 0.0f;
-        if (t > 1.0f) t = 1.0f;
+        float t = clamp01(span > 0.005f ? (v - (tr[1] + 0.5f * th_h)) / span : 0.0f);
         int want = clamp_i((int)roundf(t * (float)max_scroll), 0, max_scroll);
         int32_t cur_sc = 0;
         plat_mem_read(list + 0x18, &cur_sc, 4);
@@ -781,16 +776,31 @@ static void items_clear_new(Cpu *c, uint64_t win, uint64_t list, int idx) {
         if (!plat_mem_read(win + 0x2468 + (uint64_t)idx * 8ull, &id, 2)) return;
         plat_mem_read(win + 0x2468 + (uint64_t)idx * 8ull + 2ull, &fl, 1);
         rt_call(c, MOD_MAIN_BASE + FN_ITEM_INFO_KEY, 2, info, (uint64_t)id);
-        rt_call(c, MOD_MAIN_BASE + FN_ITEM_SET_NEW, 2, info, 0);
+        rt_call(c, MOD_MAIN_BASE + FN_ITEM_SET_NEW, 2, info, (uint64_t)0);
         rt_call(c, MOD_MAIN_BASE + FN_ITEM_KEY_UPD, 4, list, (uint64_t)idx, info, (uint64_t)fl);
     } else {
         rt_call(c, MOD_MAIN_BASE + FN_ITEM_INFO_HDL, 2, info, handle);
-        rt_call(c, MOD_MAIN_BASE + FN_ITEM_SET_NEW, 2, info, 0);
+        rt_call(c, MOD_MAIN_BASE + FN_ITEM_SET_NEW, 2, info, (uint64_t)0);
         rt_call(c, MOD_MAIN_BASE + FN_ITEM_ROW_UPD, 3, list, (uint64_t)idx, info);
     }
 }
 
 // ---- Generic MenuListBase handler
+
+// The number of visible slots of a MenuListBase (vtable +0x20) and its slot accessor (vtable +0x10); 0 without both.
+static int list_slots(Cpu *c, uint64_t list, uint64_t *fn_slot) {
+    uint64_t vt = world_rd64(list);
+    uint64_t fn_cnt = vt ? world_rd64(vt + 0x20) : 0;
+    *fn_slot = vt ? world_rd64(vt + 0x10) : 0;
+    return fn_cnt && *fn_slot ? (int)(int32_t)rt_call(c, fn_cnt, 1, list) : 0;
+}
+
+// Visible slot s of a list when it is shown (+0x35), with its index among the visible slots (+0x30); 0 otherwise.
+static uint64_t list_slot(Cpu *c, uint64_t list, uint64_t fn_slot, int s, uint32_t *idx) {
+    uint64_t item = rt_call(c, fn_slot, 2, list, (uint64_t)s);
+    uint8_t shown = 0;
+    return item && plat_mem_read(item + 0x35, &shown, 1) && shown && plat_mem_read(item + 0x30, idx, 4) ? item : 0;
+}
 
 static void handle_menu_list(Cpu *c, uint64_t list, int allow_unfocused_tab, uint64_t items_win_opt) {
     if (!c || !list || menu_is_open() || input_last_was_pad() || !has_input_listener) return;
@@ -799,13 +809,12 @@ static void handle_menu_list(Cpu *c, uint64_t list, int allow_unfocused_tab, uin
     uint64_t vt_off = vt > MOD_MAIN_BASE ? vt - MOD_MAIN_BASE : 0;
     if (vt_off == VT_CHARA_BAR_1 || vt_off == VT_CHARA_BAR_2 || vt_off == VT_CRAFT_ACC_TABS) return;
 
-    int is_sort = vt_off == VT_SORT_LIST;
     int is_tab = vt_off == VT_TABBAR_1 || vt_off == VT_ITEMS_CATEGORY;
     int is_lr_tab = vt_off == VT_ITEMS_TAB_LR || vt_off == VT_QUESTS_TAB_LR;
     int is_zlzr_tab = vt_off == VT_ITEMS_TAB_ZLZR;
     int is_unfocused_tab = vt_off == VT_ITEMS_CATEGORY || is_lr_tab || is_zlzr_tab || allow_unfocused_tab;
 
-    if (is_sort) {
+    if (vt_off == VT_SORT_LIST) {
         uint8_t open = 0;
         if (!plat_mem_read(list - 0x28 + 0x575, &open, 1) || !open) return;
     } else if (sort_open_frame + 2 >= frame_seq) {
@@ -827,49 +836,41 @@ static void handle_menu_list(Cpu *c, uint64_t list, int allow_unfocused_tab, uin
     plat_mem_read(list + 0x28, &mode, 4);
     if (cols < 1) cols = 1;
 
-    uint64_t fn_cnt = vt ? world_rd64(vt + 0x20) : 0;
-    uint64_t fn_slot = vt ? world_rd64(vt + 0x10) : 0;
-    if (!fn_cnt || !fn_slot) return;
-    int vis_n = (int)(int32_t)rt_call(c, fn_cnt, 1, list);
+    uint64_t fn_slot;
+    int vis_n = list_slots(c, list, &fn_slot);
     if (vis_n <= 0) return;
     if (vis_n > 64) vis_n = 64;
 
-    MouseEvents ev = frame_ev;
-    float mx = ev.lmb_click ? ev.click_x : ev.x;
-    float my = ev.lmb_click ? ev.click_y : ev.y;
-    float cu = 0, cv = 0;
-    int in_pic = client_to_canvas_uv(mx, my, &cu, &cv);
+    float u = 0, v = 0;
+    int in_pic = pointer_canvas_uv(&u, &v);
 
     int vis_rows = mode == 4 ? (vis_n + cols - 1) / cols : vis_n;
     int tot_rows = mode == 4 ? (item_cnt + cols - 1) / cols : item_cnt;
     int max_scroll = tot_rows > vis_rows ? tot_rows - vis_rows : 0;
 
     // Click-draggable scrollbar first so thumb/track drags never click list items underneath.
-    if (!is_unfocused_tab && !is_tab && (mode == 2 || mode == 4) && max_scroll > 0) {
-        if (handle_scrollbar(c, list, max_scroll, &ev, cu, cv, in_pic)) {
-            list_seen_frame = frame_seq;
-            return;
-        }
+    if (!is_unfocused_tab && !is_tab && (mode == 2 || mode == 4) && max_scroll > 0 &&
+        handle_scrollbar(c, list, max_scroll, u, v, in_pic)) {
+        list_seen_frame = frame_seq;
+        return;
     }
 
     float srect[64][4], sw[64], sh[64];
     int sreal[64], valid_slots = 0, gem_hit_slot = -1;
     int gems = vt_off == VT_GEM_TREE || vt_off == VT_GEM_EQUIPPED;
     for (int s = 0; s < vis_n; s++) {
-        uint64_t item = rt_call(c, fn_slot, 2, list, (uint64_t)s);
-        if (!item) continue;
-        uint8_t selectable = 0, visible = 0;
-        if (!plat_mem_read(item + 0x35, &visible, 1) || !visible) continue;
-        if (!is_unfocused_tab && (!plat_mem_read(item + 0x34, &selectable, 1) || !selectable)) continue;
         uint32_t slot_idx = 0;
-        if (!plat_mem_read(item + 0x30, &slot_idx, 4)) continue;
+        uint64_t item = list_slot(c, list, fn_slot, s, &slot_idx);
+        uint8_t selectable = 0;
+        if (!item || (!is_unfocused_tab && (!plat_mem_read(item + 0x34, &selectable, 1) || !selectable))) continue;
         int real_idx = mode == 2 ? (scroll + (int)slot_idx)
                      : mode == 4 ? (scroll * cols + (int)slot_idx)
                      : (int)slot_idx;
         if (real_idx < 0 || real_idx >= item_cnt) continue;
 
         float rect[4] = {0};
-        if (gems && in_pic && gem_icon_hit(c, item, slot_idx, vt_off == VT_GEM_EQUIPPED, cu, cv, rect)) gem_hit_slot = valid_slots;
+        if (gems && in_pic && gem_icon_hit(c, item, slot_idx, vt_off == VT_GEM_EQUIPPED, u, v, rect))
+            gem_hit_slot = valid_slots;
         else if (!(vt_off == VT_CATEGORY_LIST && ref_rect(c, item + 0x40, rect)) &&
                  !(vt_off == VT_TABBAR_1 && child_rect(c, item + 8, "rect_TabHi", rect)) &&
                  !ref_rect(c, item + 8, rect) && !ref_rect(c, item + 0x20, rect)) continue;
@@ -924,28 +925,26 @@ static void handle_menu_list(Cpu *c, uint64_t list, int allow_unfocused_tab, uin
         if (rect[1] < list_box[1]) list_box[1] = rect[1];
         if (rect[2] > list_box[2]) list_box[2] = rect[2];
         if (rect[3] > list_box[3]) list_box[3] = rect[3];
-        if (in_pic && (vt_off != VT_GEM_TREE || k == gem_hit_slot) && pt_in_rect(cu, cv, rect)) {
+        if (in_pic && (vt_off != VT_GEM_TREE || k == gem_hit_slot) && pt_in_rect(u, v, rect)) {
             float cx = 0.5f * (rect[0] + rect[2]), cy = 0.5f * (rect[1] + rect[3]);
-            float du = (cu - cx) * (16.0f / 9.0f), dv = cv - cy;
+            float du = (u - cx) * (16.0f / 9.0f), dv = v - cy;
             float d2 = du * du + dv * dv;
             if (d2 < hit_d2) { hit_d2 = d2; hit_idx = sreal[k]; hit_slot = k; }
         }
     }
     if (!is_unfocused_tab) list_seen_frame = frame_seq;
 
-    // 1-tick viewport-only wheel scrolling & PageUp/PageDown paging (NEVER alters sel_idx).
-    int over_list = in_pic && pt_in_rect(cu, cv, list_box);
+    // Wheel scrolling and PageUp/PageDown paging move the viewport only: sel_idx stays as it is.
+    int over_list = in_pic && pt_in_rect(u, v, list_box);
     if (!is_unfocused_tab && !is_tab && vt_off != VT_CRAFT_GEM_LIST &&
         (mode == 2 || mode == 4) && max_scroll > 0) {
+        int delta = 0;
         if (frame_page_dir != 0 && !wheel_consumed) {
-            int delta = (frame_page_dir > 0 ? -1 : 1) * (vis_rows > 1 ? vis_rows - 1 : 1);
-            int ns = clamp_i(scroll + delta, 0, max_scroll);
-            wheel_consumed = 1;
-            if (ns != scroll) list_set_scroll(c, list, ns);
-            return;
+            delta = (frame_page_dir > 0 ? -1 : 1) * (vis_rows > 1 ? vis_rows - 1 : 1);
+        } else if (fabsf(ev.wheel) >= 0.5f && !wheel_consumed && (over_list || map_seen_frame + 2 < frame_seq)) {
+            delta = -(int)roundf(ev.wheel);
         }
-        if (fabsf(ev.wheel) >= 0.5f && !wheel_consumed && (over_list || map_seen_frame + 2 < frame_seq)) {
-            int delta = -(int)roundf(ev.wheel);
+        if (delta) {   // both branches give a non-zero step
             int ns = clamp_i(scroll + delta, 0, max_scroll);
             wheel_consumed = 1;
             if (ns != scroll) list_set_scroll(c, list, ns);
@@ -960,27 +959,22 @@ static void handle_menu_list(Cpu *c, uint64_t list, int allow_unfocused_tab, uin
     if (hit_idx < 0) return;
     list_hover_frame = frame_seq;
 
-    // Click-only tabs (Items L/R, Items ZL/ZR, Tips TabBar, Quests L/R): draw hover glow, switch ONLY on LMB click.
+    // Click-only tabs (Items L/R, Items ZL/ZR, Tips TabBar, Quests L/R) show the hover glow and switch on a click.
     if (is_tab || is_unfocused_tab) {
         if (hit_slot >= 0) set_hover_hint(srect[hit_slot], 1);
-        if (ev.lmb_click && !click_consumed) {
-            click_consumed = 1;
-            if (hit_idx != sel_idx) {
-                if (is_lr_tab || is_zlzr_tab) {
-                    int b = -1, cnt = 0;
-                    wrap_steps(sel_idx, hit_idx, item_cnt, is_zlzr_tab ? B_ZL : B_L, is_zlzr_tab ? B_ZR : B_R, &b, &cnt);
-                    queue_steps(list, b, cnt);
-                } else if (is_tab) {
-                    int fwd = (hit_idx - sel_idx + item_cnt) % item_cnt;
-                    int bwd = (sel_idx - hit_idx + item_cnt) % item_cnt;
-                    int dir = fwd <= bwd ? 0 : 1;
-                    int cnt = fwd <= bwd ? fwd : bwd;
-                    for (int s = 0; s < cnt && s < 16; s++)
-                        rt_call(c, MOD_MAIN_BASE + FN_LIST_MOVE, 2, list, (uint64_t)dir);
-                    play_ui_se(c);
-                } else {
-                    rt_call(c, MOD_MAIN_BASE + FN_LIST_SELECT, 3, list, (uint64_t)hit_idx, (uint64_t)scroll);
-                }
+        if (take_click() && hit_idx != sel_idx) {
+            if (is_lr_tab || is_zlzr_tab) {
+                queue_steps(list, sel_idx, hit_idx, item_cnt, is_zlzr_tab ? B_ZL : B_L, is_zlzr_tab ? B_ZR : B_R);
+            } else if (is_tab) {
+                int fwd = (hit_idx - sel_idx + item_cnt) % item_cnt;
+                int bwd = (sel_idx - hit_idx + item_cnt) % item_cnt;
+                int dir = fwd <= bwd ? 0 : 1;
+                int cnt = fwd <= bwd ? fwd : bwd;
+                for (int s = 0; s < cnt && s < 16; s++)
+                    rt_call(c, MOD_MAIN_BASE + FN_LIST_MOVE, 2, list, (uint64_t)dir);
+                play_ui_se(c);
+            } else {
+                rt_call(c, MOD_MAIN_BASE + FN_LIST_SELECT, 3, list, (uint64_t)hit_idx, (uint64_t)scroll);
             }
         }
         return;
@@ -988,7 +982,6 @@ static void handle_menu_list(Cpu *c, uint64_t list, int allow_unfocused_tab, uin
 
     // Hover moves highlight onto hovered list item; on Items, clears "New" marker on mouseover.
     if ((ev.moved || ev.lmb_click) && hit_idx != sel_idx) {
-        int32_t old_sel = sel_idx;
         rt_call(c, MOD_MAIN_BASE + FN_LIST_SELECT, 3, list, (uint64_t)hit_idx, (uint64_t)scroll);
         if (vt_off == VT_TITLE_LIST) {
             uint64_t tm = list - 0x2a8ull;
@@ -1000,21 +993,18 @@ static void handle_menu_list(Cpu *c, uint64_t list, int allow_unfocused_tab, uin
                         memcpy((void *)(uintptr_t)(tm + 0x18), &cmd, 4);
                 }
             }
-        } else if (vt_off == VT_CRAFT_GEM_LIST) {
-            if (old_sel >= 0 && (hit_idx / 5) != (old_sel / 5))
-                rt_call(c, MOD_MAIN_BASE + FN_CRAFT_GEM_COL, 3, list, (uint64_t)(hit_idx / 5 + 1), (uint64_t)(old_sel / 5 + 1));
+        } else if (vt_off == VT_CRAFT_GEM_LIST && sel_idx >= 0 && hit_idx / 5 != sel_idx / 5) {
+            rt_call(c, MOD_MAIN_BASE + FN_CRAFT_GEM_COL, 3, list, (uint64_t)(hit_idx / 5 + 1),
+                    (uint64_t)(sel_idx / 5 + 1));
         } else if (vt_off == VT_COOK_LIST) {
             rt_call(c, MOD_MAIN_BASE + FN_COOK_CURSOR, 2, list, (uint64_t)hit_idx);
         }
-        if (items_win_opt) items_clear_new(c, items_win_opt, list, hit_idx);
-    } else if (items_win_opt && ev.moved && hit_idx == sel_idx) {
+        items_clear_new(c, items_win_opt, list, hit_idx);
+    } else if (ev.moved) {   // the pointer moved within the selected item
         items_clear_new(c, items_win_opt, list, hit_idx);
     }
 
-    if (ev.lmb_click && !click_consumed) {
-        click_consumed = 1;
-        input_ui_pulse(1ull << B_A, 3);
-    }
+    if (take_click()) input_ui_pulse(1ull << B_A, 3);
 }
 
 void ui_mouse_list_seen(Cpu *c, uint64_t list) {
@@ -1029,33 +1019,23 @@ void ui_mouse_sort_seen(Cpu *c, uint64_t sort_ctrl) {
     uint8_t open = 0;
     uint64_t widget = world_rd64(sort_ctrl + 0x98);
     if (!widget || !plat_mem_read(widget + 0x575, &open, 1)) return;
-    MouseEvents ev = frame_ev;
-    float mx = ev.lmb_click ? ev.click_x : ev.x;
-    float my = ev.lmb_click ? ev.click_y : ev.y;
-    float cu = 0, cv = 0;
-    int in_pic = client_to_canvas_uv(mx, my, &cu, &cv);
+    float u = 0, v = 0, rect[4] = {0};
+    int in_pic = pointer_canvas_uv(&u, &v);
 
     if (open) {
+        // A right click, or a left click outside the dropdown, closes it.
         sort_open_frame = frame_seq;
-        float drop[4] = {0};
-        int has_drop = ref_rect(c, widget + 0x18, drop);
-        if (ev.rmb_click && !click_consumed) {
-            click_consumed = 1;
-            input_ui_pulse(1ull << B_B, 3);
-        } else if (ev.lmb_click && !click_consumed && has_drop && in_pic && !pt_in_rect(cu, cv, drop)) {
+        int has_drop = ref_rect(c, widget + 0x18, rect);
+        if (!click_consumed && (ev.rmb_click || (ev.lmb_click && has_drop && in_pic && !pt_in_rect(u, v, rect)))) {
             click_consumed = 1;
             input_ui_pulse(1ull << B_B, 3);
         }
         return;
     }
-    float btn[4] = {0};
-    if (!in_pic || !child_rect(c, widget + 8, "mc_BtnSort", btn) || !pt_in_rect(cu, cv, btn)) return;
+    if (!in_pic || !child_rect(c, widget + 8, "mc_BtnSort", rect) || !pt_in_rect(u, v, rect)) return;
     list_hover_frame = frame_seq;
-    set_hover_hint(btn, 1);
-    if (ev.lmb_click && !click_consumed) {
-        click_consumed = 1;
-        rt_call(c, MOD_MAIN_BASE + FN_SORT_OPEN, 1, sort_ctrl);
-    }
+    set_hover_hint(rect, 1);
+    if (take_click()) rt_call(c, MOD_MAIN_BASE + FN_SORT_OPEN, 1, sort_ctrl);
 }
 
 // ---- MenuKeyGuide hook (main+0x7efca4)
@@ -1084,11 +1064,8 @@ void ui_mouse_guide_seen(Cpu *c, uint64_t guide) {
     int shown = 0, secondary = -1;
     int context = ui_mouse_menu_open();
 
-    MouseEvents ev = frame_ev;
-    float mx = ev.lmb_click ? ev.click_x : ev.x;
-    float my = ev.lmb_click ? ev.click_y : ev.y;
-    float cu = 0, cv = 0;
-    int in_pic = !input_last_was_pad() && sort_open_frame + 2 < frame_seq && client_to_canvas_uv(mx, my, &cu, &cv);
+    float u = 0, v = 0;
+    int in_pic = !input_last_was_pad() && sort_open_frame + 2 < frame_seq && pointer_canvas_uv(&u, &v);
     for (uint64_t index = 0; index < count; index++) {
         uint64_t slot = list + 0x1c8 + index * 0x60;
         MenuPrompt prompt = {0};
@@ -1113,19 +1090,12 @@ void ui_mouse_guide_seen(Cpu *c, uint64_t guide) {
         }
         if (!in_pic || (context == MMO_CHAIN_ARTS && (prompt.buttons & ((1u << B_B) | (1u << B_X) | (1u << B_Y))))) continue;
         float rect[4] = {0};
-        if (!ref_rect(c, slot + 8, rect)) continue;
-        if (!pt_in_rect(cu, cv, rect)) continue;
+        if (!ref_rect(c, slot + 8, rect) || !pt_in_rect(u, v, rect)) continue;
         guide_hover_frame = frame_seq;
         set_hover_hint(rect, 1);
-        if (ev.lmb_click && !click_consumed) {
-            click_consumed = 1;
-            if (prompt.hold) {
-                hold_btn_mask = prompt.buttons;
-                input_ui_hold(hold_btn_mask);
-            } else {
-                input_ui_pulse(prompt.buttons, 3);
-            }
-        }
+        if (!take_click()) continue;
+        if (prompt.hold) hold_buttons(prompt.buttons);
+        else input_ui_pulse(prompt.buttons, 3);
     }
     if (shown) {
         guide_seen_frame = frame_seq;
@@ -1136,33 +1106,24 @@ void ui_mouse_guide_seen(Cpu *c, uint64_t guide) {
 
 // ---- MapCameraController hook (main+0x60e7f4): drag pan, cursor-centered wheel zoom, 2-click ease + fast travel
 
-static int area_map_from_cam(uint64_t cam, uint64_t *am_out, int *is_fr_out) {
+// The AreaMap behind the camera's hover closure (base game or FR), 0 on the Affinity Chart and the World Map.
+static uint64_t area_map_from_cam(uint64_t cam, int *is_fr) {
     uint64_t hvt = world_rd64(cam + 0x130);
-    if (hvt == MOD_MAIN_BASE + VT_MAP_HOVER_BASE) {
-        uint64_t am = world_rd64(cam + 0x138);
-        if (am) { *am_out = am; *is_fr_out = 0; return 1; }
-    } else if (hvt == MOD_MAIN_BASE + VT_MAP_HOVER_FR) {
-        uint64_t am = world_rd64(cam + 0x138);
-        if (am) { *am_out = am; *is_fr_out = 1; return 1; }
-    }
-    return 0;
+    *is_fr = hvt == MOD_MAIN_BASE + VT_MAP_HOVER_FR;
+    return *is_fr || hvt == MOD_MAIN_BASE + VT_MAP_HOVER_BASE ? world_rd64(cam + 0x138) : 0;
 }
 
 static void wake_area_map_tooltip(uint64_t cam) {
-    uint64_t am = 0;
-    int is_fr = 0;
-    if (!area_map_from_cam(cam, &am, &is_fr)) return;
-    int32_t st = 0;
-    if (plat_mem_read(am + 0xec, &st, 4) && st >= 4) {
-        int32_t zero = 0;
-        memcpy((void *)(uintptr_t)(am + 0xec), &zero, 4);
-    }
+    int is_fr;
+    int32_t st = 0, zero = 0;
+    uint64_t am = area_map_from_cam(cam, &is_fr);
+    if (am && plat_mem_read(am + 0xec, &st, 4) && st >= 4) memcpy((void *)(uintptr_t)(am + 0xec), &zero, 4);
 }
 
 static int area_map_can_confirm(uint64_t cam) {
-    uint64_t am = 0;
-    int is_fr = 0;
-    if (!area_map_from_cam(cam, &am, &is_fr)) return 1;   // Affinity Chart / World Map
+    int is_fr;
+    uint64_t am = area_map_from_cam(cam, &is_fr);
+    if (!am) return 1;
     uint8_t tip_ready = 0;
     if (!plat_mem_read(am + 0x180, &tip_ready, 1) || !tip_ready) return 0;
     uint64_t holder = world_rd64(am + (is_fr ? 0xc850ull : 0x14720ull));
@@ -1203,7 +1164,6 @@ void ui_mouse_map_update(Cpu *c, uint64_t ctrl, uint64_t cam, uint32_t *moved_fl
     if (map_seen_frame == frame_seq || sort_open_frame + 2 >= frame_seq || !plat_mem_read(ctrl + 0x224, &disabled, 4) || (disabled & 14) == 14) return;
     map_seen_frame = frame_seq;
 
-    MouseEvents ev = frame_ev;
     uint64_t now = plat_now_ns();
     int wake = map_wake_cam == cam && now <= map_wake_until_ns;
     if (wake) wake_area_map_tooltip(cam);
@@ -1224,11 +1184,11 @@ void ui_mouse_map_update(Cpu *c, uint64_t ctrl, uint64_t cam, uint32_t *moved_fl
     if (!dragging && !click && !zoom) return;
 
     int pic[4];
-    float cu, cv, center[2], scale;
+    float u, v, center[2], scale;
     uint8_t *page = rt_patch_page();
-    if (!page || !client_to_canvas_uv(ev.x, ev.y, &cu, &cv) || !gfx_present_picture_rect(pic) ||
+    if (!page || !client_to_canvas_uv(ev.x, ev.y, &u, &v) || !gfx_present_picture_rect(pic) ||
         !plat_mem_read(cam + 0x1c0, center, sizeof center) || !plat_mem_read(ctrl + 0x214, &scale, sizeof scale) || !(scale > 0.0f)) return;
-    float x = (cu - 0.5f) * 1280.0f, y = (cv - 0.5f) * 720.0f;
+    float x = (u - 0.5f) * 1280.0f, y = (v - 0.5f) * 720.0f;
     if (dragging) {
         center[0] -= ev.drag_dx * 1280.0f / (pic[2] * res_ui_fit());
         center[1] -= ev.drag_dy * 720.0f / pic[3];
@@ -1250,7 +1210,7 @@ void ui_mouse_map_update(Cpu *c, uint64_t ctrl, uint64_t cam, uint32_t *moved_fl
     }
     int marker = -1;
     if (click) {
-        if (cv < 0.14f || cv > 0.88f) return;
+        if (v < 0.14f || v > 0.88f) return;
         click_consumed = 1;
         center[0] += x;
         center[1] += y;
@@ -1274,7 +1234,16 @@ void ui_mouse_map_update(Cpu *c, uint64_t ctrl, uint64_t cam, uint32_t *moved_fl
 
 // ---- Per-Screen Native Mouse Handlers
 
-static void screen_chara_header(Cpu *c, uint64_t hdr, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+// Two arrow LayParts whose pointers sit side by side at pair: the side under the pointer (0 or 1), -1 for neither.
+static int arrow_pair_hit(uint64_t pair) {
+    for (int side = 0; side < 2; side++) {
+        float rect[4];
+        if (part_canvas_uv_rect(world_rd64(pair + side * 8), rect) && hover_rect(rect, 1)) return side;
+    }
+    return -1;
+}
+
+static void screen_chara_header(Cpu *c, uint64_t hdr) {
     if (!in_canv || sort_open_frame + 2 >= frame_seq) return;
     uint64_t cw = world_rd64(hdr + 0x648);
     uint64_t ctx = world_rd64(hdr + 0x700);
@@ -1293,71 +1262,48 @@ static void screen_chara_header(Cpu *c, uint64_t hdr, const MouseEvents *ev, flo
     if (chara_cnt > 7) chara_cnt = 7;
 
     // 1. L / R (or ZL / ZR on Soul Tree) buttons at cw + 0x4e0.
-    float rl[4], rr[4];
-    if (child_rect(c, cw + 0x4e0, "mc_IconButtonL", rl) && pt_in_rect(cu, cv, rl)) {
-        *hover = 1;
-        set_hover_hint(rl, 1);
-        if (ev->lmb_click && !click_consumed) { click_consumed = 1; input_ui_pulse(1ull << prev_btn, 2); }
-        return;
-    }
-    if (child_rect(c, cw + 0x4e0, "mc_IconButtonR", rr) && pt_in_rect(cu, cv, rr)) {
-        *hover = 1;
-        set_hover_hint(rr, 1);
-        if (ev->lmb_click && !click_consumed) { click_consumed = 1; input_ui_pulse(1ull << next_btn, 2); }
+    float rect[4];
+    for (int side = 0; side < 2; side++) {
+        if (!child_rect(c, cw + 0x4e0, side ? "mc_IconButtonR" : "mc_IconButtonL", rect) || !hover_rect(rect, 1))
+            continue;
+        if (take_click()) input_ui_pulse(1ull << (side ? next_btn : prev_btn), 2);
         return;
     }
 
     // 2. Individual character portraits in cw + 0x68 (VT_CHARA_BAR_1).
-    uint64_t list = cw + 0x68;
-    uint64_t vt = world_rd64(list);
-    if (vt != MOD_MAIN_BASE + VT_CHARA_BAR_1) return;
-    uint64_t fn_cnt = world_rd64(vt + 0x20), fn_slot = world_rd64(vt + 0x10);
-    if (!fn_cnt || !fn_slot) return;
-    int vis_n = (int)(int32_t)rt_call(c, fn_cnt, 1, list);
+    uint64_t list = cw + 0x68, fn_slot;
+    if (world_rd64(list) != MOD_MAIN_BASE + VT_CHARA_BAR_1) return;
+    int vis_n = list_slots(c, list, &fn_slot);
     if (vis_n <= 0 || vis_n > 16) return;
     for (int s = 0; s < vis_n; s++) {
-        uint64_t item = rt_call(c, fn_slot, 2, list, (uint64_t)s);
-        if (!item) continue;
-        uint8_t vis = 0;
-        if (!plat_mem_read(item + 0x35, &vis, 1) || !vis) continue;
         uint32_t slot_idx = 0;
-        if (!plat_mem_read(item + 0x30, &slot_idx, 4)) continue;
-        float rect[4] = {0};
-        if (!ref_rect(c, item + 0x08, rect) && !ref_rect(c, item + 0x20, rect)) continue;
-        if (!pt_in_rect(cu, cv, rect)) continue;
-        *hover = 1;
-        set_hover_hint(rect, 1);
-        if (ev->lmb_click && !click_consumed) {
-            click_consumed = 1;
-            if ((int)slot_idx != cur_slot && slot_idx < (uint32_t)chara_cnt) {
-                uint8_t *page = rt_patch_page();
-                if (!page) return;
-                int32_t delta = (int)slot_idx - (cur_slot >= 0 ? cur_slot : 0);
-                uint64_t event = (uint64_t)(uintptr_t)(page + UI_SCR_TMP);
-                memcpy(page + UI_SCR_TMP, &delta, sizeof delta);
-                if (rt_call(c, MOD_MAIN_BASE + FN_CHARA_DELTA, 2, hdr, event)) {
-                    // Broadcast the same character-change event as MenuCharaHeader's shoulder input.
-                    uint64_t owner = world_rd64(hdr + 0x10);
-                    uint64_t listeners = world_rd64(owner + 0x30);
-                    uint64_t change[] = {world_rd64(MOD_MAIN_BASE + 0x1b5e280) + 0x10, ctx, 2};
-                    memcpy(page + UI_SCR_TMP, change, sizeof change);
-                    for (uint64_t node = world_rd64(listeners + 8); node && node != listeners + 8; node = world_rd64(node)) {
-                        rt_call(c, MOD_MAIN_BASE + FN_CHARA_NOTIFY, 2, node - 0x40, event);
-                    }
-                    play_ui_se(c);
-                }
+        uint64_t item = list_slot(c, list, fn_slot, s, &slot_idx);
+        if (!item || (!ref_rect(c, item + 0x08, rect) && !ref_rect(c, item + 0x20, rect))) continue;
+        if (!hover_rect(rect, 1)) continue;
+        if (take_click() && (int)slot_idx != cur_slot && slot_idx < (uint32_t)chara_cnt) {
+            uint8_t *page = rt_patch_page();
+            if (!page) return;
+            int32_t delta = (int)slot_idx - (cur_slot >= 0 ? cur_slot : 0);
+            uint64_t event = (uint64_t)(uintptr_t)(page + UI_SCR_TMP);
+            memcpy(page + UI_SCR_TMP, &delta, sizeof delta);
+            if (rt_call(c, MOD_MAIN_BASE + FN_CHARA_DELTA, 2, hdr, event)) {
+                // Broadcast the same character-change event as MenuCharaHeader's shoulder input.
+                uint64_t owner = world_rd64(hdr + 0x10);
+                uint64_t sentinel = world_rd64(owner + 0x30) + 8;
+                uint64_t change[] = {world_rd64(MOD_MAIN_BASE + 0x1b5e280) + 0x10, ctx, 2};
+                memcpy(page + UI_SCR_TMP, change, sizeof change);
+                for (uint64_t node = world_rd64(sentinel); node && node != sentinel; node = world_rd64(node))
+                    rt_call(c, MOD_MAIN_BASE + FN_CHARA_NOTIFY, 2, node - 0x40, event);
+                play_ui_se(c);
             }
         }
         return;
     }
 }
 
-static void screen_arts(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
-    if (!in_canv) return;
-    uint64_t aw = world_rd64(win + 0x60c8);
-    if (!aw) return;
-    uint64_t lay = world_rd64(aw + 0x5268);
-    if (!lay) return;
+static void screen_arts(Cpu *c, uint64_t win) {
+    uint64_t aw = world_rd64(win + 0x60c8), lay = aw ? world_rd64(aw + 0x5268) : 0;
+    if (!in_canv || !lay) return;
     uint8_t is_uro = 0;
     int32_t pane = 0, cur_slot = 0, cur_cat = 0;
     plat_mem_read(aw + 0x5180, &is_uro, 1);
@@ -1370,82 +1316,51 @@ static void screen_arts(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, f
         "mc_TalentSubAnm01/mc_TalentSub", "mc_TalentSubAnm02/mc_TalentSub", "mc_TalentSubAnm03/mc_TalentSub",
         "mc_MasterAnm01/mc_Master", "mc_MasterAnm02/mc_Master", "mc_MasterAnm03/mc_Master",
     };
+    // Ouroboros shows the talent (0) and three arts (1..3) whose references are at aw+0x5dd0/+0x5e28/+0x5e80, with
+    // mc_TalentSubAnm01..03 as their fallback; the human palette has all seven paths.
+    static const uint64_t uro_refs[4] = {0, 0x5dd0, 0x5e28, 0x5e80};
     int hit = -1;
-    float hrect[4] = {0};
-    if (is_uro) {
-        // Ouroboros Talent (0) + 3 Uro Arts (1..3) at aw+0x5dd0/+0x5e28/+0x5e80 (or mc_TalentSubAnm01..03).
-        static const uint64_t uro_refs[3] = {0x5dd0, 0x5e28, 0x5e80};
-        if (child_rect(c, lay + 0x08, human_paths[0], hrect) && pt_in_rect(cu, cv, hrect)) {
-            hit = 0;
-        } else {
-            for (int i = 0; i < 3; i++) {
-                if ((ref_rect(c, aw + uro_refs[i], hrect) || child_rect(c, lay + 0x08, human_paths[i + 1], hrect)) &&
-                    pt_in_rect(cu, cv, hrect)) {
-                    hit = i + 1;
-                    break;
-                }
-            }
-        }
-    } else {
-        for (int i = 0; i < 7; i++) {
-            if (child_rect(c, lay + 0x08, human_paths[i], hrect) && pt_in_rect(cu, cv, hrect)) {
-                hit = i;
-                break;
-            }
-        }
+    float rect[4] = {0};
+    for (int i = 0; i < (is_uro ? 4 : 7) && hit < 0; i++) {
+        if (((is_uro && i && ref_rect(c, aw + uro_refs[i], rect)) || child_rect(c, lay + 0x08, human_paths[i], rect)) &&
+            hover_rect(rect, 1)) hit = i;
     }
     if (hit < 0) return;
-    *hover = 1;
-    set_hover_hint(hrect, 1);
-    if (pane == 0) {
-        if ((ev->moved || ev->lmb_click) && hit != cur_slot) {
-            int want_cat = hit == 0 ? 0 : (hit <= 3 ? 1 : 2);
-            if (cur_slot >= 0) rt_call(c, MOD_MAIN_BASE + FN_ARTS_UNSEL, 2, aw, (uint64_t)cur_slot);
-            memcpy((void *)(uintptr_t)(aw + 0x5124), &hit, 4);
-            if (!is_uro && want_cat != cur_cat) rt_call(c, MOD_MAIN_BASE + FN_ARTS_CAT, 3, aw, (uint64_t)want_cat, 1);
-            rt_call(c, MOD_MAIN_BASE + FN_ARTS_SEL, 2, aw, (uint64_t)hit);
-            play_ui_se(c);
-        }
-        if (ev->lmb_click && !click_consumed) {
-            click_consumed = 1;
-            input_ui_pulse(1ull << B_A, 3);
-        }
-    } else if (ev->lmb_click && !click_consumed) {
-        click_consumed = 1;
-        input_ui_pulse(1ull << B_B, 3);
+    if (pane == 0 && (ev.moved || ev.lmb_click) && hit != cur_slot) {
+        int want_cat = hit == 0 ? 0 : (hit <= 3 ? 1 : 2);
+        if (cur_slot >= 0) rt_call(c, MOD_MAIN_BASE + FN_ARTS_UNSEL, 2, aw, (uint64_t)cur_slot);
+        memcpy((void *)(uintptr_t)(aw + 0x5124), &hit, 4);
+        if (!is_uro && want_cat != cur_cat)
+            rt_call(c, MOD_MAIN_BASE + FN_ARTS_CAT, 3, aw, (uint64_t)want_cat, (uint64_t)1);
+        rt_call(c, MOD_MAIN_BASE + FN_ARTS_SEL, 2, aw, (uint64_t)hit);
+        play_ui_se(c);
     }
+    if (take_click()) input_ui_pulse(1ull << (pane == 0 ? B_A : B_B), 3);
 }
 
-static void screen_gems(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+static void screen_gems(Cpu *c, uint64_t win) {
     if (!in_canv) return;
     int32_t pane = 0;
     plat_mem_read(win + 0x60, &pane, 4);
     uint64_t eq = world_rd64(win + 0x21a8), tree = world_rd64(win + 0x1b08);
-    uint64_t unfocus = pane == 1 ? tree : pane == 2 ? eq : 0;
+    uint64_t unfocus = pane == 1 ? tree : pane == 2 ? eq : 0, fn_slot;
     if (!unfocus) return;
 
-    uint64_t vt = world_rd64(unfocus);
-    uint64_t fn_cnt = vt ? world_rd64(vt + 0x20) : 0, fn_slot = vt ? world_rd64(vt + 0x10) : 0;
-    if (!fn_cnt || !fn_slot) return;
-    int vis_n = (int)(int32_t)rt_call(c, fn_cnt, 1, unfocus);
+    int vis_n = list_slots(c, unfocus, &fn_slot);
     if (vis_n <= 0 || vis_n > 32) return;
     for (int s = 0; s < vis_n; s++) {
-        uint64_t item = rt_call(c, fn_slot, 2, unfocus, (uint64_t)s);
-        if (!item) continue;
-        uint8_t vis = 0;
-        if (!plat_mem_read(item + 0x35, &vis, 1) || !vis) continue;
         uint32_t idx = 0;
-        if (!plat_mem_read(item + 0x30, &idx, 4)) continue;
+        uint64_t item = list_slot(c, unfocus, fn_slot, s, &idx);
+        if (!item) continue;
         float rect[4] = {0};
+        // A hit on the gem icon implies the pointer is inside rect, so hover_rect only tests the plain slots.
         int icon = gem_icon_hit(c, item, idx, unfocus == eq, cu, cv, rect);
-        if (!icon && (unfocus == tree || (!ref_rect(c, item + 8, rect) && !ref_rect(c, item + 0x20, rect)) || !pt_in_rect(cu, cv, rect))) continue;
-        *hover = 1;
-        set_hover_hint(rect, icon ? MENU_HOVER_HEXAGON : 1);
-        if (ev->lmb_click && !click_consumed) {
-            click_consumed = 1;
+        if (!icon && (unfocus == tree || (!ref_rect(c, item + 8, rect) && !ref_rect(c, item + 0x20, rect)))) continue;
+        if (!hover_rect(rect, icon ? MENU_HOVER_HEXAGON : 1)) continue;
+        if (take_click()) {
             int target_pane = pane == 1 ? 2 : 1;
-            rt_call(c, MOD_MAIN_BASE + FN_GEMS_PANE, 3, win, (uint64_t)target_pane, (uint64_t)(target_pane == 2 ? 1 : 0));
-            rt_call(c, MOD_MAIN_BASE + FN_LIST_SELECT, 3, unfocus, (uint64_t)idx, 0);
+            rt_call(c, MOD_MAIN_BASE + FN_GEMS_PANE, 3, win, (uint64_t)target_pane, (uint64_t)(target_pane == 2));
+            rt_call(c, MOD_MAIN_BASE + FN_LIST_SELECT, 3, unfocus, (uint64_t)idx, (uint64_t)0);
             if (target_pane == 1) rt_call(c, MOD_MAIN_BASE + FN_GEMS_SLOT_UPD, 2, win, (uint64_t)idx);
             play_ui_se(c);
         }
@@ -1453,39 +1368,29 @@ static void screen_gems(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, f
     }
 }
 
-static void screen_skills(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+static void screen_skills(Cpu *c, uint64_t win) {
     if (!in_canv) return;
     int32_t pane = 0, smode = 0;
     plat_mem_read(win + 0x1e4, &pane, 4);
     plat_mem_read(win + 0x1e8, &smode, 4);
-    uint64_t slots = smode == 3 ? world_rd64(win + 0x15b8) : smode == 4 ? world_rd64(win + 0x1e00) : world_rd64(win + 0xc48);
+    uint64_t slots = world_rd64(win + (smode == 3 ? 0x15b8 : smode == 4 ? 0x1e00 : 0xc48)), fn_slot;
     if (!slots) return;
-    uint64_t vt = world_rd64(slots);
-    uint64_t fn_cnt = vt ? world_rd64(vt + 0x20) : 0, fn_slot = vt ? world_rd64(vt + 0x10) : 0;
-    if (!fn_cnt || !fn_slot) return;
-    int vis_n = (int)(int32_t)rt_call(c, fn_cnt, 1, slots);
+    int vis_n = list_slots(c, slots, &fn_slot);
     if (vis_n <= 0 || vis_n > 16) return;
     int32_t cur_sel = -1;
     plat_mem_read(slots + 0x14, &cur_sel, 4);
 
     for (int s = 0; s < vis_n; s++) {
-        uint64_t item = rt_call(c, fn_slot, 2, slots, (uint64_t)s);
-        if (!item) continue;
-        uint8_t vis = 0;
-        if (!plat_mem_read(item + 0x35, &vis, 1) || !vis) continue;
         uint32_t idx = 0;
-        if (!plat_mem_read(item + 0x30, &idx, 4)) continue;
+        uint64_t item = list_slot(c, slots, fn_slot, s, &idx);
         float rect[4] = {0};
-        if (!ref_rect(c, item + 0x08, rect) && !ref_rect(c, item + 0x20, rect)) continue;
-        if (!pt_in_rect(cu, cv, rect)) continue;
-        *hover = 1;
-        set_hover_hint(rect, 1);
-        if ((ev->moved || ev->lmb_click) && (int)idx != cur_sel) {
-            if (pane == 1) rt_call(c, MOD_MAIN_BASE + FN_LIST_SELECT, 3, slots, (uint64_t)idx, 0);
+        if (!item || (!ref_rect(c, item + 0x08, rect) && !ref_rect(c, item + 0x20, rect))) continue;
+        if (!hover_rect(rect, 1)) continue;
+        if ((ev.moved || ev.lmb_click) && (int)idx != cur_sel) {
+            if (pane == 1) rt_call(c, MOD_MAIN_BASE + FN_LIST_SELECT, 3, slots, (uint64_t)idx, (uint64_t)0);
             rt_call(c, MOD_MAIN_BASE + FN_SKILL_DETAIL, 3, win, (uint64_t)smode, (uint64_t)idx);
         }
-        if (ev->lmb_click && !click_consumed) {
-            click_consumed = 1;
+        if (take_click()) {
             if (pane == 2) input_ui_pulse(1ull << B_B, 3);
             else if (smode <= 2 && idx >= 4) input_ui_pulse(1ull << B_A, 3);
         }
@@ -1493,26 +1398,20 @@ static void screen_skills(Cpu *c, uint64_t win, const MouseEvents *ev, float cu,
     }
 }
 
-static void screen_quests(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+static void screen_quests(Cpu *c, uint64_t win) {
     if (!in_canv) return;
     uint64_t qtab = world_rd64(win + 0x19c8);
+    float r[4] = {0};
     if (qtab) {
         tick_steps(qtab);
         // L / R buttons at qtab + 0x488 pulse native B_L/B_R so Quests::onTabLR (0xa61d18) reloads the quest list too.
-        float rl[4] = {0}, rr[4] = {0};
-        if (child_rect(c, qtab + 0x488, "mc_LButton", rl) && pt_in_rect(cu, cv, rl)) {
-            *hover = 1;
-            set_hover_hint(rl, 1);
-            if (ev->lmb_click && !click_consumed) { click_consumed = 1; input_ui_pulse(1ull << B_L, 2); }
+        for (int side = 0; side < 2; side++) {
+            if (!child_rect(c, qtab + 0x488, side ? "mc_RButton" : "mc_LButton", r) || !hover_rect(r, 1)) continue;
+            if (take_click()) input_ui_pulse(1ull << (side ? B_R : B_L), 2);
             return;
         }
-        if (child_rect(c, qtab + 0x488, "mc_RButton", rr) && pt_in_rect(cu, cv, rr)) {
-            *hover = 1;
-            set_hover_hint(rr, 1);
-            if (ev->lmb_click && !click_consumed) { click_consumed = 1; input_ui_pulse(1ull << B_R, 2); }
-            return;
-        }
-        // Individual category tabs directly under qtab + 0x488 ("mc_IconListTab01..05", cur tab at win + 0x1a10 is 1-based).
+        // Individual category tabs directly under qtab + 0x488 ("mc_IconListTab01..05"). The current tab at
+        // win + 0x1a10 is 1-based.
         int32_t cur_tab_1 = 1, ntabs = 5;
         plat_mem_read(win + 0x1a10, &cur_tab_1, 4);
         plat_mem_read(qtab + 0x20, &ntabs, 4);
@@ -1521,30 +1420,24 @@ static void screen_quests(Cpu *c, uint64_t win, const MouseEvents *ev, float cu,
         for (int i = 0; i < ntabs; i++) {
             char tp[24];
             snprintf(tp, sizeof tp, "mc_IconListTab%02d", i + 1);
-            float tr[4] = {0};
-            if (!child_rect(c, qtab + 0x488, tp, tr) || !pt_in_rect(cu, cv, tr)) continue;
-            *hover = 1;
-            set_hover_hint(tr, 1);
-            if (ev->lmb_click && !click_consumed && i != cur_tab) {
-                click_consumed = 1;
-                int b = -1, cnt = 0;
-                wrap_steps(cur_tab, i, ntabs, B_L, B_R, &b, &cnt);
-                queue_steps(qtab, b, cnt);
-            }
+            if (!child_rect(c, qtab + 0x488, tp, r) || !hover_rect(r, 1)) continue;
+            if (i != cur_tab && take_click()) queue_steps(qtab, cur_tab, i, ntabs, B_L, B_R);
             return;
         }
     }
     // Right-hand Quest Details ZL / ZR info page wheel.
-    if (cu >= 0.48f && fabsf(ev->wheel) >= 0.5f && !wheel_consumed) {
-        uint64_t info = world_rd64(win + 0x1b0);
-        if (info) {
-            wheel_consumed = 1;
-            rt_call(c, MOD_MAIN_BASE + (ev->wheel > 0.0f ? FN_QUEST_INFO_PREV : FN_QUEST_INFO_NEXT), 1, info);
-        }
-    }
+    uint64_t info = world_rd64(win + 0x1b0);
+    if (cu >= 0.48f && info && take_wheel())
+        rt_call(c, MOD_MAIN_BASE + (ev.wheel > 0.0f ? FN_QUEST_INFO_PREV : FN_QUEST_INFO_NEXT), 1, info);
 }
 
-static void screen_party_skills(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+// main+0x7f2f9c steps the tab by +1 or -1 modulo 3 across mc_IconListTab01..03 (table main+0x1adf6a0).
+static void party_skills_tab(Cpu *c, uint64_t win, uint64_t pw, int step) {
+    rt_call(c, MOD_MAIN_BASE + FN_PSKILL_TAB, 2, pw, (uint64_t)(int64_t)step);
+    rt_call(c, MOD_MAIN_BASE + FN_PSKILL_GUIDE, 1, win);
+}
+
+static void screen_party_skills(Cpu *c, uint64_t win) {
     if (!in_canv) return;
     uint64_t pw = world_rd64(win + 0x13b0);
     if (!pw) return;
@@ -1556,27 +1449,11 @@ static void screen_party_skills(Cpu *c, uint64_t win, const MouseEvents *ev, flo
     plat_mem_read(pw + 0x1088, &cur_tab, 4);
 
     float r[4] = {0};
-    if (child_rect(c, cat_w + 0x08, "mc_LButton", r) && pt_in_rect(cu, cv, r)) {
-        *hover = 1;
-        set_hover_hint(r, 1);
-        if (ev->lmb_click && !click_consumed) {
-            click_consumed = 1;
-            rt_call(c, MOD_MAIN_BASE + FN_PSKILL_TAB, 2, pw, (uint64_t)(int64_t)-1);
-            rt_call(c, MOD_MAIN_BASE + FN_PSKILL_GUIDE, 1, win);
-        }
+    for (int side = 0; side < 2; side++) {
+        if (!child_rect(c, cat_w + 0x08, side ? "mc_RButton" : "mc_LButton", r) || !hover_rect(r, 1)) continue;
+        if (take_click()) party_skills_tab(c, win, pw, side ? 1 : -1);
         return;
     }
-    if (child_rect(c, cat_w + 0x08, "mc_RButton", r) && pt_in_rect(cu, cv, r)) {
-        *hover = 1;
-        set_hover_hint(r, 1);
-        if (ev->lmb_click && !click_consumed) {
-            click_consumed = 1;
-            rt_call(c, MOD_MAIN_BASE + FN_PSKILL_TAB, 2, pw, 1);
-            rt_call(c, MOD_MAIN_BASE + FN_PSKILL_GUIDE, 1, win);
-        }
-        return;
-    }
-    // 0x7f2f9c steps +1 or -1 mod 3 across mc_IconListTab01..03 (table 0x1adf6a0).
     static const char *const tabs[3] = {"mc_IconListTab01", "mc_IconListTab02", "mc_IconListTab03"};
     float boxes[3][4] = {{0}};
     for (int i = 0; i < 3; i++) child_rect(c, cat_w + 8, tabs[i], boxes[i]);
@@ -1587,48 +1464,31 @@ static void screen_party_skills(Cpu *c, uint64_t win, const MouseEvents *ev, flo
             box[1] = boxes[cur_tab][1];
             box[3] = boxes[cur_tab][3];
         }
-        if (pt_in_rect(cu, cv, box)) {
-            *hover = 1;
-            set_hover_hint(box, 1);
-            if (ev->lmb_click && !click_consumed && i != cur_tab) {
-                click_consumed = 1;
-                int step = ((i - cur_tab + 3) % 3) == 1 ? 1 : -1;
-                rt_call(c, MOD_MAIN_BASE + FN_PSKILL_TAB, 2, pw, (uint64_t)(int64_t)step);
-                rt_call(c, MOD_MAIN_BASE + FN_PSKILL_GUIDE, 1, win);
-            }
-            return;
-        }
+        if (!hover_rect(box, 1)) continue;
+        if (i != cur_tab && take_click()) party_skills_tab(c, win, pw, (i - cur_tab + 3) % 3 == 1 ? 1 : -1);
+        return;
     }
     // Wheel over the top tab bar switches Party Skills tabs.
-    float bar[4] = {0};
-    if (fabsf(ev->wheel) >= 0.5f && !wheel_consumed && ((ref_rect(c, cat_w + 0x08, bar) && pt_in_rect(cu, cv, bar)) || cv < 0.22f)) {
+    if (fabsf(ev.wheel) >= 0.5f && !wheel_consumed &&
+        ((ref_rect(c, cat_w + 0x08, r) && pt_in_rect(cu, cv, r)) || cv < 0.22f)) {
         wheel_consumed = 1;
-        rt_call(c, MOD_MAIN_BASE + FN_PSKILL_TAB, 2, pw, (uint64_t)(int64_t)(ev->wheel > 0.0f ? -1 : 1));
-        rt_call(c, MOD_MAIN_BASE + FN_PSKILL_GUIDE, 1, win);
+        party_skills_tab(c, win, pw, ev.wheel > 0.0f ? -1 : 1);
     }
 }
 
-static void screen_change_time(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+static void screen_change_time(Cpu *c, uint64_t win) {
     uint64_t tw = world_rd64(win + 0xd0);
     if (!tw) return;
-    if (fabsf(ev->wheel) >= 0.5f && !wheel_consumed) {
-        wheel_consumed = 1;
-        rt_call(c, MOD_MAIN_BASE + (ev->wheel > 0.0f ? FN_TIME_INC : FN_TIME_DEC), 1, tw);
+    if (take_wheel()) {
+        rt_call(c, MOD_MAIN_BASE + (ev.wheel > 0.0f ? FN_TIME_INC : FN_TIME_DEC), 1, tw);
         return;
     }
     if (!in_canv) return;
-    float rl[4] = {0}, rr[4] = {0}, rc[4] = {0};
+    float rc[4] = {0};
     // Verified paths under tw + 0x68: "mc_List/mc_BtnL" and "mc_List/mc_BtnR" (0x8237a0..0x823840).
-    if (child_rect(c, tw + 0x68, "mc_List/mc_BtnL", rl) && pt_in_rect(cu, cv, rl)) {
-        *hover = 1;
-        set_hover_hint(rl, 1);
-        if (ev->lmb_click && !click_consumed) { click_consumed = 1; rt_call(c, MOD_MAIN_BASE + FN_TIME_DEC, 1, tw); }
-        return;
-    }
-    if (child_rect(c, tw + 0x68, "mc_List/mc_BtnR", rr) && pt_in_rect(cu, cv, rr)) {
-        *hover = 1;
-        set_hover_hint(rr, 1);
-        if (ev->lmb_click && !click_consumed) { click_consumed = 1; rt_call(c, MOD_MAIN_BASE + FN_TIME_INC, 1, tw); }
+    for (int side = 0; side < 2; side++) {
+        if (!child_rect(c, tw + 0x68, side ? "mc_List/mc_BtnR" : "mc_List/mc_BtnL", rc) || !hover_rect(rc, 1)) continue;
+        if (take_click()) rt_call(c, MOD_MAIN_BASE + (side ? FN_TIME_INC : FN_TIME_DEC), 1, tw);
         return;
     }
     if (child_rect(c, tw + 0x68, "mc_Clock/mc_Back", rc)) {
@@ -1636,29 +1496,26 @@ static void screen_change_time(Cpu *c, uint64_t win, const MouseEvents *ev, floa
         float dy = (2.0f * cv - rc[1] - rc[3]) / (rc[3] - rc[1]);
         int in_clock = dx * dx + dy * dy <= 1.0f;
         if (in_clock) {
-            *hover = 1;
+            hover_hud = 1;
             set_hover_hint(rc, MENU_HOVER_ELLIPSE | (clock_dragging ? 2 : 0));
         }
-        if (in_clock && ev->lmb_click && !click_consumed) { clock_dragging = 1; click_consumed = 1; }
-        if (clock_dragging && ev->lmb_down) {
-            if (dx * dx + dy * dy >= 0.01f) {
-                float ang = atan2f(dx, -dy);
-                if (ang < 0.0f) ang += 6.2831853f;
-                int want12 = ((int)roundf(ang * 12.0f / 6.2831853f)) % 12;
-                int32_t cur_h = 0;
-                plat_mem_read(tw + 0x84, &cur_h, 4);
-                int diff = (want12 - (cur_h % 12) + 12) % 12;
-                if (diff > 6) diff -= 12;
-                int steps = diff < 0 ? -diff : diff;
-                if (steps > 6) steps = 6;
-                for (int s = 0; s < steps; s++)
-                    rt_call(c, MOD_MAIN_BASE + (diff > 0 ? FN_TIME_INC : FN_TIME_DEC), 1, tw);
-            }
+        if (in_clock && take_click()) clock_dragging = 1;
+        if (clock_dragging && ev.lmb_down && dx * dx + dy * dy >= 0.01f) {
+            float ang = atan2f(dx, -dy);
+            if (ang < 0.0f) ang += 6.2831853f;
+            int want12 = ((int)roundf(ang * 12.0f / 6.2831853f)) % 12;
+            int32_t cur_h = 0;
+            plat_mem_read(tw + 0x84, &cur_h, 4);
+            int diff = (want12 - (cur_h % 12) + 12) % 12;   // 0..11
+            if (diff > 6) diff -= 12;
+            for (int s = 0; s < (diff < 0 ? -diff : diff); s++)
+                rt_call(c, MOD_MAIN_BASE + (diff > 0 ? FN_TIME_INC : FN_TIME_DEC), 1, tw);
         }
     }
 }
 
-static void screen_tips_and_tutorial(Cpu *c, uint64_t win, int is_tut, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+static void screen_tips_and_tutorial(Cpu *c, uint64_t win, int is_tut) {
+    float rect[4] = {0};
     if (is_tut) {
         int32_t kind = 0;
         plat_mem_read(win + 0xd28, &kind, 4);
@@ -1667,57 +1524,31 @@ static void screen_tips_and_tutorial(Cpu *c, uint64_t win, int is_tut, const Mou
         uint64_t inner = world_rd64(tw + 0x4a0);
         uint32_t n = 0;
         if (inner) plat_mem_read(inner + 0x390, &n, 4);
-        if (n > 1 && fabsf(ev->wheel) >= 0.5f && !wheel_consumed) {
-            wheel_consumed = 1;
-            rt_call(c, MOD_MAIN_BASE + FN_TUT_PAGE, 2, tw, (uint64_t)(ev->wheel > 0.0f ? 1 : 0));
+        if (n > 1 && take_wheel()) {
+            rt_call(c, MOD_MAIN_BASE + FN_TUT_PAGE, 2, tw, (uint64_t)(ev.wheel > 0.0f ? 1 : 0));
             return;
         }
-        if (in_canv && inner && n > 1) {
-            float rp[4] = {0}, rn[4] = {0};
-            uint64_t lp = world_rd64(inner + 0x3a8), np = world_rd64(inner + 0x3b0);
-            if (lp && part_canvas_uv_rect(lp, rp) && pt_in_rect(cu, cv, rp)) {
-                *hover = 1; set_hover_hint(rp, 1);
-                if (ev->lmb_click && !click_consumed) { click_consumed = 1; rt_call(c, MOD_MAIN_BASE + FN_TUT_PAGE, 2, tw, 1); }
-                return;
-            }
-            if (np && part_canvas_uv_rect(np, rn) && pt_in_rect(cu, cv, rn)) {
-                *hover = 1; set_hover_hint(rn, 1);
-                if (ev->lmb_click && !click_consumed) { click_consumed = 1; rt_call(c, MOD_MAIN_BASE + FN_TUT_PAGE, 2, tw, 0); }
-                return;
-            }
-        }
-        if (in_canv) {
-            float ra[4] = {0};
-            if (child_rect(c, tw + 0x70, "mc_GroupTips/mc_Announce_01", ra) && pt_in_rect(cu, cv, ra)) {
-                *hover = 1; set_hover_hint(ra, 1);
-                if (ev->lmb_click && !click_consumed) { click_consumed = 1; input_ui_pulse(1ull << B_A, 3); }
-            }
+        if (!in_canv) return;
+        int side = n > 1 ? arrow_pair_hit(inner + 0x3a8) : -1;
+        if (side >= 0) {
+            if (take_click()) rt_call(c, MOD_MAIN_BASE + FN_TUT_PAGE, 2, tw, (uint64_t)!side);
+        } else if (child_rect(c, tw + 0x70, "mc_GroupTips/mc_Announce_01", rect) && hover_rect(rect, 1)) {
+            if (take_click()) input_ui_pulse(1ull << B_A, 3);
         }
         return;
     }
 
-    // System -> Tips: top TabBar L/R step by +/-1 (never first/last), right info card pages flip via L/R arrows or wheel.
+    // System -> Tips: the top TabBar's L/R buttons step one tab, the info card's arrows and the wheel flip its pages.
     uint64_t tab_bar = world_rd64(win + 0x12b0);
     if (tab_bar && in_canv) {
+        static const char *const paths[2][2] = {{"mc_BtnL", "mc_BtnR"}, {"mc_Tab/mc_BtnL", "mc_Tab/mc_BtnR"}};
         uint8_t nested = 0;
         plat_mem_read(tab_bar + 0x661, &nested, 1);
-        float rl[4] = {0}, rr[4] = {0};
-        if (child_rect(c, tab_bar + 0x5f0, nested ? "mc_Tab/mc_BtnL" : "mc_BtnL", rl) && pt_in_rect(cu, cv, rl)) {
-            *hover = 1; set_hover_hint(rl, 1);
-            if (ev->lmb_click && !click_consumed) {
-                click_consumed = 1;
-                rt_call(c, MOD_MAIN_BASE + FN_LIST_MOVE, 2, tab_bar, 1);
-                rt_call(c, MOD_MAIN_BASE + FN_TIPS_TAB_FLASH, 2, tab_bar, 1);
-                play_ui_se(c);
-            }
-            return;
-        }
-        if (child_rect(c, tab_bar + 0x5f0, nested ? "mc_Tab/mc_BtnR" : "mc_BtnR", rr) && pt_in_rect(cu, cv, rr)) {
-            *hover = 1; set_hover_hint(rr, 1);
-            if (ev->lmb_click && !click_consumed) {
-                click_consumed = 1;
-                rt_call(c, MOD_MAIN_BASE + FN_LIST_MOVE, 2, tab_bar, 0);
-                rt_call(c, MOD_MAIN_BASE + FN_TIPS_TAB_FLASH, 2, tab_bar, 0);
+        for (int side = 0; side < 2; side++) {
+            if (!child_rect(c, tab_bar + 0x5f0, paths[nested != 0][side], rect) || !hover_rect(rect, 1)) continue;
+            if (take_click()) {
+                rt_call(c, MOD_MAIN_BASE + FN_LIST_MOVE, 2, tab_bar, (uint64_t)!side);
+                rt_call(c, MOD_MAIN_BASE + FN_TIPS_TAB_FLASH, 2, tab_bar, (uint64_t)!side);
                 play_ui_se(c);
             }
             return;
@@ -1730,71 +1561,46 @@ static void screen_tips_and_tutorial(Cpu *c, uint64_t win, int is_tut, const Mou
     uint32_t n = 0;
     plat_mem_read(inner + 0x390, &n, 4);
     if (n <= 1) return;
-    if (in_canv) {
-        float rp[4] = {0}, rn[4] = {0};
-        uint64_t lp = world_rd64(inner + 0x3a8), np = world_rd64(inner + 0x3b0);
-        if (lp && part_canvas_uv_rect(lp, rp) && pt_in_rect(cu, cv, rp)) {
-            *hover = 1; set_hover_hint(rp, 1);
-            if (ev->lmb_click && !click_consumed) {
-                click_consumed = 1;
-                rt_call(c, MOD_MAIN_BASE + FN_TIPS_PAGE, 2, info, (uint64_t)(int64_t)-1);
-                play_ui_se(c);
-            }
-            return;
-        }
-        if (np && part_canvas_uv_rect(np, rn) && pt_in_rect(cu, cv, rn)) {
-            *hover = 1; set_hover_hint(rn, 1);
-            if (ev->lmb_click && !click_consumed) {
-                click_consumed = 1;
-                rt_call(c, MOD_MAIN_BASE + FN_TIPS_PAGE, 2, info, 1);
-                play_ui_se(c);
-            }
-            return;
-        }
-    }
-    // Scrolling over the right-hand tip info pane cycles tip pages (left-hand list scrolls list viewport cleanly).
-    if (cu >= 0.44f && fabsf(ev->wheel) >= 0.5f && !wheel_consumed) {
-        wheel_consumed = 1;
-        rt_call(c, MOD_MAIN_BASE + FN_TIPS_PAGE, 2, info, (uint64_t)(int64_t)(ev->wheel > 0.0f ? -1 : 1));
+    // A click on a page arrow, or the wheel over the right-hand info pane, flips the tip's page. Over the left-hand
+    // list the wheel scrolls the list.
+    int side = in_canv ? arrow_pair_hit(inner + 0x3a8) : -1, delta = 0;
+    if (side >= 0) delta = take_click() ? (side ? 1 : -1) : 0;
+    else if (cu >= 0.44f && take_wheel()) delta = ev.wheel > 0.0f ? -1 : 1;
+    if (delta) {
+        rt_call(c, MOD_MAIN_BASE + FN_TIPS_PAGE, 2, info, (uint64_t)(int64_t)delta);
         play_ui_se(c);
     }
 }
 
-static void screen_hero_roster(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+static void screen_hero_roster(Cpu *c, uint64_t win) {
     uint64_t hr = world_rd64(win + 0x2e8);
     if (!hr) return;
     int32_t cur_tab = 0;
     plat_mem_read(hr + 0xb0, &cur_tab, 4);
     if (cur_tab < 1) return;   // Hero Grid view (tab 0): handled by MenuListBase
 
-    if (fabsf(ev->wheel) >= 0.5f && !wheel_consumed) {
-        wheel_consumed = 1;
-        rt_call(c, MOD_MAIN_BASE + (ev->wheel > 0.0f ? FN_HERO_PREV : FN_HERO_NEXT), 1, win);
+    if (take_wheel()) {
+        rt_call(c, MOD_MAIN_BASE + (ev.wheel > 0.0f ? FN_HERO_PREV : FN_HERO_NEXT), 1, win);
         return;
     }
     if (!in_canv) return;
-    float rl[4] = {0}, rr[4] = {0}, rd[4] = {0};
-    if (ref_rect(c, hr + 0x90, rl) && pt_in_rect(cu, cv, rl)) {
-        *hover = 1; set_hover_hint(rl, 1);
-        if (ev->lmb_click && !click_consumed) { click_consumed = 1; rt_call(c, MOD_MAIN_BASE + FN_HERO_PREV, 1, win); }
-        return;
-    }
-    if (ref_rect(c, hr + 0xa0, rr) && pt_in_rect(cu, cv, rr)) {
-        *hover = 1; set_hover_hint(rr, 1);
-        if (ev->lmb_click && !click_consumed) { click_consumed = 1; rt_call(c, MOD_MAIN_BASE + FN_HERO_NEXT, 1, win); }
+    float rd[4] = {0};
+    for (int side = 0; side < 2; side++) {
+        if (!ref_rect(c, hr + 0x90 + side * 0x10, rd) || !hover_rect(rd, 1)) continue;
+        if (take_click()) rt_call(c, MOD_MAIN_BASE + (side ? FN_HERO_NEXT : FN_HERO_PREV), 1, win);
         return;
     }
     if (ref_rect(c, hr + 0x80, rd) && pt_in_rect(cu, cv, rd)) {
-        int ntabs = (rt_call(c, MOD_MAIN_BASE + FN_HERO_2TABS, 2, hr, 0) & 1) ? 2 : 3;
+        int ntabs = (rt_call(c, MOD_MAIN_BASE + FN_HERO_2TABS, 2, hr, (uint64_t)0) & 1) ? 2 : 3;
         float w = (rd[2] - rd[0]) / (float)ntabs;
         int dot = clamp_i((int)((cu - rd[0]) / (w > 1e-4f ? w : 1.0f)), 0, ntabs - 1);
         float drect[4] = {rd[0] + dot * w, rd[1], rd[0] + (dot + 1) * w, rd[3]};
-        *hover = 1; set_hover_hint(drect, 1);
-        if (ev->lmb_click && !click_consumed && (dot + 1) != cur_tab) {
-            click_consumed = 1;
+        hover_hud = 1;
+        set_hover_hint(drect, 1);
+        if (dot + 1 != cur_tab && take_click()) {
             int32_t zero = 0, hero_idx = 0;
             plat_mem_read(win + 0x60, &hero_idx, 4);
-            rt_call(c, MOD_MAIN_BASE + FN_HERO_SET_TAB, 3, hr, (uint64_t)(dot + 1), 0);
+            rt_call(c, MOD_MAIN_BASE + FN_HERO_SET_TAB, 3, hr, (uint64_t)(dot + 1), (uint64_t)0);
             memcpy((void *)(uintptr_t)(win + 0x200), &zero, 4);
             play_ui_se(c);
             rt_call(c, MOD_MAIN_BASE + FN_HERO_REFRESH, 2, win, (uint64_t)hero_idx);
@@ -1802,41 +1608,22 @@ static void screen_hero_roster(Cpu *c, uint64_t win, const MouseEvents *ev, floa
     }
 }
 
-static void screen_control_guide(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+static void screen_control_guide(Cpu *c, uint64_t win) {
     uint64_t cg = world_rd64(win + 0x150);
     if (!cg) return;
-    int32_t mode_arg = 0;
-    plat_mem_read(win + 0x180, &mode_arg, 4);
+    int32_t mode = 0;
+    plat_mem_read(win + 0x180, &mode, 4);
 
-    // Keyboard Left/Right (WASD/Arrows/Q/E) AND mouse wheel cycle Control Guide slides directly.
-    int step = 0;
-    if (frame_menu_lr != 0) step = frame_menu_lr;
-    else if (fabsf(ev->wheel) >= 0.5f && !wheel_consumed) { wheel_consumed = 1; step = ev->wheel > 0.0f ? -1 : 1; }
-    if (step != 0) {
-        if (rt_call(c, MOD_MAIN_BASE + FN_CTRL_GUIDE_STEP, 3, cg, (uint64_t)(int64_t)step, (uint64_t)mode_arg) & 1)
-            play_ui_se(c);
-        return;
+    // Keyboard Left/Right (WASD/Arrows/Q/E), then the mouse wheel, then a click on the arrows at cg + 0xf8 and
+    // cg + 0x100 step through the Control Guide slides.
+    int step = frame_menu_lr;
+    if (!step && take_wheel()) step = ev.wheel > 0.0f ? -1 : 1;
+    if (!step && in_canv) {
+        int side = arrow_pair_hit(cg + 0xf8);
+        if (side >= 0 && take_click()) step = side ? 1 : -1;
     }
-    if (!in_canv) return;
-    float rl[4] = {0}, rr[4] = {0};
-    uint64_t lp = world_rd64(cg + 0xf8), rp = world_rd64(cg + 0x100);
-    if (lp && part_canvas_uv_rect(lp, rl) && pt_in_rect(cu, cv, rl)) {
-        *hover = 1; set_hover_hint(rl, 1);
-        if (ev->lmb_click && !click_consumed) {
-            click_consumed = 1;
-            if (rt_call(c, MOD_MAIN_BASE + FN_CTRL_GUIDE_STEP, 3, cg, (uint64_t)(int64_t)-1, (uint64_t)mode_arg) & 1)
-                play_ui_se(c);
-        }
-        return;
-    }
-    if (rp && part_canvas_uv_rect(rp, rr) && pt_in_rect(cu, cv, rr)) {
-        *hover = 1; set_hover_hint(rr, 1);
-        if (ev->lmb_click && !click_consumed) {
-            click_consumed = 1;
-            if (rt_call(c, MOD_MAIN_BASE + FN_CTRL_GUIDE_STEP, 3, cg, 1, (uint64_t)mode_arg) & 1)
-                play_ui_se(c);
-        }
-    }
+    if (step && (rt_call(c, MOD_MAIN_BASE + FN_CTRL_GUIDE_STEP, 3, cg, (uint64_t)(int64_t)step, (uint64_t)mode) & 1))
+        play_ui_se(c);
 }
 
 // Resolve exact Options metadata (cur_val, min_val, max_val, kind, choices) matching OptionsWidget::changeOption (0x7a913c..0x7a9268).
@@ -1855,7 +1642,7 @@ static int options_query_val(Cpu *c, uint64_t ow, int cat_idx, int opt_idx, int 
         if (plat_mem_read(ow + 0x1d28 + i * 4ull, &hc, 4) && rcat >= hc) rcat++;
     }
     uint64_t bm = rt_call(c, MOD_MAIN_BASE + FN_OPT_BDAT_MGR, 1, world);
-    uint64_t tbl = bm ? rt_call(c, MOD_MAIN_BASE + FN_OPT_BDAT_TBL, 2, bm, 0x12b) : 0;
+    uint64_t tbl = bm ? rt_call(c, MOD_MAIN_BASE + FN_OPT_BDAT_TBL, 2, bm, (uint64_t)0x12b) : 0;
     if (!tbl) return 0;
     uint64_t row_p = world_rd64(tbl + (uint64_t)(int64_t)rcat * 16ull + 0x18ull);
     int32_t base = row_p ? (int32_t)rt_call(c, MOD_MAIN_BASE + FN_OPT_BDAT_BASE, 1, row_p) : 0;
@@ -1883,7 +1670,7 @@ static int options_query_val(Cpu *c, uint64_t ow, int cat_idx, int opt_idx, int 
     return 1;
 }
 
-static void screen_options(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+static void screen_options(Cpu *c, uint64_t win) {
     uint64_t ow = world_rd64(win + 0x1f38);
     if (!ow) return;
     int32_t focus_pane = 0;
@@ -1894,13 +1681,8 @@ static void screen_options(Cpu *c, uint64_t win, const MouseEvents *ev, float cu
         for (int side = 0; in_canv && side < 2; side++) {
             uint64_t arrow = world_rd64(arrows + side * 0x20);
             float rect[4];
-            if (!arrow || !ref_rect(c, arrow + 8, rect) || !pt_in_rect(cu, cv, rect)) continue;
-            *hover = 1;
-            set_hover_hint(rect, 1);
-            if (ev->lmb_click && !click_consumed) {
-                click_consumed = 1;
-                input_ui_pulse(1ull << (side ? B_RIGHT : B_LEFT), 1);
-            }
+            if (!arrow || !ref_rect(c, arrow + 8, rect) || !hover_rect(rect, 1)) continue;
+            if (take_click()) input_ui_pulse(1ull << (side ? B_RIGHT : B_LEFT), 1);
             break;
         }
         return;
@@ -1914,14 +1696,12 @@ static void screen_options(Cpu *c, uint64_t win, const MouseEvents *ev, float cu
 
     // Active slider drag continues smoothly even if cursor leaves row vertically.
     if (opt_drag_ow == ow && opt_drag_idx >= 0) {
-        if (!ev->lmb_down || !in_canv) {
+        if (!ev.lmb_down || !in_canv) {
             opt_drag_ow = 0;
             opt_drag_idx = -1;
         } else {
             float span = opt_drag_u1 - opt_drag_u0;
-            float t = span > 1e-4f ? (cu - opt_drag_u0) / span : 0.0f;
-            if (t < 0.0f) t = 0.0f;
-            if (t > 1.0f) t = 1.0f;
+            float t = clamp01(span > 1e-4f ? (cu - opt_drag_u0) / span : 0.0f);
             int want = opt_drag_min + (int)roundf(t * (float)(opt_drag_max - opt_drag_min));
             int cur_v = 0, mn = 0, mx = 0;
             if (options_query_val(c, ow, opt_drag_cat, opt_drag_idx, &cur_v, &mn, &mx, NULL, NULL) && want != cur_v) {
@@ -1935,30 +1715,25 @@ static void screen_options(Cpu *c, uint64_t win, const MouseEvents *ev, float cu
                 uint64_t slot = (fn_slot && vis_s >= 0 && vis_s < 16) ? rt_call(c, fn_slot, 2, opt_list, (uint64_t)vis_s) : 0;
                 if (slot) rt_call(c, MOD_MAIN_BASE + FN_OPT_ROW_REFRESH, 3, ow, slot, (uint64_t)opt_drag_idx);
             }
-            *hover = 1;
+            hover_hud = 1;
             return;
         }
     }
     if (!in_canv) return;
 
     // 1. Clicking a left category while inside right pane jumps straight to that category without manual B/RMB.
+    uint64_t fn_slot;
     if (focus_pane == 2 && cat_list) {
-        uint64_t cvt = world_rd64(cat_list);
-        uint64_t fn_cnt = cvt ? world_rd64(cvt + 0x20) : 0, fn_slot = cvt ? world_rd64(cvt + 0x10) : 0;
-        int n = (fn_cnt && fn_slot) ? (int)(int32_t)rt_call(c, fn_cnt, 1, cat_list) : 0;
+        int n = list_slots(c, cat_list, &fn_slot);
         if (n > 16) n = 16;
         for (int s = 0; s < n; s++) {
-            uint64_t item = rt_call(c, fn_slot, 2, cat_list, (uint64_t)s);
-            uint8_t vis = 0;
             uint32_t idx = 0;
-            if (!item || !plat_mem_read(item + 0x35, &vis, 1) || !vis || !plat_mem_read(item + 0x30, &idx, 4)) continue;
+            uint64_t item = list_slot(c, cat_list, fn_slot, s, &idx);
             float r[4] = {0};
-            if ((!ref_rect(c, item + 0x40, r) && !ref_rect(c, item + 8, r)) || !pt_in_rect(cu, cv, r)) continue;
-            *hover = 1; set_hover_hint(r, 1);
-            if (ev->lmb_click && !click_consumed) {
-                click_consumed = 1;
+            if (!item || (!ref_rect(c, item + 0x40, r) && !ref_rect(c, item + 8, r)) || !hover_rect(r, 1)) continue;
+            if (take_click()) {
                 rt_call(c, MOD_MAIN_BASE + FN_OPT_LEAVE_RIGHT, 1, ow);
-                rt_call(c, MOD_MAIN_BASE + FN_LIST_SELECT, 3, cat_list, (uint64_t)idx, 0);
+                rt_call(c, MOD_MAIN_BASE + FN_LIST_SELECT, 3, cat_list, (uint64_t)idx, (uint64_t)0);
                 rt_call(c, MOD_MAIN_BASE + FN_OPT_ENTER_RIGHT, 1, ow);
             }
             return;
@@ -1966,148 +1741,100 @@ static void screen_options(Cpu *c, uint64_t win, const MouseEvents *ev, float cu
     }
 
     // 2. Direct per-row controls on the right pane: L/R arrows, discrete bottom choice pips, and draggable slider bars.
-    uint64_t ovt = world_rd64(opt_list);
-    uint64_t fn_cnt = ovt ? world_rd64(ovt + 0x20) : 0, fn_slot = ovt ? world_rd64(ovt + 0x10) : 0;
-    if (!fn_cnt || !fn_slot) return;
-    int vis_n = (int)(int32_t)rt_call(c, fn_cnt, 1, opt_list);
+    int vis_n = list_slots(c, opt_list, &fn_slot);
     if (vis_n <= 0 || vis_n > 20) return;
-    int32_t osc = 0, osel = 0;
+    int32_t osc = 0;
     plat_mem_read(opt_list + 0x18, &osc, 4);
-    plat_mem_read(opt_list + 0x14, &osel, 4);
 
-    static const struct { char ch; int n; } pip_sets[4] = {{'B', 2}, {'C', 3}, {'D', 4}, {'E', 5}};
     static const struct { uint64_t off; const char *fmt; int n; } gauge_sets[3] = {
         {0x58, "mc_Gauge03_2Anm%02d", 3}, {0x78, "mc_Gauge05Anm%02d", 5}, {0x98, "mc_Gauge10Anm%02d", 10},
     };
 
     for (int s = 0; s < vis_n; s++) {
-        uint64_t slot = rt_call(c, fn_slot, 2, opt_list, (uint64_t)s);
-        uint8_t vis = 0;
         uint32_t sidx = 0;
-        if (!slot || !plat_mem_read(slot + 0x35, &vis, 1) || !vis || !plat_mem_read(slot + 0x30, &sidx, 4)) continue;
-        float row_r[4] = {0};
-        if (!ref_rect(c, slot + 0x08, row_r) || cv < row_r[1] || cv > row_r[3]) continue;
+        uint64_t slot = list_slot(c, opt_list, fn_slot, s, &sidx);
+        float row_r[4] = {0}, r[4] = {0}, bar[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+        if (!slot || !ref_rect(c, slot + 0x08, row_r) || cv < row_r[1] || cv > row_r[3]) continue;
         int real_opt = osc + (int)sidx;
         int cur_v = 0, mn = 0, mx = 0, okind = 0, ochoices = 0;
         int has_meta = options_query_val(c, ow, cat_idx, real_opt, &cur_v, &mn, &mx, &okind, &ochoices);
         int span_v = mx - mn + 1;
         int active_arr = (okind == 2) ? (span_v <= 3 ? 1 : span_v <= 5 ? 2 : 3) : 0;
+        // hit: 1 with the pointer on an arrow, a pip or the value box, 2 on the slider bar. delta: what a click on
+        // that control adds to the option's value.
+        int hit = 0, delta = 0;
 
-        // The cursor rect hosts an embedded layout. Use each arrow widget's live layout reference.
-        for (int side = 0; side < 2; side++) {
+        // (a) The cursor rect hosts an embedded layout. Use each arrow widget's live layout reference.
+        for (int side = 0; side < 2 && !hit; side++) {
             uint64_t arrow = world_rd64(slot + 0xd0 + active_arr * 0x40 + side * 0x20);
-            float rect[4];
-            if (!arrow || !ref_rect(c, arrow + 8, rect) || !pt_in_rect(cu, cv, rect)) continue;
-            *hover = 1;
-            set_hover_hint(rect, 1);
-            if (ev->lmb_click && !click_consumed) {
-                click_consumed = 1;
-                if (focus_pane != 2) rt_call(c, MOD_MAIN_BASE + FN_OPT_ENTER_RIGHT, 1, ow);
-                rt_call(c, MOD_MAIN_BASE + FN_LIST_SELECT, 3, opt_list, (uint64_t)real_opt, (uint64_t)osc);
-                rt_call(c, MOD_MAIN_BASE + FN_OPT_CHANGE, 4, ow, (uint64_t)cat_idx, (uint64_t)real_opt, (uint64_t)(int64_t)(side ? 1 : -1));
-                rt_call(c, MOD_MAIN_BASE + FN_OPT_ROW_REFRESH, 3, ow, slot, (uint64_t)real_opt);
-            }
-            return;
+            if (!arrow || !ref_rect(c, arrow + 8, r) || !hover_rect(r, 1)) continue;
+            hit = 1;
+            delta = side ? 1 : -1;
         }
-        if (!pt_in_rect(cu, cv, row_r)) continue;
-        // (b) Discrete bottom selection pips + clickable value box (e.g. Camera -> Invert Up/Down).
-        if (has_meta && okind == 1 && ochoices >= 2 && ochoices <= 5) {
-            int ps = ochoices - 2;
-            for (int k = 0; k < pip_sets[ps].n; k++) {
+        if (!hit && !pt_in_rect(cu, cv, row_r)) continue;
+        // (b) Discrete bottom selection pips mc_ChangeB01..E05 + clickable value box (e.g. Camera -> Invert Up/Down).
+        if (!hit && has_meta && okind == 1 && ochoices >= 2 && ochoices <= 5) {
+            for (int k = 0; k < ochoices && !hit; k++) {
                 char pk[40];
-                snprintf(pk, sizeof pk, "mc_ChangeAll/mc_Change%c%02d", pip_sets[ps].ch, k + 1);
-                float pr[4] = {0};
-                if (!child_rect(c, slot + 0x38, pk, pr)) continue;
-                pr[1] -= 0.005f; pr[3] += 0.005f;
-                if (!pt_in_rect(cu, cv, pr)) continue;
-                *hover = 1; set_hover_hint(pr, 1);
-                if (ev->lmb_click && !click_consumed) {
-                    click_consumed = 1;
-                    if (focus_pane != 2) rt_call(c, MOD_MAIN_BASE + FN_OPT_ENTER_RIGHT, 1, ow);
-                    rt_call(c, MOD_MAIN_BASE + FN_LIST_SELECT, 3, opt_list, (uint64_t)real_opt, (uint64_t)osc);
-                    int want = clamp_i(mn + k, mn, mx);
-                    if (want != cur_v) {
-                        rt_call(c, MOD_MAIN_BASE + FN_OPT_CHANGE, 4, ow, (uint64_t)cat_idx, (uint64_t)real_opt,
-                                (uint64_t)(int64_t)(want - cur_v));
-                        rt_call(c, MOD_MAIN_BASE + FN_OPT_ROW_REFRESH, 3, ow, slot, (uint64_t)real_opt);
-                    }
-                }
-                return;
+                snprintf(pk, sizeof pk, "mc_ChangeAll/mc_Change%c%02d", 'B' + ochoices - 2, k + 1);
+                if (!child_rect(c, slot + 0x38, pk, r)) continue;
+                r[1] -= 0.005f; r[3] += 0.005f;
+                if (!hover_rect(r, 1)) continue;
+                hit = 1;
+                delta = clamp_i(mn + k, mn, mx) - cur_v;
             }
-            float vr[4] = {0};
-            if (child_rect(c, slot + 0x38, "rect_Txt", vr) && pt_in_rect(cu, cv, vr)) {
-                *hover = 1; set_hover_hint(vr, 1);
-                if (ev->lmb_click && !click_consumed) {
-                    click_consumed = 1;
-                    if (focus_pane != 2) rt_call(c, MOD_MAIN_BASE + FN_OPT_ENTER_RIGHT, 1, ow);
-                    rt_call(c, MOD_MAIN_BASE + FN_LIST_SELECT, 3, opt_list, (uint64_t)real_opt, (uint64_t)osc);
-                    int next_v = cur_v < mx ? cur_v + 1 : mn;
-                    if (next_v != cur_v) {
-                        rt_call(c, MOD_MAIN_BASE + FN_OPT_CHANGE, 4, ow, (uint64_t)cat_idx, (uint64_t)real_opt,
-                                (uint64_t)(int64_t)(next_v - cur_v));
-                        rt_call(c, MOD_MAIN_BASE + FN_OPT_ROW_REFRESH, 3, ow, slot, (uint64_t)real_opt);
-                    }
-                }
-                return;
+            if (!hit && child_rect(c, slot + 0x38, "rect_Txt", r) && hover_rect(r, 1)) {
+                hit = 1;
+                delta = (cur_v < mx ? cur_v + 1 : mn) - cur_v;
             }
         }
-
         // (c) Draggable slider bars (3-step, 5-step, 10-step — e.g. Camera Reset Speed).
-        if (has_meta && okind == 2 && mx > mn) {
-            int gs = active_arr - 1;
-            float bar[4] = {1e9f, 1e9f, -1e9f, -1e9f};
-            int found = 0;
+        if (!hit && has_meta && okind == 2 && mx > mn) {
+            int gs = active_arr - 1, found = 0;
             for (int k = 1; k <= gauge_sets[gs].n; k++) {
                 char gp[40];
                 snprintf(gp, sizeof gp, gauge_sets[gs].fmt, k);
-                float gr[4] = {0};
-                if (!child_rect(c, slot + gauge_sets[gs].off, gp, gr)) continue;
-                if (gr[0] < bar[0]) bar[0] = gr[0];
-                if (gr[1] < bar[1]) bar[1] = gr[1];
-                if (gr[2] > bar[2]) bar[2] = gr[2];
-                if (gr[3] > bar[3]) bar[3] = gr[3];
+                if (!child_rect(c, slot + gauge_sets[gs].off, gp, r)) continue;
+                if (r[0] < bar[0]) bar[0] = r[0];
+                if (r[1] < bar[1]) bar[1] = r[1];
+                if (r[2] > bar[2]) bar[2] = r[2];
+                if (r[3] > bar[3]) bar[3] = r[3];
                 found++;
             }
-            if (found >= 2) {
-                float hit_bar[4] = {bar[0] - 0.004f, bar[1] - 0.006f, bar[2] + 0.004f, bar[3] + 0.006f};
-                if (pt_in_rect(cu, cv, hit_bar)) {
-                    *hover = 1; set_hover_hint(bar, 2);
-                    if (ev->lmb_click && !click_consumed) {
-                        click_consumed = 1;
-                        if (focus_pane != 2) rt_call(c, MOD_MAIN_BASE + FN_OPT_ENTER_RIGHT, 1, ow);
-                        rt_call(c, MOD_MAIN_BASE + FN_LIST_SELECT, 3, opt_list, (uint64_t)real_opt, (uint64_t)osc);
-                        opt_drag_ow = ow;
-                        opt_drag_cat = cat_idx;
-                        opt_drag_idx = real_opt;
-                        opt_drag_u0 = bar[0];
-                        opt_drag_u1 = bar[2];
-                        opt_drag_min = mn;
-                        opt_drag_max = mx;
-                        float t = (bar[2] > bar[0]) ? (cu - bar[0]) / (bar[2] - bar[0]) : 0.0f;
-                        if (t < 0.0f) t = 0.0f;
-                        if (t > 1.0f) t = 1.0f;
-                        int want = mn + (int)roundf(t * (float)(mx - mn));
-                        if (want != cur_v) {
-                            rt_call(c, MOD_MAIN_BASE + FN_OPT_CHANGE, 4, ow, (uint64_t)cat_idx, (uint64_t)real_opt,
-                                    (uint64_t)(int64_t)(want - cur_v));
-                            rt_call(c, MOD_MAIN_BASE + FN_OPT_ROW_REFRESH, 3, ow, slot, (uint64_t)real_opt);
-                        }
-                    }
-                    return;
-                }
+            float hit_bar[4] = {bar[0] - 0.004f, bar[1] - 0.006f, bar[2] + 0.004f, bar[3] + 0.006f};
+            if (found >= 2 && pt_in_rect(cu, cv, hit_bar)) {
+                hover_hud = 1;
+                set_hover_hint(bar, 2);
+                hit = 2;
+                float t = clamp01(bar[2] > bar[0] ? (cu - bar[0]) / (bar[2] - bar[0]) : 0.0f);
+                delta = mn + (int)roundf(t * (float)(mx - mn)) - cur_v;
             }
         }
-        // Clicking anywhere else on a right-pane row focuses the right pane on that row so arrows & controls activate.
-        if (focus_pane != 2 && ev->lmb_click && !click_consumed) {
-            click_consumed = 1;
-            rt_call(c, MOD_MAIN_BASE + FN_OPT_ENTER_RIGHT, 1, ow);
+        // A click on a control focuses the right pane on its row and applies the change. Anywhere else on the row it
+        // only focuses the row, so that its arrows and controls activate.
+        if ((hit || focus_pane != 2) && take_click()) {
+            if (focus_pane != 2) rt_call(c, MOD_MAIN_BASE + FN_OPT_ENTER_RIGHT, 1, ow);
             rt_call(c, MOD_MAIN_BASE + FN_LIST_SELECT, 3, opt_list, (uint64_t)real_opt, (uint64_t)osc);
+            if (hit == 2) {
+                opt_drag_ow = ow;
+                opt_drag_cat = cat_idx;
+                opt_drag_idx = real_opt;
+                opt_drag_u0 = bar[0];
+                opt_drag_u1 = bar[2];
+                opt_drag_min = mn;
+                opt_drag_max = mx;
+            }
+            if (delta) {
+                rt_call(c, MOD_MAIN_BASE + FN_OPT_CHANGE, 4, ow, (uint64_t)cat_idx, (uint64_t)real_opt,
+                        (uint64_t)(int64_t)delta);
+                rt_call(c, MOD_MAIN_BASE + FN_OPT_ROW_REFRESH, 3, ow, slot, (uint64_t)real_opt);
+            }
         }
         return;
     }
 }
 
-static void screen_soul_tree(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+static void screen_soul_tree(Cpu *c, uint64_t win) {
     if (!in_canv) return;
     uint8_t sub = 0;
     if (plat_mem_read(win + 0xf2, &sub, 1) && sub) return;
@@ -2121,15 +1848,10 @@ static void screen_soul_tree(Cpu *c, uint64_t win, const MouseEvents *ev, float 
     plat_mem_read(win + 0x1f6, &cur_row, 2);
 
     // L / R partner-side toggle buttons on Soul Tree layout.
-    float rl[4] = {0}, rr[4] = {0};
-    if (child_rect(c, lay + 0x38, "mc_BtnLR/mc_BtnL", rl) && pt_in_rect(cu, cv, rl)) {
-        *hover = 1; set_hover_hint(rl, 1);
-        if (ev->lmb_click && !click_consumed) { click_consumed = 1; input_ui_pulse(1ull << B_L, 2); }
-        return;
-    }
-    if (child_rect(c, lay + 0x38, "mc_BtnLR/mc_BtnR", rr) && pt_in_rect(cu, cv, rr)) {
-        *hover = 1; set_hover_hint(rr, 1);
-        if (ev->lmb_click && !click_consumed) { click_consumed = 1; input_ui_pulse(1ull << B_R, 2); }
+    float nr[4] = {0};
+    for (int i = 0; i < 2; i++) {
+        if (!child_rect(c, lay + 0x38, i ? "mc_BtnLR/mc_BtnR" : "mc_BtnLR/mc_BtnL", nr) || !hover_rect(nr, 1)) continue;
+        if (take_click()) input_ui_pulse(1ull << (i ? B_R : B_L), 2);
         return;
     }
 
@@ -2144,50 +1866,38 @@ static void screen_soul_tree(Cpu *c, uint64_t win, const MouseEvents *ev, float 
             uint64_t node = world_rd64(base + (uint64_t)idx * 0x230ull + 0x220ull);
             uint8_t ok = 0;
             if (!node || !plat_mem_read(node + 0xb2, &ok, 1) || !ok) continue;
-            float nr[4] = {0};
-            if (!ref_rect(c, node + 0x150, nr) || !pt_in_rect(cu, cv, nr)) continue;
-            *hover = 1;
-            set_hover_hint(nr, 1);
-            if ((ev->moved || ev->lmb_click) && (col != (int)cur_col || r != (int)cur_row)) {
+            if (!ref_rect(c, node + 0x150, nr) || !hover_rect(nr, 1)) continue;
+            if ((ev.moved || ev.lmb_click) && (col != (int)cur_col || r != (int)cur_row)) {
                 rt_call(c, MOD_MAIN_BASE + FN_SOUL_MOVE, 4, win, (uint64_t)side,
                         (uint64_t)(int64_t)(col - (int)cur_col), (uint64_t)(int64_t)(r - (int)cur_row));
             }
-            if (ev->lmb_click && !click_consumed) {
-                click_consumed = 1;
-                hold_btn_mask = 1ull << B_A;
-                input_ui_hold(hold_btn_mask);
-            }
+            if (take_click()) hold_buttons(1ull << B_A);
             return;
         }
     }
 }
 
-static void handle_hold_pair(Cpu *c, uint64_t btn_w, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+// Two buttons of a camp window, A at +0x1c8 and X at +0x2b8: a press on one holds that pad button down.
+static void handle_hold_pair(Cpu *c, uint64_t btn_w) {
     if (!btn_w || !in_canv) return;
     static const struct { uint64_t off; int btn; } btns[2] = {{0x1c8, B_A}, {0x2b8, B_X}};
     for (int i = 0; i < 2; i++) {
         uint64_t b = world_rd64(btn_w + btns[i].off);
         float r[4] = {0};
-        if (!b || !ref_rect(c, b + 0x20, r) || !pt_in_rect(cu, cv, r)) continue;
-        *hover = 1;
-        set_hover_hint(r, 1);
-        if (ev->lmb_click && !click_consumed) {
-            click_consumed = 1;
-            hold_btn_mask = 1ull << btns[i].btn;
-            input_ui_hold(hold_btn_mask);
-        }
+        if (!b || !ref_rect(c, b + 0x20, r) || !hover_rect(r, 1)) continue;
+        if (take_click()) hold_buttons(1ull << btns[i].btn);
         return;
     }
 }
 
-static void screen_craft_gems(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+static void screen_craft_gems(Cpu *c, uint64_t win) {
     if (gem_wheel_frame + 1 != frame_seq) {
         gem_wheel_steps = 0;
         gem_wheel_next = 0;
     }
     gem_wheel_frame = frame_seq;
-    if (ev->wheel && !wheel_consumed) {
-        gem_wheel_steps += (int)ev->wheel;
+    if (ev.wheel && !wheel_consumed) {
+        gem_wheel_steps += (int)ev.wheel;
         wheel_consumed = 1;
     }
     // Allow the native shoulder press and release to be sampled before showing the next rank.
@@ -2198,25 +1908,19 @@ static void screen_craft_gems(Cpu *c, uint64_t win, const MouseEvents *ev, float
         gem_wheel_steps -= step;
         gem_wheel_next = now + 80000000ull;
     }
-    handle_hold_pair(c, world_rd64(win + 0x1178), ev, cu, cv, in_canv, hover);
+    handle_hold_pair(c, world_rd64(win + 0x1178));
 }
 
-static void screen_cook(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
-    handle_hold_pair(c, world_rd64(win + 0xc98), ev, cu, cv, in_canv, hover);
-}
-
-static void screen_lvlup(Cpu *c, uint64_t win, const MouseEvents *ev) {
+static void screen_lvlup(Cpu *c, uint64_t win) {
     uint64_t modal = world_rd64(win + 0x1b98);
     int32_t pane = 0;
     if (!modal || !plat_mem_read(win + 0x64, &pane, 4) || pane != 2) return;
     lvlup_modal_open = 1;
-    if (fabsf(ev->wheel) >= 0.5f && !wheel_consumed) {
-        wheel_consumed = 1;
-        rt_call(c, MOD_MAIN_BASE + FN_LVLUP_STEP, 2, modal, (uint64_t)(int64_t)(ev->wheel > 0.0f ? 1 : -1));
-    }
+    if (take_wheel())
+        rt_call(c, MOD_MAIN_BASE + FN_LVLUP_STEP, 2, modal, (uint64_t)(int64_t)(ev.wheel > 0.0f ? 1 : -1));
 }
 
-static void screen_craft_acc(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+static void screen_craft_acc(Cpu *c, uint64_t win) {
     uint64_t cw = world_rd64(win + 0x2e80);
     if (!cw || !in_canv) return;
     // Hold-to-craft button (detail + 0xa8 = mc_Btn/mc_ActionBtn02, gated by can_craft at detail + 0x80).
@@ -2229,14 +1933,8 @@ static void screen_craft_acc(Cpu *c, uint64_t win, const MouseEvents *ev, float 
             uint8_t can = 0;
             float br[4] = {0};
             if (detail && plat_mem_read(detail + 0x80, &can, 1) && can &&
-                ref_rect(c, detail + 0xa8, br) && pt_in_rect(cu, cv, br)) {
-                *hover = 1;
-                set_hover_hint(br, 1);
-                if (ev->lmb_click && !click_consumed) {
-                    click_consumed = 1;
-                    hold_btn_mask = 1ull << B_A;
-                    input_ui_hold(hold_btn_mask);
-                }
+                ref_rect(c, detail + 0xa8, br) && hover_rect(br, 1)) {
+                if (take_click()) hold_buttons(1ull << B_A);
                 return;
             }
         }
@@ -2249,11 +1947,8 @@ static void screen_craft_acc(Cpu *c, uint64_t win, const MouseEvents *ev, float 
         };
         for (int index = 0; index < 5; index++) {
             float rect[4];
-            if (!child_rect(c, tab_w + 0x4d0, paths[index], rect) || !pt_in_rect(cu, cv, rect)) continue;
-            *hover = 1;
-            set_hover_hint(rect, 1);
-            if (ev->lmb_click && !click_consumed) {
-                click_consumed = 1;
+            if (!child_rect(c, tab_w + 0x4d0, paths[index], rect) || !hover_rect(rect, 1)) continue;
+            if (take_click()) {
                 int delta = index < 2 ? (index ? 1 : -1) : (index - 2 - tab + 3) % 3;
                 if (delta == 2) delta = -1;
                 if (delta) rt_call(c, MOD_MAIN_BASE + FN_CRAFT_ACC_TAB, 2, win, (uint64_t)(int64_t)delta);
@@ -2263,20 +1958,18 @@ static void screen_craft_acc(Cpu *c, uint64_t win, const MouseEvents *ev, float 
     }
 }
 
-static void screen_named_grave(Cpu *c, uint64_t win, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+static void screen_named_grave(Cpu *c, uint64_t win) {
     uint64_t widget = world_rd64(win + 0x570);
     int32_t current, last;
-    if (!widget || !in_canv || !plat_mem_read(widget + 0xe8, &current, 4) || !plat_mem_read(widget + 0xf0, &last, 4) || current < 0 || current > last || last > 3) return;
-    int clicked = ev->lmb_click && !click_consumed;
-    if (clicked) click_consumed = 1;
+    if (!widget || !in_canv || !plat_mem_read(widget + 0xe8, &current, 4) || !plat_mem_read(widget + 0xf0, &last, 4) ||
+        current < 0 || current > last || last > 3) return;
+    int clicked = take_click();
     for (int index = 0; index <= last; index++) {
         char path[40];
         float rect[4];
         snprintf(path, sizeof path, "mc_WinAll/mc_btn%02d", index + 1);
-        if (!child_rect(c, widget + 0x70, path, rect) || !pt_in_rect(cu, cv, rect)) continue;
-        *hover = 1;
-        set_hover_hint(rect, 1);
-        if (index != current && (ev->moved || clicked)) {
+        if (!child_rect(c, widget + 0x70, path, rect) || !hover_rect(rect, 1)) continue;
+        if (index != current && (ev.moved || clicked)) {
             while (index != current) {
                 int delta = index > current ? 1 : -1;
                 rt_call(c, MOD_MAIN_BASE + FN_GRAVE_MOVE, 2, widget, (uint64_t)(delta < 0));
@@ -2289,17 +1982,12 @@ static void screen_named_grave(Cpu *c, uint64_t win, const MouseEvents *ev, floa
     }
 }
 
-static void screen_map_region_tabs(Cpu *c, uint64_t tab_w, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
+static void screen_map_region_tabs(Cpu *c, uint64_t tab_w) {
     if (!tab_w || !in_canv) return;
-    float rl[4] = {0}, rr[4] = {0};
-    if (ref_rect(c, tab_w + 0x108, rl) && pt_in_rect(cu, cv, rl)) {
-        *hover = 1; set_hover_hint(rl, 1);
-        if (ev->lmb_click && !click_consumed) { click_consumed = 1; input_ui_pulse(1ull << B_L, 2); }
-        return;
-    }
-    if (ref_rect(c, tab_w + 0x118, rr) && pt_in_rect(cu, cv, rr)) {
-        *hover = 1; set_hover_hint(rr, 1);
-        if (ev->lmb_click && !click_consumed) { click_consumed = 1; input_ui_pulse(1ull << B_R, 2); }
+    float rect[4] = {0};
+    for (int side = 0; side < 2; side++) {
+        if (!ref_rect(c, tab_w + 0x108 + side * 0x10, rect) || !hover_rect(rect, 1)) continue;
+        if (take_click()) input_ui_pulse(1ull << (side ? B_R : B_L), 2);
         return;
     }
     uint64_t list = tab_w + 0x130;
@@ -2307,18 +1995,11 @@ static void screen_map_region_tabs(Cpu *c, uint64_t tab_w, const MouseEvents *ev
     if (vt >= MOD_MAIN_BASE && vt < MOD_MAIN_BASE + 0x236c000ull) handle_menu_list(c, list, 1, 0);
 }
 
-static void screen_dispatch(Cpu *c, uint64_t self, const MouseEvents *ev, float cu, float cv, int in_canv, int *hover) {
-    uint64_t mwm = menu_window_mgr(self);
-    if (!mwm) return;
-    uint64_t wins[48];
-    int n = mwm_collect_all(mwm, wins, 48);
-    uint64_t header = 0;
-    for (int i = 0; i < n; i++) {
-        if (world_rd64(wins[i]) == MOD_MAIN_BASE + VT_CHARA_HEADER) {
-            header = wins[i];
-            break;
-        }
-    }
+static void screen_dispatch(Cpu *c, uint64_t self) {
+    uint64_t wins[48], header = 0;
+    int n = mwm_collect_all(menu_window_mgr(self), wins, 48);
+    for (int i = 0; i < n && !header; i++)
+        if (world_rd64(wins[i]) == MOD_MAIN_BASE + VT_CHARA_HEADER) header = wins[i];
 
     // Only the topmost supported window handles the pointer.
     for (int i = 0; i < n; i++) {
@@ -2330,30 +2011,30 @@ static void screen_dispatch(Cpu *c, uint64_t self, const MouseEvents *ev, float 
             if (categories) handle_menu_list(c, categories, 1, 0);
             break;
         }
-        case VT_WIN_ARTS: screen_arts(c, win, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_GEMS: screen_gems(c, win, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_SKILLS: screen_skills(c, win, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_QUESTS: screen_quests(c, win, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_PARTY_SKILLS: screen_party_skills(c, win, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_CHANGE_TIME: screen_change_time(c, win, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_TUTORIAL: screen_tips_and_tutorial(c, win, 1, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_TIPS: screen_tips_and_tutorial(c, win, 0, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_HERO_ROSTER: screen_hero_roster(c, win, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_CTRL_GUIDE: screen_control_guide(c, win, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_OPTIONS: screen_options(c, win, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_SOUL_TREE: screen_soul_tree(c, win, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_CRAFT_GEMS: screen_craft_gems(c, win, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_COOK: screen_cook(c, win, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_LVLUP: screen_lvlup(c, win, ev); break;
-        case VT_WIN_CRAFT_ACC: screen_craft_acc(c, win, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_NAMED_GRAVE: screen_named_grave(c, win, ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_MAP_REG_1: screen_map_region_tabs(c, world_rd64(win + 0x2b68), ev, cu, cv, in_canv, hover); break;
-        case VT_WIN_MAP_REG_2: screen_map_region_tabs(c, world_rd64(win + 0x1408), ev, cu, cv, in_canv, hover); break;
+        case VT_WIN_ARTS: screen_arts(c, win); break;
+        case VT_WIN_GEMS: screen_gems(c, win); break;
+        case VT_WIN_SKILLS: screen_skills(c, win); break;
+        case VT_WIN_QUESTS: screen_quests(c, win); break;
+        case VT_WIN_PARTY_SKILLS: screen_party_skills(c, win); break;
+        case VT_WIN_CHANGE_TIME: screen_change_time(c, win); break;
+        case VT_WIN_TUTORIAL: screen_tips_and_tutorial(c, win, 1); break;
+        case VT_WIN_TIPS: screen_tips_and_tutorial(c, win, 0); break;
+        case VT_WIN_HERO_ROSTER: screen_hero_roster(c, win); break;
+        case VT_WIN_CTRL_GUIDE: screen_control_guide(c, win); break;
+        case VT_WIN_OPTIONS: screen_options(c, win); break;
+        case VT_WIN_SOUL_TREE: screen_soul_tree(c, win); break;
+        case VT_WIN_CRAFT_GEMS: screen_craft_gems(c, win); break;
+        case VT_WIN_COOK: handle_hold_pair(c, world_rd64(win + 0xc98)); break;
+        case VT_WIN_LVLUP: screen_lvlup(c, win); break;
+        case VT_WIN_CRAFT_ACC: screen_craft_acc(c, win); break;
+        case VT_WIN_NAMED_GRAVE: screen_named_grave(c, win); break;
+        case VT_WIN_MAP_REG_1: screen_map_region_tabs(c, world_rd64(win + 0x2b68)); break;
+        case VT_WIN_MAP_REG_2: screen_map_region_tabs(c, world_rd64(win + 0x1408)); break;
         default: continue;
         }
         break;
     }
-    if (header && !lvlup_modal_open && !top_modal_active) screen_chara_header(c, header, ev, cu, cv, in_canv, hover);
+    if (header && !lvlup_modal_open && !top_modal_active) screen_chara_header(c, header);
 }
 
 // ---- Battle Arts diamond & Chain Attack HUD clicks
@@ -2510,11 +2191,7 @@ static void step_chain_click(uint8_t phase, uint8_t cur, int count) {
     if (chain_want_idx < 0 || chain_want_idx >= count || cur >= count || chain_want_phase != phase) { chain_want_idx = -1; return; }
     uint64_t now = plat_now_ns();
     if (now < chain_step_next) return;
-    if (cur == chain_want_idx) {
-        chain_want_idx = -1;
-        return;
-    }
-    if (!chain_steps_left) { chain_want_idx = -1; return; }
+    if (cur == chain_want_idx || !chain_steps_left) { chain_want_idx = -1; return; }
     chain_steps_left--;
     int fwd = (chain_want_idx - (int)cur + count) % count;
     int bwd = ((int)cur - chain_want_idx + count) % count;
@@ -2535,125 +2212,97 @@ void ui_mouse_tick(Cpu *c, uint64_t g, int loaded, int paused) {
     }
     frame_seq++;
     tick_world = g ? g + 0x208 : 0;
-    // Reset per-frame consumption flags at the START of the frame (before screen_dispatch & MenuListBase::update).
-    click_consumed = 0;
-    wheel_consumed = 0;
+    // The per-frame flags are cleared here, at the start of the frame, before screen_dispatch and the
+    // MenuListBase::update hook consume the click or the wheel.
+    click_consumed = wheel_consumed = lvlup_modal_open = 0;
     items_window = 0;
-    lvlup_modal_open = 0;
 
-    MouseEvents ev;
     plat_mutex_lock(&ev_lock);
     ev = mev;
-    mev.moved = 0;
-    mev.lmb_click = 0;
-    mev.lmb_release = 0;
-    mev.release_was_drag = 0;
-    mev.rmb_click = 0;
-    mev.mmb_click = 0;
+    mev.moved = mev.lmb_click = mev.lmb_release = mev.release_was_drag = mev.rmb_click = mev.mmb_click = 0;
     mev.drag_dx = mev.drag_dy = 0.0f;
     ev.wheel = truncf(ev.wheel);
     mev.wheel -= ev.wheel;
     plat_mutex_unlock(&ev_lock);
-    frame_ev = ev;
 
     input_mmo_ui_actions(&frame_page_dir, &frame_accept2, &frame_menu_lr);
 
-    if (hold_btn_mask && (!ev.lmb_down || menu_is_open() || input_last_was_pad())) {
-        hold_btn_mask = 0;
-        input_ui_hold(0);
-    }
+    if (hold_btn_mask && (!ev.lmb_down || menu_is_open() || input_last_was_pad())) hold_buttons(0);
     if (!ev.lmb_down) { clock_dragging = 0; sb_drag_list = 0; opt_drag_ow = 0; opt_drag_idx = -1; }
 
     int list_active = list_seen_frame + 2 >= frame_seq;
     int list_hovered = list_hover_frame + 2 >= frame_seq;
     int map_active = map_seen_frame + 2 >= frame_seq;
     int guide_hovered = guide_hover_frame + 2 >= frame_seq;
-    int stack_modal = 0, top_modal = 0, listener_ok = 1;
-    menu_stack_probe(g, &stack_modal, &top_modal, &listener_ok);
-    has_input_listener = listener_ok;
-    top_modal_active = top_modal;
+    int stack_modal = menu_stack_probe(g), top_modal = top_modal_active, listener_ok = has_input_listener;
 
     uint64_t chain = in_chain ? world_rd64(world_rd64(MOD_MAIN_BASE + CHAIN)) : 0;
     uint8_t phase = 0;
     if (chain) plat_mem_read(chain + CHAIN_PHASE, &phase, 1);
     int is_order = !top_modal && (phase == CHAIN_ORDER || phase == CHAIN_ORDER_OURO);
     int is_who = !top_modal && phase == CHAIN_WHO;
-    int chain_menu = is_order || is_who;
-    int hover_hud = 0;
+    hover_hud = 0;
 
     if (!menu_is_open() && !input_last_was_pad()) {
-        float mx = ev.lmb_click ? ev.click_x : ev.x;
-        float my = ev.lmb_click ? ev.click_y : ev.y;
-        float u = 0, v = 0, cu = 0, cv = 0;
-        int in_pic = client_to_uv(mx, my, &u, &v);
-        int in_canv = client_to_canvas_uv(mx, my, &cu, &cv);
+        float u = 0, v = 0;
+        int in_pic = client_to_uv(ev.lmb_click ? ev.click_x : ev.x, ev.lmb_click ? ev.click_y : ev.y, &u, &v);
+        cu = cv = 0;
+        in_canv = pointer_canvas_uv(&cu, &cv);
 
-        if (listener_ok && (stack_modal || paused || !loaded))
-            screen_dispatch(c, g, &ev, cu, cv, in_canv, &hover_hud);
+        if (listener_ok && (stack_modal || paused || !loaded)) screen_dispatch(c, g);
 
-        if (loaded && !paused) {
-            if (chain_menu) {
-                uint8_t cur = 0, cnt = 0;
-                if (is_order) {
-                    if (order_hud && order_frame + 1 >= frame_seq && in_canv) {
-                        int target = -1;
-                        float nearest = 2.0f;
-                        for (int index = 0; index < 3; index++) {
-                            const float *rect = order_card[index];
-                            if (rect[2] <= rect[0] || !pt_in_rect(cu, cv, rect)) continue;
-                            float distance = fabsf(2 * cu - rect[0] - rect[2]) / (rect[2] - rect[0]);
-                            if (distance < nearest) {
-                                nearest = distance;
-                                target = index;
-                            }
-                        }
-                        if (target >= 0) {
-                            int turn;
-                            hover_hud = 1;
-                            int click = ev.lmb_click && !click_consumed;
-                            if ((click || ev.moved) && (!mp_game_chain_hud(NULL, &turn, NULL) || turn > 0)) {
-                                ui_mouse_chain_order(c, target, click);
-                            }
-                            if (click) {
-                                click_consumed = 1;
-                            }
-                        }
-                    }
-                } else if (is_who) {
-                    plat_mem_read(chain + CHAIN_CURSOR, &cur, 1);
-                    plat_mem_read(chain + CHAIN_FIGHTER_N, &cnt, 1);
-                    if (cnt > MP_CHARS) cnt = MP_CHARS;
-                    step_chain_click(phase, cur, cnt);
-                    float fit = res_ui_fit();
-                    float cu0 = 0.5f + (0.036f - 0.5f) * fit, cw = 0.062f * fit;
-                    if (in_pic && cnt > 0 && v >= 0.77f && v <= 0.94f && u >= cu0 && u <= cu0 + cnt * cw) {
-                        hover_hud = 1;
-                        if (ev.lmb_click && !click_consumed) {
-                            int idx = clamp_i((int)((u - cu0) / cw), 0, cnt - 1);
-                            uint8_t fl = 1;
-                            plat_mem_read(chain + CHAIN_FLAGS + (uint64_t)idx * CHAIN_FIGHTER, &fl, 1);
-                            if ((fl & CHAIN_USED_BIT) == 0) {
-                                chain_want_phase = phase; chain_want_idx = idx; chain_steps_left = cnt; chain_step_next = 0;
-                            }
-                            click_consumed = 1;
-                        }
+        if (!loaded || paused) {
+            chain_want_idx = -1;
+        } else if (is_order) {
+            if (order_hud && order_frame + 1 >= frame_seq && in_canv) {
+                int target = -1;
+                float nearest = 2.0f;
+                for (int index = 0; index < 3; index++) {
+                    const float *rect = order_card[index];
+                    if (rect[2] <= rect[0] || !pt_in_rect(cu, cv, rect)) continue;
+                    float distance = fabsf(2 * cu - rect[0] - rect[2]) / (rect[2] - rect[0]);
+                    if (distance < nearest) {
+                        nearest = distance;
+                        target = index;
                     }
                 }
-            } else {
-                chain_want_idx = -1;
-                if (!in_chain && !list_active && !map_active && !stack_modal && in_canv) {
-                    uint16_t buttons = hit_art(cu, cv);
-                    if (buttons) {
-                        hover_hud = 1;
-                        if (ev.lmb_click && !click_consumed) {
-                            input_ui_pulse(buttons, 3);
-                            click_consumed = 1;
-                        }
+                if (target >= 0) {
+                    int turn;
+                    hover_hud = 1;
+                    int click = ev.lmb_click && !click_consumed;
+                    if ((click || ev.moved) && (!mp_game_chain_hud(NULL, &turn, NULL) || turn > 0))
+                        ui_mouse_chain_order(c, target, click);
+                    if (click) click_consumed = 1;
+                }
+            }
+        } else if (is_who) {
+            uint8_t cur = 0, cnt = 0;
+            plat_mem_read(chain + CHAIN_CURSOR, &cur, 1);
+            plat_mem_read(chain + CHAIN_FIGHTER_N, &cnt, 1);
+            if (cnt > MP_CHARS) cnt = MP_CHARS;
+            step_chain_click(phase, cur, cnt);
+            float fit = res_ui_fit();
+            float cu0 = 0.5f + (0.036f - 0.5f) * fit, cw = 0.062f * fit;
+            if (in_pic && cnt > 0 && v >= 0.77f && v <= 0.94f && u >= cu0 && u <= cu0 + cnt * cw) {
+                hover_hud = 1;
+                if (take_click()) {
+                    int idx = clamp_i((int)((u - cu0) / cw), 0, cnt - 1);
+                    uint8_t fl = 1;
+                    plat_mem_read(chain + CHAIN_FLAGS + (uint64_t)idx * CHAIN_FIGHTER, &fl, 1);
+                    if ((fl & CHAIN_USED_BIT) == 0) {
+                        chain_want_phase = phase; chain_want_idx = idx; chain_steps_left = cnt; chain_step_next = 0;
                     }
                 }
             }
         } else {
             chain_want_idx = -1;
+            if (!in_chain && !list_active && !map_active && !stack_modal && in_canv) {
+                uint16_t buttons = hit_art(cu, cv);
+                if (buttons) {
+                    hover_hud = 1;
+                    if (take_click()) input_ui_pulse(buttons, 3);
+                }
+            }
         }
 
         // Global UI Back (RMB), Menu Accept (2) (MMB / G), and single-button/dialogue confirm (LMB).
@@ -2668,10 +2317,8 @@ void ui_mouse_tick(Cpu *c, uint64_t g, int loaded, int paused) {
                 click_consumed = 1;
                 input_ui_pulse(1ull << guide_sec_btn, 3);
             }
-            if ((top_modal || in_ev || !loaded) && !list_active && !map_active && !lvlup_modal_open && ev.lmb_click && !click_consumed) {
-                click_consumed = 1;
+            if ((top_modal || in_ev || !loaded) && !list_active && !map_active && !lvlup_modal_open && take_click())
                 input_ui_pulse(1ull << B_A, 3);
-            }
         }
     } else {
         chain_want_idx = -1;

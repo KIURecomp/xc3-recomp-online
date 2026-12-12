@@ -16,8 +16,9 @@ import sys
 import tempfile
 from pathlib import Path
 
+from msys2 import UCRT as BIN   # Windows; elsewhere glslc and spirv-val come from PATH
+
 ROOT = Path(__file__).resolve().parent.parent
-BIN = Path(r'C:\msys64\ucrt64\bin')   # Windows; elsewhere glslc and spirv-val come from PATH
 WIN = os.name == 'nt'
 TARGET = 'vulkan1.1'
 

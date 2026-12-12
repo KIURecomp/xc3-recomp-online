@@ -46,7 +46,7 @@ void mp_game_chain_order_selected(Cpu *c);
 void mp_game_chain_intro(Cpu *c);
 int mp_game_hit(uint64_t target_actor, uint64_t hit);  // mp_combat.c: 1 when a hit is to be dropped
 void mp_game_hit_after(Cpu *c, uint64_t target_actor, uint64_t hit, uint64_t result);   // mp_combat.c: post-applyHit hook
-const float *mp_game_lead(uint64_t body);              // mp_combat.c: direction to walk toward holder, else NULL
+const float *mp_game_lead(uint64_t body);              // mp_combat.c: zero push while another player holds the character, else NULL
 void mp_game_save(int begin);                          // mp_sync.c: 1 before saving from game data, 0 after
 void mp_game_reward(int begin);                        // mp_sync.c: 1 before EXP/CP/Bonus EXP grant, 0 after
 int mp_game_hero_locked(void);                         // mp_sync.c: 1 when another member owns Hero slot 6

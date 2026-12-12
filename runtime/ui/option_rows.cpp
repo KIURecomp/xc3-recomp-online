@@ -107,6 +107,19 @@ struct RowView {
     const char *note;    // under the value instead of the "default" mark; NULL for none
 };
 
+// The item just drawn takes the cursor when the page gives it to its first row (opt_focus_first) or to key
+// (opt_focus_key). show_cursor: the selection border shows as after a controller move.
+static void take_focus(const char *key, bool show_cursor = true) {
+    bool to_key = g_focus_key[0] && !strcmp(key, g_focus_key);
+    if (!g_take_first && !to_key) return;
+    ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
+    if (show_cursor) ImGui::SetNavCursorVisible(true);
+    if (g_take_first) ImGui::SetScrollY(0);   // the page's top: text and a heading above the first row show
+    else ImGui::ScrollToItem(ImGuiScrollFlags_KeepVisibleEdgeY);   // as a cursor move would (the last row whole)
+    g_take_first = false;
+    if (to_key) g_focus_key[0] = 0;
+}
+
 // One row: draws it, handles A / click and left / right while selected. Returns 2 (A / click), -1 / +1 (left / right) or
 // 0; always 0 for a row the environment fixes (greyed out, still selectable so its description shows).
 static int row(const char *key, UiTextId label, UiTextId desc, const RowView &v) {
@@ -122,15 +135,7 @@ static int row(const char *key, UiTextId label, UiTextId desc, const RowView &v)
     ImGui::PushStyleColor(ImGuiCol_NavCursor, ImVec4(0, 0, 0, 0));   // the row's own border shows the selection
     bool clicked = ImGui::InvisibleButton("##row", ImVec2(w, h), ImGuiButtonFlags_EnableNav);
     ImGui::PopStyleColor();
-    bool to_key = g_focus_key[0] && !strcmp(key, g_focus_key);
-    if (g_take_first || to_key) {
-        ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
-        ImGui::SetNavCursorVisible(true);
-        if (g_take_first) ImGui::SetScrollY(0);   // the page's top: text and a heading above the first row show
-        else ImGui::ScrollToItem(ImGuiScrollFlags_KeepVisibleEdgeY);   // as a cursor move would (the last row whole)
-        g_take_first = false;
-        if (to_key) g_focus_key[0] = 0;
-    }
+    take_focus(key);
     bool hov = ImGui::IsItemHovered(), foc = ImGui::IsItemFocused() && ImGui::GetCurrentContext()->NavCursorVisible;
     int step = clicked && !off ? 2 : 0;
     g_held = false;
@@ -262,29 +267,22 @@ bool opt_input(const char *id, UiTextId label, UiTextId desc, char *buf, size_t 
     bool changed = ImGui::InputTextWithHint("##in", hint ? hint : "", buf, cap, flags);
     ImGui::PopStyleColor(3);
 
-    bool to_key = g_focus_key[0] && !strcmp(id, g_focus_key);
-    if (g_take_first || to_key) {
-        ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
-        if (g_take_first) ImGui::SetScrollY(0);
-        else ImGui::ScrollToItem(ImGuiScrollFlags_KeepVisibleEdgeY);
-        g_take_first = false;
-        if (to_key) g_focus_key[0] = 0;
-    }
-    bool active = ImGui::IsItemActive(), foc = ImGui::IsItemFocused();
-    bool hov = ImGui::IsMouseHoveringRect(p, ImVec2(p.x + w, p.y + h));
-    if (foc || active) desc_set(g_focus, desc, id, NULL, disabled);
+    take_focus(id, false);
+    bool foc = ImGui::IsItemFocused() || ImGui::IsItemActive();
+    bool hov = ImGui::IsMouseHoveringRect(p, ImVec2(p.x + w, p.y + h)), lit = hov || foc;
+    if (foc) desc_set(g_focus, desc, id, NULL, disabled);
     if (hov) desc_set(g_hover, desc, id, NULL, disabled);
     if (!g_first.text[0]) desc_set(g_first, desc, id, NULL, disabled);
 
-    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), hov || foc || active ? IM_COL32(255, 255, 255, 16) : IM_COL32(0, 0, 0, 28), r);
+    dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), lit ? IM_COL32(255, 255, 255, 16) : IM_COL32(0, 0, 0, 28), r);
     dl->AddRect(p, ImVec2(p.x + w, p.y + h),
-                hov || foc || active ? (disabled ? IM_COL32(90, 220, 245, 120) : kAccent) : IM_COL32(255, 255, 255, 38), r, 0,
-                hov || foc || active ? 2.0f : 1.0f);
+                lit ? (disabled ? IM_COL32(90, 220, 245, 120) : kAccent) : IM_COL32(255, 255, 255, 38), r, 0,
+                lit ? 2.0f : 1.0f);
     ImVec4 clip(p.x, p.y, in_x - fs * 0.5f, p.y + h);
     float ty = p.y + floorf((h - fs) * 0.5f);
     dl->AddText(ImGui::GetFont(), fs, ImVec2(p.x + pad, ty), disabled ? kGrey : IM_COL32(230, 242, 250, 255),
                 menu_text(label), NULL, 0, &clip);
-    ImGui::SetCursorScreenPos(ImVec2(p.x, p.y));
+    ImGui::SetCursorScreenPos(p);
     ImGui::Dummy(ImVec2(w, h));
     ImGui::PopID();
     return changed && !disabled;
@@ -426,15 +424,7 @@ int opt_bind_row(const char *key, const char *label, UiTextId desc, const char *
         ImGui::PopStyleColor();
         char id[80];
         snprintf(id, sizeof id, "%s#%d", key, c);
-        bool to_key = g_focus_key[0] && !strcmp(id, g_focus_key);
-        if (g_take_first || to_key) {
-            ImGui::SetFocusID(ImGui::GetItemID(), ImGui::GetCurrentWindow());
-            ImGui::SetNavCursorVisible(true);
-            if (g_take_first) ImGui::SetScrollY(0);
-            else ImGui::ScrollToItem(ImGuiScrollFlags_KeepVisibleEdgeY);
-            g_take_first = false;
-            if (to_key) g_focus_key[0] = 0;
-        }
+        take_focus(id);
         bool hov = ImGui::IsItemHovered(), foc = ImGui::IsItemFocused() && ImGui::GetCurrentContext()->NavCursorVisible;
         row_foc |= foc;
         row_hov |= hov;

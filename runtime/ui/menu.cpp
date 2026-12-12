@@ -41,6 +41,7 @@ void vk_queue_lock(void);
 void vk_queue_unlock(void);
 void res_sizes(unsigned out[2], unsigned scene[2]);
 int res_scene_whole(void);
+float res_ui_fit(void);
 int vk_sl_ready(void);
 double frame_step_limit_hz(void);
 extern const int rt_game_version;
@@ -94,6 +95,9 @@ extern "C" int menu_overlay_hit(float x, float y) {
               x >= g_ov_rect[0] && x <= g_ov_rect[2] && y >= g_ov_rect[1] && y <= g_ov_rect[3];
     plat_mutex_unlock(&ov_rect_lock);
     return hit;
+}
+extern "C" int menu_wants_mouse(float x, float y, int inside) {
+    return menu_is_open() || (menu_overlay_interactive() && (!inside || menu_overlay_hit(x, y)));
 }
 extern "C" void menu_toggle(void) {
     if (!g_failed_flag()) change_open(-1);
@@ -185,7 +189,6 @@ static void pad_events(ImGuiIO &io, int reset) {
 
 // ---- ImGui and its Vulkan back end
 static PlatMutex g_imgui_lock = PLAT_MUTEX_INIT;
-static ImGuiContext *g_ui_ctx;
 static int g_ctx_ok;              // context made
 static std::atomic<int> g_failed; // set-up failed for good (the menu stays closed)
 static int g_failed_flag() { return g_failed.load(std::memory_order_relaxed); }
@@ -224,8 +227,7 @@ static void style_init(ImGuiStyle &s) {
 }
 
 static void make_context(void) {
-    g_ui_ctx = ImGui::CreateContext();
-    ImGui::SetCurrentContext(g_ui_ctx);
+    ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
@@ -331,10 +333,7 @@ static int fonts_up(float scale) {
 
 extern "C" void menu_vk_release(void) {
     plat_mutex_lock(&g_imgui_lock);
-    if (g_ctx_ok && g_ui_ctx) {
-        ImGui::SetCurrentContext(g_ui_ctx);
-        vk_down();
-    }
+    if (g_ctx_ok) vk_down();
     plat_mutex_unlock(&g_imgui_lock);
 }
 
@@ -739,11 +738,11 @@ static void tab_online(float scale) {
     static bool form_host;
     if (!form_init) {
         form_init = true;
-        snprintf(form_name, sizeof form_name, "%s", cfg_value("XC3_MP_NAME"));
+        mp_copy_str(form_name, sizeof form_name, cfg_value("XC3_MP_NAME"));
         snprintf(form_server, sizeof form_server, "%s", cfg_value("XC3_MP_SERVER"));
         int p0 = cfg_int("XC3_MP_PORT");
         snprintf(form_port, sizeof form_port, "%d", p0 > 0 && p0 <= 65535 ? p0 : MP_PORT);
-        snprintf(form_pass, sizeof form_pass, "%s", cfg_value("XC3_MP_PASSWORD"));
+        mp_copy_str(form_pass, sizeof form_pass, cfg_value("XC3_MP_PASSWORD"));
         form_host = cfg_bool("XC3_MP_HOST") != 0;
     }
     auto set_sent = [&](UiTextId fmt, const char *who) {
@@ -754,14 +753,11 @@ static void tab_online(float scale) {
     mp_client_status(&v);
     opt_begin("##online", scale);
     if (!v.link || v.link == MP_LINK_REJECTED) {
-        if (v.link == MP_LINK_REJECTED) {
-            opt_button("##mp_link", UI_MENU_MP_LINK, UI_MENU_MP_LINK_DESC, menu_text(UI_MENU_MP_REJECTED));
-            if (*v.note && opt_button("##mp_note", UI_MENU_MP_NOTE, UI_MENU_MP_NOTE_DESC, v.note)) mp_client_dismiss_note();
-            opt_text(UI_MENU_MP_REJECTED_HINT, true);
-        } else {
-            opt_text(UI_MENU_MP_OFF);
-            if (*v.note && opt_button("##mp_note", UI_MENU_MP_NOTE, UI_MENU_MP_NOTE_DESC, v.note)) mp_client_dismiss_note();
-        }
+        bool rejected = v.link == MP_LINK_REJECTED;
+        if (rejected) opt_button("##mp_link", UI_MENU_MP_LINK, UI_MENU_MP_LINK_DESC, menu_text(UI_MENU_MP_REJECTED));
+        else opt_text(UI_MENU_MP_OFF);
+        if (*v.note && opt_button("##mp_note", UI_MENU_MP_NOTE, UI_MENU_MP_NOTE_DESC, v.note)) mp_client_dismiss_note();
+        if (rejected) opt_text(UI_MENU_MP_REJECTED_HINT, true);
         opt_group(UI_MENU_MP_CONNECT_GROUP);
         opt_input("##mp_name", UI_MENU_MP_NAME, UI_MENU_MP_NAME_DESC, form_name, sizeof form_name, "Noah");
         if (opt_button("##mp_mode", UI_MENU_MP_MODE, UI_MENU_MP_MODE_DESC,
@@ -959,10 +955,8 @@ static bool validation_layer_present(void) {
 // Every setting the menu shows back to its default (keeping the environment's keys and multiplayer connection setup).
 static void reset_all(void) {
     const char *keys[128];
-    int n = 0;
-    for (int i = 0; n < 128; i++) {
-        const CfgMeta *m = cfg_meta_at(i);
-        if (!m) break;
+    int n = 0, i = 0;
+    for (const CfgMeta *m; n < 128 && (m = cfg_meta_at(i)); i++) {
         if (!strcmp(m->key, "MP_NAME") || !strcmp(m->key, "MP_SERVER") || !strcmp(m->key, "MP_PORT") ||
             !strcmp(m->key, "MP_PASSWORD") || !strcmp(m->key, "MP_HOST")) continue;
         keys[n++] = m->key;
@@ -1434,23 +1428,24 @@ struct MpHud {
     int n;
 };
 
+static void hud_line(MpHud *h, const char *s, bool accent) {
+    if (h->n >= 5 || !*s) return;
+    snprintf(h->lines[h->n], sizeof h->lines[0], "%s", s);
+    h->accent[h->n++] = accent;
+}
+
 static void mp_hud_collect(MpHud *h) {
-    auto push_line = [&](const char *s, bool accent) {
-        if (h->n >= 5 || !*s) return;
-        snprintf(h->lines[h->n], sizeof h->lines[0], "%s", s);
-        h->accent[h->n++] = accent;
-    };
     char tmp[160];
     MpStatus st;
     mp_client_status(&st);
-    if (*st.note && plat_now_ns() - st.note_ns < 4000000000ull) push_line(st.note, true);
+    if (*st.note && plat_now_ns() - st.note_ns < 4000000000ull) hud_line(h, st.note, true);
     char shortcut[64] = "F1";
     if ((*st.invited_by || *st.offer_from) && input_last_was_pad()) {
         binds_prompt((1u << B_MINUS) | (1u << B_PLUS), false, false, false, -1, shortcut, sizeof shortcut);
     }
     if (*st.invited_by) {
         snprintf(tmp, sizeof tmp, menu_text(UI_MENU_MP_HUD_INVITE), st.invited_by, shortcut);
-        push_line(tmp, true);
+        hud_line(h, tmp, true);
     }
     if (*st.offer_from && st.party.n) {
         if (st.offer_give >= 0)
@@ -1459,15 +1454,15 @@ static void mp_hud_collect(MpHud *h) {
         else
             snprintf(tmp, sizeof tmp, menu_text(UI_MENU_MP_HUD_OFFER), st.offer_from,
                      mp_char_name(st.party.mode, st.offer_want), shortcut);
-        push_line(tmp, true);
+        hud_line(h, tmp, true);
     }
     char leader[MP_NAME];
     if (mp_game_can_follow(leader)) {
         snprintf(tmp, sizeof tmp, menu_text(UI_MENU_MP_HUD_FOLLOW), leader);
-        push_line(tmp, false);
+        hud_line(h, tmp, false);
     }
-    if (mp_game_spectating()) push_line(menu_text(UI_MENU_MP_HUD_SPECTATING), false);
-    if (mp_game_story_wait(nullptr)) push_line(menu_text(UI_MENU_MP_HUD_STORY_WAIT), false);
+    if (mp_game_spectating()) hud_line(h, menu_text(UI_MENU_MP_HUD_SPECTATING), false);
+    if (mp_game_story_wait()) hud_line(h, menu_text(UI_MENU_MP_HUD_STORY_WAIT), false);
 }
 
 static float mp_hud_draw(const MenuTarget *t, const MpHud *h, float scale) {
@@ -1490,22 +1485,16 @@ static float mp_hud_draw(const MenuTarget *t, const MpHud *h, float scale) {
 // The notice of a switch away from another member's character (mp_game.c), at the top of the picture.
 static void switch_draw(const MenuTarget *t, const MpSwitch *sw, float min_y, float scale) {
     char line[160];
-    if (sw->reason == MP_SW_INTERLINK)
-        snprintf(line, sizeof line, menu_text(UI_MENU_MP_SWITCHED_INTERLINK_FMT), mp_char_name(sw->mode, sw->was),
-                 sw->holder, mp_char_name(sw->mode, sw->now));
-    else if (sw->reason == MP_SW_DOWN)
-        snprintf(line, sizeof line, menu_text(UI_MENU_MP_SWITCHED_DOWN_FMT), mp_char_name(sw->mode, sw->was),
-                 mp_char_name(sw->mode, sw->now));
-    else
-        snprintf(line, sizeof line, menu_text(UI_MENU_MP_SWITCHED_FMT), mp_char_name(sw->mode, sw->was), sw->holder,
-                 mp_char_name(sw->mode, sw->now));
+    const char *was = mp_char_name(sw->mode, sw->was), *now = mp_char_name(sw->mode, sw->now);
+    UiTextId fmt = sw->reason == MP_SW_INTERLINK ? UI_MENU_MP_SWITCHED_INTERLINK_FMT : UI_MENU_MP_SWITCHED_FMT;
+    if (sw->reason == MP_SW_DOWN) snprintf(line, sizeof line, menu_text(UI_MENU_MP_SWITCHED_DOWN_FMT), was, now);
+    else snprintf(line, sizeof line, menu_text(fmt), was, sw->holder, now);
     ImDrawList *dl = ImGui::GetBackgroundDrawList();
     ImVec2 sz = ImGui::CalcTextSize(line);
     float pad = 8 * scale, rx, ry, rw, rh;
     pic_rect(t, &rx, &ry, &rw, &rh);
     float px = clampf(rx + (rw - sz.x) / 2, pad, fmaxf(pad, (float)t->width - sz.x - pad));
-    float py = fmaxf(ry + rh * 0.12f, min_y);
-    py = clampf(py, pad, fmaxf(pad, (float)t->height - sz.y - pad));
+    float py = clampf(fmaxf(ry + rh * 0.12f, min_y), pad, fmaxf(pad, (float)t->height - sz.y - pad));
     dl->AddRectFilled(ImVec2(px - pad, py - pad), ImVec2(px + sz.x + pad, py + sz.y + pad), IM_COL32(0, 0, 0, 150),
                       4 * scale);
     dl->AddText(ImVec2(px, py), IM_COL32(255, 255, 255, 240), line);
@@ -1582,9 +1571,7 @@ static void foes_list_draw(const MenuTarget *t, const MpFoeHud *foes, int n, flo
 
         ImFont *font = ImGui::GetFont();
         float fs = ImGui::GetFontSize(), sm_fs = fs * 0.68f, xs_fs = fs * 0.48f;
-        char hdr[64];
-        snprintf(hdr, sizeof hdr, "%s (%d)", menu_text(UI_MENU_FOES_TITLE), n);
-        ImGui::TextColored(ImVec4(0.45f, 0.88f, 0.98f, 0.95f), "%s", hdr);
+        ImGui::TextColored(ImVec4(0.45f, 0.88f, 0.98f, 0.95f), "%s (%d)", menu_text(UI_MENU_FOES_TITLE), n);
 
         ImDrawList *dl = ImGui::GetWindowDrawList();
         float cw = ImGui::GetContentRegionAvail().x;
@@ -1593,9 +1580,8 @@ static void foes_list_draw(const MenuTarget *t, const MpFoeHud *foes, int n, flo
             ImGui::PushID((int)f.handle);
             ImVec2 r0 = ImGui::GetCursorScreenPos();
             ImVec2 r1(r0.x + cw, r0.y + heights[i]);
-            bool clicked = ImGui::InvisibleButton("##foe", ImVec2(cw, heights[i]));
+            if (ImGui::InvisibleButton("##foe", ImVec2(cw, heights[i]))) mp_game_target_request(f.handle);
             bool hov = ImGui::IsItemHovered();
-            if (clicked) mp_game_target_request(f.handle);
             if (!ImGui::IsItemVisible()) {
                 ImGui::PopID();
                 continue;
@@ -1656,11 +1642,7 @@ static void foes_list_draw(const MenuTarget *t, const MpFoeHud *foes, int n, flo
     ImGui::PopStyleVar(3);
 }
 
-extern "C" {
-float res_ui_fit(void);
-}
-
-static struct {
+static struct UiHover {
     int active;
     float uv[4];
     int kind;   // 0 = standard hover, 1 = tab/button/control accent, 2 = slider/scrollbar drag
@@ -1734,10 +1716,8 @@ static void ui_hover_draw(const MenuTarget *t, const float uv[4], int kind, floa
     if (t->pic_w <= 0 || t->pic_h <= 0) return;
     float fit = res_ui_fit();
     if (fit <= 0.01f) fit = 1.0f;
-    float x0 = (float)t->pic_x + (0.5f + (uv[0] - 0.5f) * fit) * (float)t->pic_w;
-    float y0 = (float)t->pic_y + uv[1] * (float)t->pic_h;
-    float x1 = (float)t->pic_x + (0.5f + (uv[2] - 0.5f) * fit) * (float)t->pic_w;
-    float y1 = (float)t->pic_y + uv[3] * (float)t->pic_h;
+    float x0 = t->pic_x + (0.5f + (uv[0] - 0.5f) * fit) * t->pic_w, y0 = t->pic_y + uv[1] * t->pic_h;
+    float x1 = t->pic_x + (0.5f + (uv[2] - 0.5f) * fit) * t->pic_w, y1 = t->pic_y + uv[3] * t->pic_h;
     if (x1 <= x0 || y1 <= y0) return;
     float pad = 2.0f * scale;
     ImVec2 p0(x0 - pad, y0 - pad), p1(x1 + pad, y1 + pad);
@@ -1774,28 +1754,20 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     perf_tick(plat_now_ns(), t);
     bool open = g_open.load(std::memory_order_relaxed);
     int mp_link = mp_client_active();
-    bool mp_live = mp_link == MP_LINK_UP || mp_link == MP_LINK_TRYING;
     MpSwitch sw;
-    bool switched = mp_live && mp_game_switched(&sw);
+    bool switched = (mp_link == MP_LINK_UP || mp_link == MP_LINK_TRYING) && mp_game_switched(&sw);
     MpHud hud = {};
     static bool was_online;
     if (mp_link != MP_LINK_TRYING) was_online = mp_link == MP_LINK_UP;
     if (!open && mp_link == MP_LINK_UP) mp_hud_collect(&hud);
-    else if (!open && was_online) {
-        snprintf(hud.lines[0], sizeof hud.lines[0], "%s", menu_text(UI_MENU_MP_RECONNECTING));
-        hud.accent[0] = true;
-        hud.n = 1;
-    }
+    else if (!open && was_online) hud_line(&hud, menu_text(UI_MENU_MP_RECONNECTING), true);
     MpFoeHud foes[MP_FOES];
     int foes_n = !open ? mp_game_foes_hud(foes) : 0;
-    int hover_on = 0, hover_kind = 0;
-    float hover_uv[4] = {0};
+    UiHover hover = {};
     PromptGuide guide = {}, arts = {}, chain = {};
     if (!open) {
         plat_mutex_lock(&g_ui_hover_lock);
-        hover_on = g_ui_hover.active;
-        hover_kind = g_ui_hover.kind;
-        memcpy(hover_uv, g_ui_hover.uv, sizeof hover_uv);
+        hover = g_ui_hover;
         guide = prompt_surfaces[MENU_PROMPT_GUIDE];
         arts = prompt_surfaces[MENU_PROMPT_ARTS];
         chain = prompt_surfaces[MENU_PROMPT_CHAIN];
@@ -1812,9 +1784,10 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
             open = true;
             hud.n = 0;
             foes_n = 0;
-            hover_on = 0;
+            hover.active = 0;
             g_ov_rect_valid.store(0, std::memory_order_release);
-        } else if (!g_perf_mode && !switched && !hud.n && !foes_n && !hover_on && !guide.count && !arts.count && !chain.count) {
+        } else if (!g_perf_mode && !switched && !hud.n && !foes_n && !hover.active && !guide.count && !arts.count &&
+                   !chain.count) {
             return 0;
         }
     }
@@ -1825,7 +1798,6 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     uint64_t t0 = plat_now_ns();
     plat_mutex_lock(&g_imgui_lock);
     if (!g_ctx_ok) make_context();
-    else ImGui::SetCurrentContext(g_ui_ctx);
     float scale = menu_scale(t->height);
     if (!vk_up(t) || ((g_font_scale != scale || (foes_n && !status_cell_uv.x && status_icons())) && !fonts_up(scale))) {
         plat_mutex_unlock(&g_imgui_lock);
@@ -1873,7 +1845,7 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
     ImGui::NewFrame();
     float next_y = hud.n ? mp_hud_draw(t, &hud, scale) : 0;
     if (switched) switch_draw(t, &sw, next_y, scale);
-    if (!open && hover_on) ui_hover_draw(t, hover_uv, hover_kind, scale);
+    if (!open && hover.active) ui_hover_draw(t, hover.uv, hover.kind, scale);
     if (!open && guide.count) draw_prompts(t, guide, false);
     if (!open && arts.count) draw_prompts(t, arts, true);
     if (!open && chain.count) draw_prompts(t, chain, chain.menu != 0);
@@ -1901,9 +1873,6 @@ extern "C" int menu_overlay_frame(uint64_t frame, const MenuTarget *t, const cha
 
 extern "C" void menu_overlay_draw(VkCommandBuffer cb) {
     plat_mutex_lock(&g_imgui_lock);
-    if (g_ui_ctx) {
-        ImGui::SetCurrentContext(g_ui_ctx);
-        ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
-    }
+    if (g_ctx_ok) ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), cb);
     plat_mutex_unlock(&g_imgui_lock);
 }

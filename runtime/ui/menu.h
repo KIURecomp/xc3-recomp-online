@@ -3,10 +3,11 @@
 // (gfx_present.c). The menu core calls no window system: events come in through menu_event_*, the drawing happens in the
 // present path's command buffer.
 //
-// F1 or Esc on the keyboard and Minus and Plus held together (consumed in poll_merged, input_menu_gate in input.h) open it;
-// F1, Esc, B or "Continue" close it. While it is open the game gets no input (input_menu, input.h) and keeps running; the
-// cursor is released from the mouse camera. Tabs Screen, Game, Sound, Controls and Menu (L / R or Q / E switch them) hold
-// option rows (ui/option_rows.h) over the cfg settings; the bottom row has "Continue" and "Quit game".
+// F1 on the keyboard, Esc too under the classic key style, and Minus and Plus held together (consumed in poll_merged,
+// input_menu_gate in input.h) open it; F1, Esc, B or "Continue" close it. While it is open the game gets no input
+// (input_menu, input.h) and keeps running; the cursor is released from the mouse camera. Tabs Screen, Game, Sound,
+// Controls, Menu, Online and Advanced (L / R or Q / E switch them) hold option rows (ui/option_rows.h) over the cfg
+// settings; the bottom row has "Continue" and "Quit game".
 // Test hooks (ui/menu.cpp): XC3_MENU_TEST=<frame>[:<frames per page>] opens the menu at that presented frame and saves
 // one swapchain shot per tab into XC3_MENU_TEST_DIR; XC3_MENU_TEST_SET=<frame>:<key>=<value>[,...][;...] sets settings
 // at given frames without input (SAVE=1 writes xc3.ini).
@@ -25,6 +26,9 @@ extern "C" {
 int menu_is_open(void);
 int menu_overlay_interactive(void);       // 1 when a clickable HUD overlay (combat enemy list) is shown while menu closed
 int menu_overlay_hit(float x, float y);   // 1 when client pixel (x, y) lies inside an interactive HUD overlay
+// 1 when a mouse button or wheel event at client pixel (x, y) is the menu's: the menu is open, or an interactive HUD
+// overlay is shown and, with inside set (a press, the wheel), the point lies inside it. A release counts anywhere.
+int menu_wants_mouse(float x, float y, int inside);
 enum { MENU_HOVER_ELLIPSE = 4, MENU_HOVER_HEXAGON = 8 };
 void menu_ui_hover_set(int active, const float canvas_uv[4], int kind);   // native UI hover highlight rect (16:9 canvas UV)
 enum { MENU_PROMPTS_MAX = 8 };
@@ -34,8 +38,8 @@ void menu_ui_prompts(int surface, const MenuPrompt *prompts, int count, int seco
 void menu_toggle(void);                   // F1 / Esc on the keyboard, Minus+Plus on the pad
 void menu_perf_cycle(void);               // F10: the performance overlay off, fps, full
 
-// ---- events from the window adapter, used only while the menu is open. key: an ImGuiKey; coordinates in pixels of the
-// window's client area, which is the swapchain image.
+// ---- events from the window adapter, used only while the menu is open, the mouse ones also while an interactive HUD
+// overlay is shown. key: an ImGuiKey; coordinates in pixels of the window's client area, which is the swapchain image.
 void menu_event_key(int key, int down);
 void menu_event_char(unsigned int codepoint);
 void menu_event_mouse_pos(float x, float y);

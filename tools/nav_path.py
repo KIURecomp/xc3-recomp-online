@@ -689,7 +689,7 @@ def main():
     lines = []
     if args.wait > 0:
         lines.append(f'WAIT {args.wait}')
-    for x, y, z in wps[1:]:   # skip start cell
+    for x, y, z in wps[1:] or wps:   # skip the start cell, unless it holds the goal too
         lines.append(f'{x:.2f} {y:.2f} {z:.2f}')
         print(f'  wp: ({x:.2f}, {y:.2f}, {z:.2f})')
     if args.press:

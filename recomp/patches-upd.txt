@@ -244,7 +244,8 @@ site tick main 1fa918 97ff2aff @call:ee8
 site tick main 1fbad0 97ff2691 @call:ee8
 site tick main 200f40 97ff1175 @call:ee8
 site tick main 201810 97ff0f41 @call:ee8
-# HitManager::addAggro (main+0x20d9b8): forward local peer aggro deltas (Eff 77/78/89/190/275) to enemy owner.
+# HitManager::addAggro (main+0x20d9b8): drop the aggro that a character another player controls adds here; its
+# holder's synced aggro counts (mp_combat.c, mp_game_add_aggro_drop).
 site tick main 1bbcf8 94014730 @call:ef0
 site tick main 1bbd24 94014725 @call:ef0
 site tick main 1dea08 9400bbec @call:ef0

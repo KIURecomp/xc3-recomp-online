@@ -57,15 +57,6 @@ static uint8_t theirs[MP_BUILDS][MP_BUILD_DATA], theirs_chr[MP_BUILDS], theirs_n
 static char host[128], name[MP_NAME], pass[MP_NAME];
 static uint16_t port;
 
-static void utf8_copy(char *dst, size_t cap, const char *src) {
-    if (!cap) return;
-    size_t n = strnlen(src, cap - 1);
-    if (src[n])
-        while (n && ((unsigned char)src[n] & 0xc0) == 0x80) n--;
-    memcpy(dst, src, n);
-    dst[n] = 0;
-}
-
 static void note(const char *why, size_t n) {
     note_ns = plat_now_ns();
     if (!why || !n) {
@@ -77,9 +68,9 @@ static void note(const char *why, size_t n) {
 
 static void push(MessageQueue *q, int type, const void *data, size_t size) {
     Message *m = q->count < MESSAGE_LIMIT ? malloc(sizeof *m + size) : NULL;
-    if (!m) {
-        snprintf(view.note, sizeof view.note, "disconnected: %s", q->count == MESSAGE_LIMIT ? "too many pending multiplayer messages" : "out of memory");
-        dead = rejected = 1;
+    if (!m) {   // the session starts over: the relay sends its state again
+        rt_log("mp: reconnecting: %s", q->count == MESSAGE_LIMIT ? "too many pending multiplayer messages" : "out of memory");
+        dead = 1;
         if (active_sock != PLAT_SOCK_NONE) plat_tcp_shutdown(active_sock);
         plat_cond_signal(&wake);
         return;
@@ -343,7 +334,7 @@ static void take(int type, MpIn *in, uint64_t received_ns) {
         it.kind = (uint8_t)mp_get_u8(in);
         int lo = mp_get_u8(in), hi = mp_get_u8(in);
         it.item_id = (uint16_t)(lo | hi << 8);
-        for (int b = 0; b < 4; b++) it.count |= (uint32_t)mp_get_u8(in) << (8 * b);
+        it.count = mp_get_u32(in);
         if (mp_get_done(in) && it.from[0] && it.kind <= MP_ITEM_FR_CYL && it.count)
             push(&items, type, &it, sizeof it);
     } else if (type == MP_PING) {
@@ -498,8 +489,7 @@ static void serve(PlatSock s) {
         } else if (state_new || !state_at || now - state_at >= STATE_NS) {
             type = MP_STATE, mp_put_u8(&o, cur), mp_put_u8(&o, busy), mp_put_u8(&o, has), state_new = 0, state_at = now;
             mp_put_u32(&o, (uint32_t)(now / 1000000));
-        } else if (pose_due && (!outgoing.first || outgoing.first->type == MP_ITEM) &&
-                   (last_type != MP_POSE || (!outgoing.first && !builds_new))) {
+        } else if (pose_due && !outgoing.first && (last_type != MP_POSE || !builds_new)) {   // after any queued older pose
             type = MP_POSE;
             if (full) {
                 full_pose = &queued_pose;
@@ -669,7 +659,6 @@ static void client_main(void *arg) {
 
 // Parses "host", "host:port" or "[ipv6]:port" into host[] and *port_out; 0 on malformed input.
 static int parse_server(const char *server, char out[128], uint16_t *port_out) {
-    if (!*server) { snprintf(out, 128, "localhost"); return 1; }
     const char *port_s = NULL;
     size_t hlen = strlen(server);
     if (server[0] == '[') {
@@ -717,7 +706,7 @@ const char *mp_client_name(void) {
 static void trim_copy(char *dst, size_t cap, const char *src) {
     if (!src) src = "";
     while (*src == ' ' || *src == '\t') src++;
-    utf8_copy(dst, cap, src);
+    mp_copy_str(dst, cap, src);
     size_t n = strlen(dst);
     while (n && (dst[n - 1] == ' ' || dst[n - 1] == '\t')) dst[--n] = 0;
 }
@@ -736,48 +725,36 @@ void mp_client_disconnect(void) {
     if (stop_relay) mp_relay_stop();
 }
 
+// Shows why a connection attempt did not start. Returns 0, the result of mp_client_connect.
+static int connect_failed(const char *msg) {
+    plat_mutex_lock(&lock);
+    view.link = MP_LINK_REJECTED;
+    __atomic_store_n(&link_atomic, MP_LINK_REJECTED, __ATOMIC_RELAXED);
+    note(msg, strlen(msg));
+    plat_mutex_unlock(&lock);
+    return 0;
+}
+
 int mp_client_connect(const char *new_name, const char *new_server, uint16_t new_port, const char *new_pass, int new_host) {
-    char clean_name[MP_NAME], clean_pass[MP_NAME], clean_srv[128], parsed_host[128];
+    char clean_name[MP_NAME], clean_pass[MP_NAME], clean_srv[128], parsed_host[128], msg[96];
     trim_copy(clean_name, sizeof clean_name, new_name);
-    utf8_copy(clean_pass, sizeof clean_pass, new_pass ? new_pass : "");
+    mp_copy_str(clean_pass, sizeof clean_pass, new_pass ? new_pass : "");
     trim_copy(clean_srv, sizeof clean_srv, new_server);
     uint16_t target_port = new_port ? new_port : MP_PORT;
 
     mp_client_disconnect();
-    if (!clean_name[0]) {
-        const char *msg = "enter a player name";
-        plat_mutex_lock(&lock);
-        view.link = MP_LINK_REJECTED;
-        __atomic_store_n(&link_atomic, MP_LINK_REJECTED, __ATOMIC_RELAXED);
-        note(msg, strlen(msg));
-        plat_mutex_unlock(&lock);
-        return 0;
-    }
+    if (!clean_name[0]) return connect_failed("enter a player name");
     if (new_host) {
         if (!mp_relay_start(target_port, clean_pass)) {
-            char msg[96];
             snprintf(msg, sizeof msg, "cannot host: TCP port %u is taken", target_port);
             rt_log("mp: %s", msg);
-            plat_mutex_lock(&lock);
-            view.link = MP_LINK_REJECTED;
-            __atomic_store_n(&link_atomic, MP_LINK_REJECTED, __ATOMIC_RELAXED);
-            note(msg, strlen(msg));
-            plat_mutex_unlock(&lock);
-            return 0;
+            return connect_failed(msg);
         }
         snprintf(parsed_host, sizeof parsed_host, "localhost");
-    } else {
-        if (!clean_srv[0] || !parse_server(clean_srv, parsed_host, &target_port)) {
-            char msg[96];
-            snprintf(msg, sizeof msg, "invalid mp_server '%s'", clean_srv);
-            rt_log("mp: %s", msg);
-            plat_mutex_lock(&lock);
-            view.link = MP_LINK_REJECTED;
-            __atomic_store_n(&link_atomic, MP_LINK_REJECTED, __ATOMIC_RELAXED);
-            note(msg, strlen(msg));
-            plat_mutex_unlock(&lock);
-            return 0;
-        }
+    } else if (!clean_srv[0] || !parse_server(clean_srv, parsed_host, &target_port)) {
+        snprintf(msg, sizeof msg, "invalid mp_server '%s'", clean_srv);
+        rt_log("mp: %s", msg);
+        return connect_failed(msg);
     }
 
     plat_mutex_lock(&lock);
@@ -891,7 +868,7 @@ void mp_client_send_item(uint8_t kind, uint16_t item_id, uint32_t count) {
     if (!count || kind > MP_ITEM_FR_CYL) return;
     MpOut o = {0};
     mp_put_u8(&o, kind), mp_put_u8(&o, item_id & 0xff), mp_put_u8(&o, item_id >> 8);
-    for (int b = 0; b < 4; b++) mp_put_u8(&o, (int)(count >> (8 * b)));
+    mp_put_u32(&o, count);
     mp_client_send(MP_ITEM, &o);
 }
 
@@ -1080,8 +1057,10 @@ void mp_client_pose(const MpPose *p) {
     if (!valid_counts(p)) return;
     plat_mutex_lock(&lock);
     pose_staged = 0;
-    store_pose(p);
-    publish_pose(0);
+    if (view.link == MP_LINK_UP) {   // a pose queued while offline would be sent as the next session's first
+        store_pose(p);
+        publish_pose(0);
+    }
     plat_mutex_unlock(&lock);
 }
 

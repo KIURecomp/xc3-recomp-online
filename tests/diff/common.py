@@ -14,7 +14,8 @@ import unicorn as uc
 from unicorn import arm64_const as A
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'recomp'))
+sys.path[:0] = [str(ROOT / 'recomp'), str(ROOT / 'tools')]
+from msys2 import UCRT as MSYS_BIN  # noqa: E402
 
 BUF, BUF_SIZE = 0x7200000000, 0x40000
 UC_INVALID = (uc.UC_ERR_INSN_INVALID, uc.UC_ERR_EXCEPTION)
@@ -23,8 +24,6 @@ UC_INVALID = (uc.UC_ERR_INSN_INVALID, uc.UC_ERR_EXCEPTION)
 IN_FMT = '<QQ32QQQ'
 IN_TAIL = '<QQ'
 OUT_SIZE = 32 * 8 + 4 * 8 + 32 * 16
-
-MSYS_BIN = Path(r'C:\msys64\ucrt64\bin')
 
 F32 = [0, 0x80000000, 0x7f800000, 0xff800000, 0x7fc00000, 0xffc00000, 0x7fa00001, 0xff812345, 0x7fd00abc,
        0x00000001, 0x80000001, 0x007fffff, 0x807fffff, 0x00400000, 0x00800000, 0x80800000, 0x00800001, 0x7f7fffff,

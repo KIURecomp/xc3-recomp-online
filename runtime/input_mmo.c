@@ -56,7 +56,7 @@ static const Binding defaults[] = {
 };
 
 MmoMap input_mmo_map;
-static int configured;
+static int configured;   // input_mmo_configure ran: input_mmo calls it at a first poll without one (tests/mp_check.c)
 
 const char *input_mmo_action_name(int action) {
     return action >= 0 && action < MMO_ACTION_COUNT ? mmo_names[action] : NULL;
@@ -74,9 +74,8 @@ static void bind(int action, const char *list) {
     char buf[256];
     snprintf(buf, sizeof buf, "%s", list);
     for (char *save = NULL, *t = strtok_r(buf, ",", &save); t; t = strtok_r(NULL, ",", &save)) {
-        while (*t == ' ' || *t == '\t' || *t == '\r' || *t == '\n') t++;
-        char *e = t + strlen(t);
-        while (e > t && (e[-1] == ' ' || e[-1] == '\t' || e[-1] == '\r' || e[-1] == '\n')) *--e = 0;
+        t += strspn(t, " \t\r\n");
+        for (char *e = t + strlen(t); e > t && strchr(" \t\r\n", e[-1]);) *--e = 0;
         if (!*t) continue;
         int k = !strncasecmp(t, "key:", 4) ? input_key_id(t + 4) : KEY_NONE;
         if (!strcasecmp(t, "none")) any = 1;
@@ -112,13 +111,10 @@ int input_mmo_keys_of(const MmoMap *m, int action, uint8_t *out, int max) {
 }
 
 static void mmo_keys_put(MmoMap *m, int action, const uint8_t *list, int n) {
-    Binding keep[INPUT_BINDING_MAX];
     int c = 0;
     for (int i = 0; i < m->nkeys; i++)
-        if (m->keys[i].action != action) keep[c++] = m->keys[i];
-    for (int i = 0; i < n && c < INPUT_BINDING_MAX; i++)
-        keep[c++] = (Binding){list[i], (uint8_t)action};
-    memcpy(m->keys, keep, (size_t)c * sizeof *keep);
+        if (m->keys[i].action != action) m->keys[c++] = m->keys[i];
+    for (int i = 0; i < n && c < INPUT_BINDING_MAX; i++) m->keys[c++] = (Binding){list[i], (uint8_t)action};
     m->nkeys = c;
 }
 
@@ -133,9 +129,10 @@ int input_mmo_set_key(MmoMap *m, int action, int slot, int key) {
     uint8_t list[INPUT_BINDING_MAX];
     int n = input_mmo_keys_of(m, action, list, INPUT_BINDING_MAX), lost = -1;
     if (slot < n && list[slot] == key) return -1;
-    int context = action_context(action);
-    if (key != KEY_NONE) {
-        int c = 0;
+    if (key == KEY_NONE) {
+        if (slot < n) memmove(list + slot, list + slot + 1, (size_t)(--n - slot));
+    } else {
+        int c = 0, context = action_context(action);
         for (int i = 0; i < m->nkeys; i++) {
             if (m->keys[i].key == key && m->keys[i].action != action &&
                 (action_context(m->keys[i].action) & context))
@@ -149,13 +146,8 @@ int input_mmo_set_key(MmoMap *m, int action, int slot, int key) {
                 memmove(list + i, list + i + 1, (size_t)(--n - i));
                 break;
             }
-    }
-    if (key == KEY_NONE) {
-        if (slot < n) memmove(list + slot, list + slot + 1, (size_t)(--n - slot));
-    } else if (slot < n) {
-        list[slot] = (uint8_t)key;
-    } else if (n < INPUT_BINDING_MAX) {
-        list[n++] = (uint8_t)key;
+        if (slot < n) list[slot] = (uint8_t)key;
+        else if (n < INPUT_BINDING_MAX) list[n++] = (uint8_t)key;
     }
     mmo_keys_put(m, action, list, n);
     return lost;
@@ -169,10 +161,7 @@ void input_mmo_line(const MmoMap *m, int action, char *out, size_t n) {
     if (!n) return;
     out[0] = 0;
     if (input_bindings_match(k, nk, dk, nd)) return;
-    if (!nk) {
-        snprintf(out, n, "none");
-        return;
-    }
+    if (!nk) snprintf(out, n, "none");
     size_t len = 0;
     for (int i = 0; i < nk && len < n; i++)
         len += (size_t)snprintf(out + len, n - len, "%skey:%s", len ? ", " : "", input_key_name(k[i]));
@@ -194,11 +183,8 @@ static const int tactic_bits[4] = {B_UP, B_RIGHT, B_DOWN, B_LEFT};
 
 int input_mmo_prompt(const MmoMap *map, uint16_t buttons, int menu, int battle, int secondary, uint8_t keys[2]) {
     int action = -1, modifier = KEY_NONE;
-    if (menu == MMO_CHAIN_ARTS) {
-        for (int index = 0; index < 3; index++) {
-            if (buttons == (1u << art_bits[index])) return input_menu_key(map->keys, map->nkeys, MMO_ART_1 + index, keys);
-        }
-    }
+    for (int index = 0; menu == MMO_CHAIN_ARTS && index < 3; index++)
+        if (buttons == (1u << art_bits[index])) return input_menu_key(map->keys, map->nkeys, MMO_ART_1 + index, keys);
     if (menu) {
         switch (buttons) {
         case 1 << B_A: action = MMO_MENU_ACCEPT1; break;
@@ -212,8 +198,7 @@ int input_mmo_prompt(const MmoMap *map, uint16_t buttons, int menu, int battle, 
         case 1 << B_RIGHT: action = MMO_MOVE_RIGHT; break;
         default: if (secondary >= 0 && buttons == (1u << secondary)) action = MMO_MENU_ACCEPT2;
         }
-    }
-    else {
+    } else {
         switch (buttons) {
         case 1 << B_A: action = battle ? MMO_TALENT : MMO_INTERACT; break;
         case 1 << B_B: if (!battle) action = MMO_JUMP; break;
@@ -225,19 +210,17 @@ int input_mmo_prompt(const MmoMap *map, uint16_t buttons, int menu, int battle, 
         case 1 << B_R: action = MMO_TARGET_NEXT; break;
         case 1 << B_L: action = MMO_TARGET_NEXT; modifier = KEY_LSHIFT; break;
         }
-        for (int index = 0; index < 6 && action < 0; index++) {
+        for (int index = 0; index < 6 && action < 0; index++)
             if ((buttons & ~(1u << B_ZR)) == (1u << art_bits[index])) {
                 action = MMO_ART_1 + index;
                 if (buttons & (1u << B_ZR)) modifier = KEY_LSHIFT;
             }
-        }
-        for (int index = 0; index < 4; index++) {
+        for (int index = 0; index < 4; index++)
             if (buttons == ((1u << B_ZL) | (1u << tactic_bits[index]))) {
                 keys[0] = KEY_LCTRL;
                 keys[1] = (uint8_t)(KEY_1 + index);
                 return 2;
             }
-        }
     }
     if (modifier) keys[0] = (uint8_t)modifier;
     return input_mmo_keys_of(map, action, keys + !!modifier, 1) ? 1 + !!modifier : 0;
@@ -247,7 +230,8 @@ uint64_t input_mmo(MmoState *st, const uint8_t down[KEY_COUNT], const int32_t mo
                    int menu_open, int map_open, int in_battle,
                    int32_t sl[2], int32_t sr[2], MmoEvents *ev_out) {
     if (!configured) input_mmo_configure();
-    MmoEvents ev = {.shortcut_row = 0, .party_slot = -1, .page_dir = 0, .menu_accept2 = 0, .menu_lr = 0};
+    MmoEvents unused, *ev = ev_out ? ev_out : &unused;
+    *ev = (MmoEvents){.party_slot = -1};
     uint64_t b = 0;
     sl[0] = sl[1] = sr[0] = sr[1] = 0;
 
@@ -260,9 +244,7 @@ uint64_t input_mmo(MmoState *st, const uint8_t down[KEY_COUNT], const int32_t mo
     int both = down[KEY_MOUSE_L] && down[KEY_MOUSE_R];
     int movement = mu | (md << 1) | (ml << 2) | (mr << 3) | (both << 4);
     int toggle = !ctrl && !alt && act_down(down, MMO_AUTORUN);
-    if (menu_open || in_battle || (st->autorun && (movement & ~st->prev_move))) {
-        st->autorun = 0;
-    }
+    if (menu_open || in_battle || (st->autorun && (movement & ~st->prev_move))) st->autorun = 0;
     else if (toggle && !st->prev_autorun) {
         st->autorun ^= 1;
         st->run_heading = st->camera_heading + atan2f((float)(mr - ml), (float)((mu || both) - md));
@@ -273,56 +255,40 @@ uint64_t input_mmo(MmoState *st, const uint8_t down[KEY_COUNT], const int32_t mo
     static const int shortcut_rows[] = {5, 10, 18, 1, 14, 13, 17, 6, 11};
     for (int index = 0; index < 9; index++) {
         int held = !ctrl && !alt && !shift && act_down(down, MMO_SC_QUESTS + index);
-        if (!menu_open && held && !st->prev_sc[index] && !ev.shortcut_row) ev.shortcut_row = shortcut_rows[index];
+        if (!menu_open && held && !st->prev_sc[index] && !ev->shortcut_row) ev->shortcut_row = shortcut_rows[index];
         st->prev_sc[index] = (uint8_t)held;
     }
-    for (int index = 0; index < 7; index++) {
+    for (int index = 0; index < 6; index++) {
         int held = alt && down[KEY_1 + index];
-        if (!menu_open && held && !st->prev_alt_num[index]) ev.party_slot = index;
+        if (!menu_open && held && !st->prev_alt_num[index]) ev->party_slot = index;
         st->prev_alt_num[index] = (uint8_t)held;
     }
 
     if (menu_open) {
-        if (menu_open == MMO_CHAIN_ARTS && !ctrl && !alt) {
-            for (int index = 0; index < 3; index++) {
-                if (act_down(down, MMO_ART_1 + index)) {
-                    if (ev_out) *ev_out = ev;
-                    return 1ull << art_bits[index];
-                }
-            }
-        }
-        if (map_open) {
-            stick(sl, mr - ml, mu - md);
-        } else {
-            if (mu) b |= 1ull << B_UP;
-            if (md) b |= 1ull << B_DOWN;
-            if (ml) b |= 1ull << B_LEFT;
-            if (mr) b |= 1ull << B_RIGHT;
-        }
+        for (int index = 0; menu_open == MMO_CHAIN_ARTS && !ctrl && !alt && index < 3; index++)
+            if (act_down(down, MMO_ART_1 + index)) return 1ull << art_bits[index];
+        if (map_open) stick(sl, mr - ml, mu - md);
+        else b |= (uint64_t)mu << B_UP | (uint64_t)md << B_DOWN | (uint64_t)ml << B_LEFT | (uint64_t)mr << B_RIGHT;
         if (act_down(down, MMO_MENU_ACCEPT1)) b |= 1ull << B_A;
         if (menu_open != MMO_CHAIN_ARTS && act_down(down, MMO_MENU_BACK)) b |= 1ull << B_B;
         int acc2 = menu_open != MMO_CHAIN_ARTS && act_down(down, MMO_MENU_ACCEPT2);
-        if (acc2 && !st->prev_acc2) ev.menu_accept2 = 1;
+        if (acc2 && !st->prev_acc2) ev->menu_accept2 = 1;
         st->prev_acc2 = (uint8_t)acc2;
 
-        int pt = act_down(down, MMO_MENU_PREV_TAB);
-        int nt = act_down(down, MMO_MENU_NEXT_TAB);
-        if (pt) b |= 1ull << B_L;
-        if (nt) b |= 1ull << B_R;
-        if ((pt || ml) && !st->prev_menu_lr[0]) ev.menu_lr = -1;
-        if ((nt || mr) && !st->prev_menu_lr[1]) ev.menu_lr = 1;
+        int pt = act_down(down, MMO_MENU_PREV_TAB), nt = act_down(down, MMO_MENU_NEXT_TAB);
+        b |= (uint64_t)pt << B_L | (uint64_t)nt << B_R;
+        if ((pt || ml) && !st->prev_menu_lr[0]) ev->menu_lr = -1;
+        if ((nt || mr) && !st->prev_menu_lr[1]) ev->menu_lr = 1;
         st->prev_menu_lr[0] = (uint8_t)(pt || ml);
         st->prev_menu_lr[1] = (uint8_t)(nt || mr);
 
-        int pu = act_down(down, MMO_PAGE_UP);
-        int pd = act_down(down, MMO_PAGE_DOWN);
-        if (pu && !st->prev_pg_up) ev.page_dir = 1;
-        else if (pd && !st->prev_pg_dn) ev.page_dir = -1;
+        int pu = act_down(down, MMO_PAGE_UP), pd = act_down(down, MMO_PAGE_DOWN);
+        if (pu && !st->prev_pg_up) ev->page_dir = 1;
+        else if (pd && !st->prev_pg_dn) ev->page_dir = -1;
         st->prev_pg_up = (uint8_t)pu;
         st->prev_pg_dn = (uint8_t)pd;
 
         if (act_down(down, MMO_MENU_PIN) || act_down(down, MMO_PAUSE)) b |= 1ull << B_PLUS;
-        if (ev_out) *ev_out = ev;
         return b;
     }
 
@@ -336,41 +302,19 @@ uint64_t input_mmo(MmoState *st, const uint8_t down[KEY_COUNT], const int32_t mo
         sl[0] = (int32_t)lroundf(sinf(angle) * STICK_MAX);
         sl[1] = (int32_t)lroundf(cosf(angle) * STICK_MAX);
     }
-    if (input_mmo_look(down)) sr[0] = mouse[0], sr[1] = mouse[1];
+    if (down[KEY_MOUSE_L] || down[KEY_MOUSE_R]) sr[0] = mouse[0], sr[1] = mouse[1];
 
-    // CTRL + 1..4: Party Tactics (ZL + D-Up/Right/Down/Left: Focus Target, Fusion First, Follow Leader, Any Combo).
+    // Ctrl+1..4: party tactics (ZL + D-pad up, right, down, left: Focus Target, Fusion First, Follow Leader, Any Combo)
     if (ctrl && !alt) {
-        for (int i = 0; i < 4; i++) {
-            if (down[KEY_1 + i]) {
-                b |= (1ull << B_ZL) | (1ull << tactic_bits[i]);
-            }
-        }
-    }
-
-    // Battle Arts 1..6 (and Shift + 1..6 = Fusion Art with ZR).
-    if (!ctrl && !alt) {
-        for (int i = 0; i < 6; i++) {
-            if (act_down(down, MMO_ART_1 + i)) {
-                b |= 1ull << art_bits[i];
-                if (shift) b |= 1ull << B_ZR;
-            }
-        }
-    }
-
-    // Target cycle: Tab = R (forward), Shift+Tab = L (reverse).
-    if (!ctrl && !alt && act_down(down, MMO_TARGET_NEXT)) {
-        if (shift) {
-            b |= 1ull << B_L;
-        } else {
-            b |= 1ull << B_R;
-        }
-    }
-
-    if (!ctrl && !alt) {
+        for (int i = 0; i < 4; i++)
+            if (down[KEY_1 + i]) b |= 1ull << B_ZL | 1ull << tactic_bits[i];
+    } else if (!alt) {
+        for (int i = 0; i < 6; i++)   // battle arts 1..6; with Shift the fusion art (ZR)
+            if (act_down(down, MMO_ART_1 + i)) b |= 1ull << art_bits[i] | (uint64_t)shift << B_ZR;
+        if (act_down(down, MMO_TARGET_NEXT)) b |= 1ull << (shift ? B_L : B_R);   // next target; with Shift the previous
         if (!in_battle && act_down(down, MMO_JUMP)) b |= 1ull << B_B;
         if (act_down(down, MMO_INTERLINK)) b |= 1ull << B_LEFT;
-        if (act_down(down, MMO_TALENT)) b |= 1ull << B_A;
-        if (act_down(down, MMO_INTERACT)) b |= 1ull << B_A;
+        if (act_down(down, MMO_TALENT) || act_down(down, MMO_INTERACT)) b |= 1ull << B_A;
         if (act_down(down, MMO_ATTENTION)) b |= 1ull << B_ZR;
         if (act_down(down, MMO_MAP_OVERLAY)) b |= 1ull << B_STICK_R;
         if (act_down(down, MMO_PAUSE)) b |= 1ull << B_PLUS;
@@ -378,7 +322,5 @@ uint64_t input_mmo(MmoState *st, const uint8_t down[KEY_COUNT], const int32_t mo
         if (in_battle && act_down(down, MMO_DASH)) b |= 1ull << B_STICK_R;
         if (in_battle && act_down(down, MMO_CHAIN_ATTACK)) b |= 1ull << B_PLUS;
     }
-
-    if (ev_out) *ev_out = ev;
     return b;
 }

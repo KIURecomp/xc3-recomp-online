@@ -35,7 +35,7 @@ static const char *const known[] = {
     "BIND_LSTICK_RIGHT", "BIND_LSTICK_UP", "BIND_MINUS",
     "BIND_PLUS", "BIND_R", "BIND_RCLICK", "BIND_RIGHT", "BIND_RSTICK_DOWN", "BIND_RSTICK_LEFT", "BIND_RSTICK_RIGHT", "BIND_RSTICK_UP",
     "BIND_SKIP", "BIND_STATS", "BIND_UP", "BIND_X", "BIND_Y",
-    "BIND_ZL", "BIND_ZR", "BLOCK_VIEWS_3D", "CLOTH_REALTIME", "EFFECT_TIME", "CORE_DIAG", "CRIT", "CRIT_OUT", "CUTSCENE_30", "DESC_TEMPLATE", "DEVICE_PROFILE", "DLSS_PRESET", "DUMP", "DYNAMIC_RES", "DUMP_BUF", "DUMP_DIR", "DUMP_LOG", "DUMP_ONLY",
+    "BIND_ZL", "BIND_ZR", "BLOCK_VIEWS_3D", "CLOTH_REALTIME", "EFFECT_TIME", "CORE_DIAG", "COSTUME_FIX", "CRIT", "CRIT_OUT", "CUTSCENE_30", "DESC_TEMPLATE", "DEVICE_PROFILE", "DLSS_PRESET", "DUMP", "DYNAMIC_RES", "DUMP_BUF", "DUMP_DIR", "DUMP_LOG", "DUMP_ONLY",
     "EXEFS", "FEEDBACK", "FIX_C0", "FIX_ZERO", "FLIGHT", "FLIGHT_AT", "FLIGHT_DIR", "FLIGHT_FRAMES", "FLIGHT_SPIKE_MS",
     "FLIGHT_THUMBS", "FPS60", "FPS_LIMIT", "FRAME_GEN", "FRAME_GEN_MULTI", "FG_NO_HUDLESS", "FRAME_QUEUE", "FREEZE_IDLE", "FREE_CORES", "FULLSCREEN", "GATHER_BIAS", "GPL", "GPL_DRAW_BUILD", "GPU", "GPU_TIME_TEST", "GPU_TIME_TEST_SLOT",
     "GPU_INDEX", "GPU_NAME", "HANG_DUMP", "HDR", "HDR_GAME_NITS", "HDR_GAMMA", "HDR_HIGHLIGHTS", "HDR_PEAK_NITS",
@@ -60,7 +60,7 @@ static const char *const known[] = {
     "REFLEX", "RENDER_SCALE", "REPLAY_ASYNC", "RES_BUFFER",
     "REPLAY_CHECK", "RESOLVE_CHECK", "ROMFS", "ROMFS_INDEX", "ROMFS_MMAP", "ROMFS_MODS", "ROMFS_PATCHES",
     "ROMFS_PROOF_DIR", "ROMFS_VERIFY", "RUMBLE", "RUMBLE_CURVE", "RUMBLE_STRENGTH", "RUMBLE_TRIGGERS", "SHADER_CACHE",
-    "SHADER_MEMO", "SHARED_FONTS", "SHARPNESS", "SHOTS", "SHOTS_DIR", "SHOTS_FULL", "SPIN", "SPIN_HANDOFF_US", "SPLIT_DRAWS", "STATE_DUMP", "SUBMIT_WAIT", "SPLIT_US", "SWKBD_ANSWER",
+    "SHADER_MEMO", "SHARED_FONTS", "SHARPNESS", "SHOTS", "SHOTS_DIR", "SHOTS_FULL", "SOUND_BONE_FIX", "SPIN", "SPIN_HANDOFF_US", "SPLIT_DRAWS", "STATE_DUMP", "SUBMIT_WAIT", "SPLIT_US", "SWKBD_ANSWER",
     "SWKBD_TEST", "TEST_PREPARE_SHADERS", "TEX_ALIAS", "TEX_MEMO", "TIMER_1MS", "TOUR", "TOUR_COUNT", "TOUR_FROM", "TOUR_OUT", "TOUR_START", "TOUR_WAIT", "TRACE", "TUP_BYPASS", "TUP_DEBUG", "TUP_DEBUG_VIEW", "TUP_JITTER", "UBO_SNAPSHOT", "UI_FIT", "UPSCALER", "VK_DYN_A2C", "VK_DYN_VERTEX", "VK_NO_FLOAT64",
     "VK_PRESENT", "VK_RECORDER", "VRR", "VK_SSBO_ALIGN", "VK_SUBGROUP", "VK_SUBGROUP_PIN", "VK_VALIDATION", "VOLUME", "VRAM_HEADROOM", "VRAM_LIMIT", "VS_OUTS",
     "WATCH", "WINDOW_SIZE", "WORLD_TICK", "XLATE", "XLATE_ID", "XLATE_PROCS", "ZSTD_CHECK", "ZSTD_NATIVE",
@@ -508,7 +508,13 @@ static void put_entry(Out *o, const CfgEntry *e, const char *eol) {
     for (char *p = k; *p; p++) *p = (char)tolower((unsigned char)*p);
     puts_(o, k);
     puts_(o, " = ");
-    puts_(o, e->value);
+    const char *v = e->value;
+    size_t n = strlen(v);
+    // In quotes when the reader (add) would trim the value or take its own quotes off.
+    int quote = n && (strchr(" \t", v[0]) || strchr(" \t", v[n - 1]) || (n > 1 && v[0] == '"' && v[n - 1] == '"'));
+    if (quote) puts_(o, "\"");
+    puts_(o, v);
+    puts_(o, quote ? "\"" : "");
     puts_(o, eol);
 }
 

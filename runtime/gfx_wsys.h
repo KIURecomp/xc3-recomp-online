@@ -11,10 +11,7 @@ int wsys_minimized(void);                  // nothing to present into
 void wsys_resize(int w, int h);            // gfx_window_resize: the drawable area becomes w x h
 // --probe-window (gfx_window_probe.c): synthetic window events, handled on the window thread before these return.
 void wsys_probe_focus(int in);             // the window gains (1) or loses (0) the focus
-void wsys_probe_escape(void);              // Esc pressed
-// A left click: 0 in the client area, 1 activating the window from its client area, 2 activating it from the title bar.
-// 0 when the window system has no such event (then the caller skips that check).
-int wsys_probe_click(int where);
+void wsys_probe_press(void);               // the left button goes down in the client area
 
 // ---- what gfx_present.c provides the back end
 void gfx_window_mark_dirty(void);          // the window changed size: the next present rebuilds the swapchain

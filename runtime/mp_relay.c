@@ -10,7 +10,7 @@
 #include "mp.h"
 
 enum {
-    CLIENTS = 32, PENDING_MAX = 48, OUT_Q = 64,
+    CLIENTS = 32, PENDING_MAX = 48, OUT_Q = 256, LOOT_MAX = 1024,
     HELLO_TIMEOUT_MS = 5000, RECV_TIMEOUT_MS = 30000, SEND_TIMEOUT_MS = 5000,
     CLIENT_STACK = 256 << 10,
 };
@@ -20,11 +20,12 @@ typedef struct {
     size_t n;
     int type;
     uint8_t droppable;
-    char tag[MP_NAME];   // for droppable MP_PEER: sender name for coalescing stale poses
+    char tag[MP_NAME];   // droppable motion: the sender's name, so that newer motion replaces it in the queue
 } OutMsg;
 
 typedef struct {
     PlatSock s;
+    uint64_t hello_by;                // its hello is due by then
     char peer[64], invite[MP_NAME];   // invite: who invited this player last, "" none
     MpMember me;                      // name, has, current, busy; mode below
     uint32_t map;                     // most recent pose, 0 while unloaded
@@ -56,6 +57,7 @@ typedef struct LiveLoot {
 
 static LiveLoot *live_loot, **loot_tail = &live_loot;
 static uint32_t next_loot_key;
+static int loot_n;
 static PlatMutex lock = PLAT_MUTEX_INIT;
 static Client *clients[CLIENTS];   // joined players
 static Client *connections[PENDING_MAX];   // includes players still sending their hello
@@ -99,9 +101,9 @@ static void writer_main(void *arg) {
     }
 }
 
-// Enqueues a copy onto c's outbound ring without blocking global lock. Stale MP_PEER poses coalesce in place.
+// A copy of the message joins c's queue; nothing here waits on the network. Loot messages batch, droppable motion
+// replaces the same sender's queued motion, and a player whose queue is full has stalled and is disconnected.
 static void enqueue(Client *c, int type, const void *body, size_t n, int droppable, const char *tag) {
-    if (n && !body) return;
     plat_mutex_lock(&c->out_lock);
     if (c->out_stop) {
         plat_mutex_unlock(&c->out_lock);
@@ -145,7 +147,7 @@ static void enqueue(Client *c, int type, const void *body, size_t n, int droppab
         c->out_stop = 1;
         plat_cond_signal(&c->out_wake);
         plat_mutex_unlock(&c->out_lock);
-        plat_tcp_shutdown(c->s);   // stalled peer: kick only this peer
+        plat_tcp_shutdown(c->s);
         return;
     }
     uint8_t *copy = n ? malloc(n) : NULL;
@@ -226,6 +228,7 @@ static void discard_loot(LiveLoot **link) {
     *link = loot->next;
     if (!*link) loot_tail = link;
     free(loot);
+    loot_n--;
 }
 
 static void loot_membership(Client *c) {
@@ -295,8 +298,6 @@ static const char *invite(Client *c, const char *name) {
 static const char *accept(Client *c, const char *name) {
     Client *from = by_name(name);
     if (!*c->invite || !mp_name_eq(c->invite, name) || !from) return "no invitation from that player";
-    if (from->mode != c->mode) return "that player is in the other game (Future Redeemed or not)";
-    if (from->aoc_mask != c->aoc_mask) return "that player has different add-on packs";
     if (c->party >= 0) return "leave your party first";
     if (c->me.busy) return "not during a battle";
     int k = from->party;
@@ -403,7 +404,6 @@ static void handle_pose(Client *c, const uint8_t *body, size_t n) {
     plat_mutex_lock(&lock);
     uint32_t old_map = c->map;
     int changed = old_map != pose.map;
-    int droppable = !pose.baseline && !changed && !pose.event_id && !c->pose.event_id;
     int merged = mp_pose_keep_motion(&pose, &c->pose);
     MpOut absent = {0};
     if (changed && old_map) {
@@ -429,11 +429,11 @@ static void handle_pose(Client *c, const uint8_t *body, size_t n) {
         int party = c->party >= 0 && to->party == c->party;
         if (absent.n && (party ? !c->map : to->map == old_map)) reply(to, MP_PEER, &absent);
         if (c->map && (party || to->map == c->map))
-            enqueue(to, MP_PEER, snapshot.b, snapshot.n, droppable, c->me.name);
+            enqueue(to, MP_PEER, snapshot.b, snapshot.n, 0, NULL);
         if (changed && c->map && to->map == c->map && !party) replay_pose(c, to, c->pose_at);
     }
     MpIn pending;
-    if (mp_motion_resume(&c->pending_motion, &pose, &pending)) relay_motion(c, &pending, c->pending_motion.received_ns);
+    if (mp_motion_resume(&c->pending_motion, &pose, &pending)) relay_motion(c, &pending, c->pose_at);
     plat_mutex_unlock(&lock);
 }
 
@@ -511,12 +511,13 @@ static void handle_loot(Client *c, int type, MpIn *in) {
     MpLoot drop;
     if (c->party < 0 || !mp_loot_get(&drop, type, in) || !mp_get_done(in)) return;
     if (type == MP_LOOT_SPAWN) {
-        if (drop.key || drop.map != c->map) return;
+        if (drop.key || drop.map != c->map || loot_n >= LOOT_MAX) return;
         LiveLoot *loot = malloc(sizeof *loot);
         if (!loot) {
             plat_tcp_shutdown(c->s);
             return;
         }
+        loot_n++;
         if (!++next_loot_key) ++next_loot_key;
         drop.key = next_loot_key;
         *loot = (LiveLoot){.party = c->party, .drop = drop};
@@ -627,16 +628,15 @@ static void handle(Client *c, int type, MpIn *in) {
         const MpParty *p = c->party >= 0 ? &parties[c->party] : NULL;
         int kind = mp_get_u8(in);
         int id_lo = mp_get_u8(in), id_hi = mp_get_u8(in);
-        uint32_t cnt = 0;
-        for (int b = 0; b < 4; b++) cnt |= (uint32_t)mp_get_u8(in) << (8 * b);
+        uint32_t cnt = mp_get_u32(in);
         if (!p || !mp_get_done(in) || kind > MP_ITEM_FR_CYL || !cnt) return;
         MpOut o = {0};
         mp_put_str(&o, c->me.name);
         mp_put_u8(&o, kind), mp_put_u8(&o, id_lo), mp_put_u8(&o, id_hi);
-        for (int b = 0; b < 4; b++) mp_put_u8(&o, (int)(cnt >> (8 * b)));
+        mp_put_u32(&o, cnt);
         for (int i = 0; i < p->n; i++) {
             Client *to = by_name(p->m[i].name);
-            if (to && to != c && to->mode == c->mode && to->aoc_mask == c->aoc_mask) reply(to, MP_ITEM, &o);
+            if (to && to != c) reply(to, MP_ITEM, &o);
         }
     }
     if (why) refuse(c, why);
@@ -772,9 +772,12 @@ static void accept_main(void *arg) {
             plat_mutex_init(&c->out_lock);
             plat_cond_init(&c->out_wake);
             snprintf(c->peer, sizeof c->peer, "%s", peer);
-            plat_tcp_recv_timeout(s, HELLO_TIMEOUT_MS);   // short pre-auth timeout; raised after MP_WELCOME
-            plat_tcp_send_timeout(s, SEND_TIMEOUT_MS);    // a stalled peer cannot expire other peers mid-combat
+            plat_tcp_recv_timeout(s, HELLO_TIMEOUT_MS);   // until its hello; longer once it has joined
+            plat_tcp_send_timeout(s, SEND_TIMEOUT_MS);
+            c->hello_by = plat_now_ns() + HELLO_TIMEOUT_MS * 1000000ull;
             plat_mutex_lock(&lock);
+            for (int i = 0; i < pending; i++)   // the timeout is per read: a hello trickling in must not keep a place
+                if (!connections[i]->writer && c->hello_by - HELLO_TIMEOUT_MS * 1000000ull > connections[i]->hello_by) plat_tcp_shutdown(connections[i]->s);
             int started = !__atomic_load_n(&relay_stop, __ATOMIC_ACQUIRE) && pending < PENDING_MAX && plat_thread_spawn(client_main, c, "mp client", CLIENT_STACK);
             if (started) connections[pending++] = c;
             plat_mutex_unlock(&lock);
@@ -791,7 +794,7 @@ int mp_relay_start(uint16_t port, const char *pass) {
         plat_mutex_unlock(&lock);
         return 0;
     }
-    snprintf(password, sizeof password, "%s", pass ? pass : "");
+    mp_copy_str(password, sizeof password, pass ? pass : "");
     PlatSock ls = plat_tcp_listen(port);
     if (ls == PLAT_SOCK_NONE) {
         plat_mutex_unlock(&lock);

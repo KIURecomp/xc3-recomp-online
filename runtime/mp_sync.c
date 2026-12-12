@@ -17,7 +17,6 @@
 
 typedef struct {
     uint8_t ask[0x400];
-    uint8_t before[FLAGS_END - FLAGS_1BIT];
     uint8_t played, presses, done, with_joined, join_active, join_restore, skipping;
     struct { char name[MP_NAME]; uint32_t event; } seen[MP_SEEN];
     char with[MP_NAME], last[MP_NAME];
@@ -30,7 +29,6 @@ typedef struct {
     uint64_t wait_at, join_at, entered_at, previous_exit;
     struct { uint32_t id; uint64_t ns; } finished[MP_STORY_RING];
     uint8_t finishes;
-    uint32_t set;
     int ticks, tut_fought, tut_asked;
     uint32_t tutorial_handoff_map;
     int tutorial_battle;
@@ -47,9 +45,7 @@ typedef struct {
 static StoryState story;
 static BuildsState builds;
 
-static PlatMutex story_hud_lock = PLAT_MUTEX_INIT;
-static int story_wait_hud;
-static char story_wait_event[MP_NAME];
+static int story_wait_hud;   // 1 while an event waits for party members; the menu thread reads it
 
 static PlatMutex build_lock = PLAT_MUTEX_INIT;
 static uint8_t own[MP_BUILDS][MP_BUILD_BYTES], own_chr[MP_BUILDS], swapped;
@@ -60,20 +56,7 @@ static uint64_t build_data;
 static int hero_swapped, hero_locked_flag;
 static int saving, rewarding, builds_out, party_out, restore_pending;
 
-static void story_hud_set(int waiting, const char *ev) {
-    plat_mutex_lock(&story_hud_lock);
-    story_wait_hud = waiting;
-    snprintf(story_wait_event, sizeof story_wait_event, "%s", waiting && ev ? ev : "");
-    plat_mutex_unlock(&story_hud_lock);
-}
-
-int mp_game_story_wait(char event_out[MP_NAME]) {
-    plat_mutex_lock(&story_hud_lock);
-    int w = story_wait_hud;
-    if (event_out) memcpy(event_out, story_wait_event, MP_NAME);
-    plat_mutex_unlock(&story_hud_lock);
-    return w;
-}
+int mp_game_story_wait(void) { return __atomic_load_n(&story_wait_hud, __ATOMIC_RELAXED); }
 
 // ---- tutorials
 
@@ -268,20 +251,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
     }
     me->story = story.point;
 
-    uint64_t data = mp_game_system(g, SYS_DATA);
-    if (data) {
-        const uint8_t *flags = (const uint8_t *)(uintptr_t)(data + FLAGS_1BIT);
-        if (playing && !story.played) memcpy(story.before, flags, sizeof story.before);
-        if (!playing && story.played) {
-            uint32_t h = 2166136261u;
-            for (uint32_t i = 0; i < sizeof story.before; i++)
-                if (flags[i] != story.before[i]) h = (h ^ i ^ (uint32_t)flags[i] << 24) * 16777619u;
-            story.set = h;
-        }
-    }
     story.played = (uint8_t)playing;
-    if (playing) story.set = 0;
-    me->set = story.set;
 
     if (playing && events && end > 8 && end != world_rd64(events + 0xb48 + 0x58)) {
         uint64_t item = world_rd64(end - 8);
@@ -320,8 +290,10 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
     }
     if (!playing) story.replay_buttons = story.skipping = 0;
 
-    // Simultaneous local triggers elect the earliest party member still driving their own scene.
-    for (int member = 0; playing && !*story.with && member < mine; member++) {
+    // Simultaneous local triggers elect the earliest party member still driving their own scene. A member who starts
+    // the scene later plays it alone: their presses are for lines this game is past.
+    int together = playing && !*story.with && mp_elapsed_ns(now_ns, story.entered_at) < JOIN_TIMEOUT_NS;
+    for (int member = 0; together && member < mine; member++) {
         const MpPose *peer = mp_find_party_peer(v, me->map, me->pos, member);
         if (peer && peer->event_id == ev_id && !peer->event_follower) {
             snprintf(story.with, sizeof story.with, "%s", v->party.m[member].name);
@@ -421,12 +393,8 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                 if (held || (story.join_at != now_ns && mp_dist2(me->pos, story.join_pos) > 0.25f)) story.join_restore = 0;
                 with_here = mp_elapsed_ns(now_ns, story.join_at) < JOIN_TIMEOUT_NS;
             } else if (!*event && !playing) {
-                if (story.with_joined) {
-                    if (p->story != now)
-                        rt_log("mp: story point mismatch with %s: local %u, remote %u", name, now, p->story);
-                    else if (p->set != story.set)
-                        rt_log("mp: story flags differ from %s at point %u", name, now);
-                }
+                if (story.with_joined && p->story != now)
+                    rt_log("mp: story point mismatch with %s: local %u, remote %u", name, now, p->story);
                 with_here = 0;
             } else if (!playing && story.join_active) {
                 with_here = 0;
@@ -458,7 +426,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         story.last_id = 0;
         story.wait_at = 0;
     }
-    story_hud_set(hud_wait, story.last);
+    __atomic_store_n(&story_wait_hud, hud_wait, __ATOMIC_RELAXED);
     if (playing) {
         story_press(edge);
         me->event_held = btn;
@@ -1033,7 +1001,7 @@ void mp_sync_reset(Cpu *c, uint64_t g) {
     while (field_loot) remove_loot(c, g, 0, &field_loot);
     __atomic_store_n(&hero_locked_flag, 0, __ATOMIC_RELAXED);
     mp_builds_restore(c, g, 1);
-    story_hud_set(0, "");
+    __atomic_store_n(&story_wait_hud, 0, __ATOMIC_RELAXED);
     memset(&story, 0, sizeof story);
     memset(&builds, 0, sizeof builds);
 }

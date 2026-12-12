@@ -1,11 +1,12 @@
 """Check multiplayer networking, party rules and MMO controls without game files."""
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / 'tools'))
+from msys2 import clang_env  # noqa: E402
 RT = ROOT / 'runtime'
 
 
@@ -13,11 +14,7 @@ def main():
     work = ROOT / 'build' / 'test' / 'mp'
     work.mkdir(parents=True, exist_ok=True)
     exe = work / ('mp_check.exe' if os.name == 'nt' else 'mp_check')
-    env = dict(os.environ)
-    if os.name == 'nt':
-        ucrt = Path(env.get('MSYS2_ROOT', r'C:\msys64')) / 'ucrt64/bin'
-        env['PATH'] = str(ucrt) + os.pathsep + env['PATH']
-    cc = env.get('CC') or shutil.which('clang', path=env['PATH']) or 'clang'
+    cc, env = clang_env()
     backend = 'win32.c' if os.name == 'nt' else 'linux.c'
     srcs = [ROOT / 'tests' / 'mp_check.c'] + [RT / f for f in ('mp_party.c', 'mp_wire.c', 'mp_relay.c', 'mp_client.c', 'input_mmo.c', 'input_map.c')]
     srcs += [RT / 'platform' / backend, RT / 'platform/common.c']

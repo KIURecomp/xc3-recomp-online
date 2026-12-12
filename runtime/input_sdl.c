@@ -3,9 +3,8 @@
 // Key and button state comes from the window's events (window thread) and is read by any thread. Keys and their map:
 // docs/controls.md.
 //
-// The capture follows the Win32 back end's rules (input_win.c): captured while the window has the focus, the mouse
-// camera is on and no text entry or menu is open; Esc releases it until a click in the window (and closing the menu
-// opened by that Esc gives it back); losing the focus releases it until the window has the focus again.
+// The capture follows the Win32 back end's rules (input_win.c): the cursor is free and visible, and captured only
+// while a left or right button drag turns the camera in the 3D world; losing the focus or opening a menu ends the drag.
 #include <string.h>
 #include <math.h>
 
@@ -22,7 +21,7 @@
 
 static SDL_Window *win;
 static volatile uint8_t key_held[KEY_COUNT];
-static volatile int32_t esc_held, f8_held, focused;
+static volatile int32_t f8_held, focused;
 static volatile int32_t mouse_dx, mouse_dy;   // relative motion since the last ikb_mouse_take, whole counts
 static float rem_x, rem_y;                    // window thread: the fractions SDL reported beyond them
 static volatile int32_t captured;             // relative mouse mode is on (active world drag only)
@@ -30,8 +29,7 @@ static volatile int32_t world_mouse_mask;     // bit 0: LMB held in 3D world, bi
 static volatile int32_t mouse_dragging;       // 1 while actively dragging LMB/RMB in open 3D world
 static volatile int32_t wheel_accum;          // 120 units per notch
 static float drag_origin_x, drag_origin_y;    // saved in SDL window coords, restored on drag end
-enum { CUR_REL = 1, CUR_ESC = 2 };            // as input_win.c: released by Esc or a click elsewhere; by Esc
-static volatile int32_t cur_rel, cur_suspend, cur_pending;
+static volatile int32_t cur_suspend, cur_pending;
 static uint32_t wake_event;                   // SDL_RegisterEvents: wakes the window thread for a cursor change
 
 // SDL scancode of a key id, 0 for an id without a key (the mouse buttons).
@@ -124,11 +122,18 @@ uint32_t input_key_char(int key) {
 
 int input_flight_key(void) { return focused && f8_held; }
 
+// Ends a camera drag and a held menu click (any thread); the next cursor_apply frees the cursor.
+static void drag_cancel(void) {
+    plat_xchg32(&world_mouse_mask, 0);
+    plat_xchg32(&mouse_dragging, 0);
+    ui_mouse_cancel();
+}
+
 // ---- the cursor (window thread)
 static void cursor_apply(void) {
     __atomic_store_n(&cur_pending, 0, __ATOMIC_RELAXED);
     if (!win) return;
-    int want = focused && !(cur_rel & CUR_REL) && !cur_suspend && mouse_dragging && input_cursor_allowed() &&
+    int want = focused && !cur_suspend && mouse_dragging && input_cursor_allowed() &&
                !(SDL_GetWindowFlags(win) & SDL_WINDOW_MINIMIZED);
     if (want == captured) return;
     if (!SDL_SetWindowRelativeMouseMode(win, want)) {
@@ -153,14 +158,8 @@ void ikb_cursor_update(void) {
 
 void input_cursor_suspend(int on) {
     plat_xchg32(&cur_suspend, on != 0);
+    if (on) drag_cancel();
     ikb_cursor_update();
-}
-
-int input_cursor_released(void) { return (cur_rel & CUR_REL) != 0; }
-
-void ikb_menu_closed(void) {
-    int32_t o = cur_rel;
-    if (o & CUR_ESC) plat_cas32(&cur_rel, 0, o);
 }
 
 void input_sdl_window(SDL_Window *w) {
@@ -180,16 +179,8 @@ void input_sdl_event(const SDL_Event *e) {
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP: {
         int down = e->type == SDL_EVENT_KEY_DOWN;
-        if (e->key.scancode == SDL_SCANCODE_ESCAPE) {
-            plat_xchg32(&esc_held, down);
-            key_held[KEY_ESC] = (uint8_t)down;
-            if (down && !e->key.repeat && !input_mmo_active() && !(cur_rel & CUR_REL)) {
-                plat_xchg32(&cur_rel, CUR_REL | CUR_ESC);
-                plat_xchg32(&world_mouse_mask, 0);
-                plat_xchg32(&mouse_dragging, 0);
-                ui_mouse_cancel();
-            }
-        }
+        // Classic: the host menu opens.
+        if (e->key.scancode == SDL_SCANCODE_ESCAPE && down && !input_mmo_active()) drag_cancel();
         if (e->key.scancode == SDL_SCANCODE_F8) plat_xchg32(&f8_held, down);
         int k = key_of_sc(e->key.scancode);
         if (k) key_held[k] = (uint8_t)down;
@@ -200,7 +191,6 @@ void input_sdl_event(const SDL_Event *e) {
         int down = e->type == SDL_EVENT_MOUSE_BUTTON_DOWN;
         int k = mouse_key(e->button.button);
         if (k) key_held[k] = (uint8_t)down;
-        if (down && (cur_rel & CUR_REL)) plat_xchg32(&cur_rel, 0);
         input_mouse_activity();
         float px = e->button.x * d, py = e->button.y * d;
         int btn = e->button.button == SDL_BUTTON_LEFT ? 0 : e->button.button == SDL_BUTTON_RIGHT ? 1
@@ -211,27 +201,30 @@ void input_sdl_event(const SDL_Event *e) {
         } else if (btn >= 0) {
             int32_t bit = 1 << btn;
             if (down) {
-                if (!menu_is_open() && !menu_overlay_hit(px, py)) {
+                if (world_mouse_mask) {   // joins a world drag as it is: the hidden cursor points at nothing
+                    plat_xchg32(&world_mouse_mask, world_mouse_mask | bit);
+                } else if (!menu_is_open() && !menu_overlay_hit(px, py)) {
                     if (ui_mouse_wants_click(px, py)) {
                         ui_mouse_button(btn, 1, px, py);
                     } else {
-                        if (!world_mouse_mask) drag_origin_x = e->button.x, drag_origin_y = e->button.y;
-                        plat_xchg32(&world_mouse_mask, world_mouse_mask | bit);
+                        drag_origin_x = e->button.x, drag_origin_y = e->button.y;
+                        plat_xchg32(&world_mouse_mask, bit);
                     }
                 }
+            } else if (world_mouse_mask & bit) {
+                int32_t rem = world_mouse_mask & ~bit;
+                plat_xchg32(&world_mouse_mask, rem);
+                if (!rem) plat_xchg32(&mouse_dragging, 0);
+            } else if (menu_is_open()) {
+                ui_mouse_cancel();   // the settings menu opened over a held press
             } else {
-                if (world_mouse_mask & bit) {
-                    int32_t rem = world_mouse_mask & ~bit;
-                    plat_xchg32(&world_mouse_mask, rem);
-                    if (!rem) plat_xchg32(&mouse_dragging, 0);
-                } else if (!menu_is_open()) {
-                    ui_mouse_button(btn, 0, px, py);
-                }
+                ui_mouse_button(btn, 0, px, py);
             }
         }
         break;
     }
-    case SDL_EVENT_MOUSE_MOTION:
+    case SDL_EVENT_MOUSE_MOTION:   // a window in the background takes no hover or wheel: its player may be on a gamepad
+        if (!focused) break;
         input_mouse_activity();
         if (captured) {
             rem_x += e->motion.xrel;
@@ -249,6 +242,7 @@ void input_sdl_event(const SDL_Event *e) {
         }
         break;
     case SDL_EVENT_MOUSE_WHEEL: {
+        if (!focused) break;
         input_mouse_activity();
         float px = e->wheel.mouse_x * d, py = e->wheel.mouse_y * d;
         if (!menu_is_open() && !menu_overlay_hit(px, py)) {
@@ -262,13 +256,9 @@ void input_sdl_event(const SDL_Event *e) {
         plat_xchg32(&focused, 1);
         break;
     case SDL_EVENT_WINDOW_FOCUS_LOST:
-        ui_mouse_cancel();
+        drag_cancel();
         plat_xchg32(&focused, 0);
-        plat_xchg32(&cur_rel, 0);
-        plat_xchg32(&world_mouse_mask, 0);
-        plat_xchg32(&mouse_dragging, 0);
         memset((void *)key_held, 0, sizeof key_held);
-        plat_xchg32(&esc_held, 0);
         plat_xchg32(&f8_held, 0);
         break;
     }
@@ -278,7 +268,6 @@ void input_sdl_event(const SDL_Event *e) {
 // ---- input_wsys.h
 int ikb_foreground(void) { return focused != 0; }
 int ikb_down(int key) { return key > 0 && key < KEY_COUNT && key_held[key]; }
-int ikb_escape(void) { return esc_held != 0; }
 int ikb_captured(void) { return captured != 0; }
 int ikb_world_mouse_mask(void) { return (int)world_mouse_mask; }
 

@@ -44,8 +44,8 @@ unlocks follow your save.
 - Party members within 35 metres join a battle. The encounter owner runs the enemies, applies damage and reactions,
   and reports defeats. Each player controls their characters' attacks. Players outside the party can watch
   translucent enemies. Retrying a Named Grave respawns it for party members on the same map.
-- The encounter owner rolls enemy drops. Collecting an orb removes it for everyone and gives party members on that
-  map the collector's item and quantity, including bonuses. World items, gold and Ether Cylinders are also shared.
+- The encounter owner rolls enemy drops. Collecting an orb removes it for everyone and gives every party member
+  the collector's item and quantity, including bonuses. World items, gold and Ether Cylinders are also shared.
 - The player who starts an Interlink controls both forms until release. Their partner's player switches to another
   available character or spectates. Both forms share the owner's heat gauge, warning and overheat.
 - The initiator chooses the first Chain Attack order. Later turns go to the holder of the character who finished

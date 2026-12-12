@@ -15,7 +15,9 @@
 // Which glyph goes in a cell follows where that Switch button sits on the pad (pad_layout = nintendo or auto: X top,
 // Y left, B bottom, A right): an Xbox pad shows Y, X, A, B there and a PlayStation pad triangle, square, cross, circle.
 // With pad_layout = xbox (Switch A on the button labelled A) the Xbox letters are the Switch ones and a PlayStation pad
-// shows square, triangle, cross, circle for X, Y, A, B. The game picks these up when it loads each atlas.
+// shows square, triangle, cross, circle for X, Y, A, B. A button bound elsewhere (XC3_BIND_*) shows the glyph of the
+// first pad button it is bound to, the atlas's cell of that button when it is not a face button. The game picks these
+// up when it loads each atlas.
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -250,6 +252,9 @@ static void decode_level(Img *m, const uint8_t *level, unsigned wb, unsigned hb,
     }
 }
 
+// The status icons (prompts.h). read_status_icons decodes the half-size mip of one of the two icon textures, where a
+// cell is STATUS_ICON_SIZE pixels, into icon_pixels (the reaction icons from cell STATUS_BREAK on) and marks in
+// icon_present the cells that have a visible pixel.
 static uint8_t icon_pixels[STATUS_ICON_ROWS * STATUS_ICON_COLS * STATUS_ICON_SIZE * STATUS_ICON_SIZE * 4];
 static uint8_t icon_present[STATUS_BURST + 1];
 static int icons_ready;

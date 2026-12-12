@@ -61,8 +61,8 @@ enum {
     MP_OFFER,       // relay: sender's name ("" to withdraw), u8 asked for, i8 given back. Client returns the offer to decline
     MP_TRADE_OK,    // client: the offer's name, u8, i8, as received: its holder agrees
     MP_POSE,        // client: its pose (mp_pose_put)
-    MP_PEER,        // relay: name and pose of another player on the same map
-    MP_BUILD,       // client: u8 party slot (0..MP_BUILDS-1), u8 chr_id (1..64), PcRecord (MP_BUILD_BYTES);
+    MP_PEER,        // relay: name and pose of another player on the same map or in the same party
+    MP_BUILD,       // client: u8 party slot (0..MP_BUILDS-1), u8 chr_id (1..64), PcRecord and crafted accessories (MP_BUILD_DATA);
                     // the relay passes it on to the other members of the sender's party when the sender holds it
     MP_ITEM,        // client -> relay: u8 kind, u16 item_id, u32 count; relay -> party: str sender, u8 kind, u16 id, u32 count
     MP_PING,        // relay: u32 echoed send time, u32 relay time (ms)
@@ -99,6 +99,7 @@ uint32_t mp_get_u32(MpIn *in);
 int mp_get_i8(MpIn *in);
 void mp_get_str(MpIn *in, char out[MP_NAME]);
 int mp_get_done(const MpIn *in);   // read exactly to the end, nothing bad
+void mp_copy_str(char *dst, size_t cap, const char *src);   // as much of src as fits in cap, cut between UTF-8 characters
 void mp_loot_put(MpOut *out, int type, const MpLoot *drop);
 int mp_loot_get(MpLoot *drop, int type, MpIn *in);
 int mp_client_loot_send(int type, const MpLoot *drop);
@@ -258,7 +259,6 @@ typedef struct {
     uint8_t event_follower;         // taking story input from a party member
     uint16_t press_ring[MP_STORY_RING];   // recent button presses (oldest..newest indexed by presses % MP_STORY_RING)
     uint8_t presses;                      // total button press count (wraps at 256)
-    uint32_t set;                         // a checksum of the game flags the last story event they played changed
     uint8_t timed;
     uint32_t relay_offset_ms;   // adding this to sample_ms places it on the relay's monotonic clock
     uint32_t state_ms;          // native battle state can precede the latest motion at the relay
@@ -369,7 +369,7 @@ void mp_game_watch(void);                     // a member watching cycles to the
 int mp_game_spectating(void);                 // 1 when this player currently holds no playable character (watching)
 int mp_game_in_party_battle(void);            // 1 while in a party battle (suppresses combat pause & background focus loss)
 int mp_game_chain_hud(int *seconds_out, int *my_turn_out, char picker[MP_NAME]);   // 1 while choosing in a party chain attack
-int mp_game_story_wait(char event_out[MP_NAME]);                                 // 1 while waiting for party members in an event
+int mp_game_story_wait(void);                                 // 1 while waiting for party members in an event
 typedef struct {
     uint32_t handle, hp, max_hp;
     uint8_t level, enraged, elite, is_target, effect_count;

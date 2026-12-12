@@ -148,7 +148,7 @@
 #define BATTLER_TYPE     0x1b49e50ull   // component type: battler (v+0x80 -> side, v+0x38 -> stats: hp +0x14, max +0x98)
 #define ENEMY_AI_TYPE    0x1b49e60ull   // component type: EnemyAI (v+0x18/v+0x88 enable, v+0x108 -> behavior)
 #define MOTION_TYPE      0x1b4ac68ull   // component type: MotionComponent (ml::AnmController wrapper)
-#define FADE_VTABLE      0x1b03240ull   // fade component (target alpha +0x54, current +0x58)
+#define FADE_VTABLE      0x1b03240ull   // fade component (alpha +0x60)
 #define ENEMY_AI_VTABLE  0x1b04590ull   // enemy AI state machine (base set-enabled at v+0x18)
 #define SYS_TIME         0x1b4cb20ull   // main+0xe8a1b0, u16 hour and minute at +0x34
 #define SYS_WEATHER      0x1b517f8ull   // main+0xe8a1d4, row +0xf58, easing +0x150, roll timer +0x178
@@ -162,7 +162,7 @@ enum {
     FLAGS_1BIT = 0x1708, FLAG_VISITED = 17720, FLAGS_END = 0xf320,
     ARGS = 0x7c0, ENTITY_OUT = 0x7e0, PLAY_REQ = 0x800, SPAWN_SPEC = 0xa00, REBUILD_PARAM = 0xb00,   // patch page scratch buffers
     NP_SCR_RES = 0xd00, NP_SCR_OBJ = 0xd10, NP_SCR_REF = 0xd20, NP_SCR_POS = 0xd40, NP_SCR_STR = 0xd60,
-    HP = 0x14, HP_MAX = 0x98, REACT = 0x478, AILS = 0x1466, ACTOR_IDX = 0x164,
+    HP = 0x14, HP_MAX = 0x98, REACT = 0x478, ACTOR_IDX = 0x164,
     ST_SLOTS = 0xb10, ST_SLOT_SIZE = 0x28, ST_SLOT_MAX = MP_NATIVE_STATUS_SLOTS, ST_COUNT = 0x12e0,
     ST_ANCHOR = 0x1470, ST_DECOY = 0x1471, ST_BARRIER = 0x1472,
     ST_INCAP_OFF = 0x14e5, ST_AGGRO_TBL = 0x14f0, ST_AGGRO_LEAD = 0x1ae4,
@@ -236,10 +236,8 @@ static inline const MpPose *mp_find_party_peer(const MpView *v, uint32_t map, co
 
 // ---- shared game-memory and entity helpers (mp_game.c)
 uint64_t mp_game_system(uint64_t g, uint64_t slot);
-uint64_t mp_party_of(uint64_t g);
 uint64_t mp_entity(Cpu *c, uint64_t g, uint32_t handle);
 uint64_t mp_component(Cpu *c, uint64_t e, uint64_t type);
-uint64_t mp_transform(Cpu *c, uint64_t g, uint32_t handle);
 uint64_t mp_entity_part(uint64_t e, uint64_t vtable);
 void mp_entity_fade(uint64_t e, float alpha);
 int mp_alive(Cpu *c, uint64_t g, uint32_t handle);
@@ -264,7 +262,6 @@ int mp_in_battle_now(uint64_t g);
 void mp_game_mmo_switch_party(Cpu *c, uint64_t g, int want_idx, int cycle_dir);
 uint32_t mp_leader_handle(uint64_t g);
 void mp_foe_name(uint64_t g, uint32_t fld_id, char out[64]);
-void mp_foe_name_clear(void);
 void mp_anim_read(Cpu *c, uint64_t g, uint32_t handle, uint32_t *hash, uint16_t *time_q, uint16_t *speed_q, int *drawn);
 void mp_anim_apply(Cpu *c, uint64_t g, uint32_t handle, uint32_t hash, uint16_t time_q, uint16_t speed_q, int drawn, const MpSmooth *motion, MpAnimation *animation);
 enum { MP_ANIM_ART = -1 };

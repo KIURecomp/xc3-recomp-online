@@ -34,6 +34,8 @@ PATH:
   the publish fails at the link step (MSB3073).
 - Another `cmake` or `ninja` earlier on PATH (a 32-bit winlibs MinGW, for example) is picked up by accident. The build
   scripts call Ninja from `C:\msys64\ucrt64\bin` themselves; from a shell, put `C:\msys64\ucrt64\bin` first.
+- MSYS2 installed elsewhere: set `MSYS2_ROOT` to its folder, or have its `ucrt64\bin` on PATH. The tools and tests
+  find it through `tools/msys2.py`.
 
 ### hactool
 

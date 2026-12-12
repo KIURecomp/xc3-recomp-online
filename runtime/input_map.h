@@ -14,7 +14,8 @@ enum {
     ACTION_COUNT = 24
 };
 
-// Keys and mouse buttons. F1, F10, F11 and Esc belong to the menu and the window, F8 to the flight recorder: no ids.
+// Keys and mouse buttons. F1, F10 and F11 belong to the menu and the window, F8 to the flight recorder: no ids. Esc has
+// one: the MMO layout binds it (Pause) and it cancels a key capture; in the classic layout it opens the menu.
 enum {
     KEY_NONE = 0,
     KEY_A, KEY_B, KEY_C, KEY_D, KEY_E, KEY_F, KEY_G, KEY_H, KEY_I, KEY_J, KEY_K, KEY_L, KEY_M,   // letters and digits are
@@ -96,9 +97,10 @@ void input_mouse_stick(int32_t dx, int32_t dy, double dt_s, float sens, int32_t 
 // ---- the remapping rows' edits, on a copy of input_map. Pure.
 // action's keys (table order) / its gamepad buttons in layout, at most max; returns how many.
 int input_map_keys_of(const InputMap *m, int action, uint8_t *out, int max);
-int input_bindings_match(const uint8_t *a, int na, const uint8_t *b, int nb);
-int input_menu_key(const Binding *bindings, int count, int action, uint8_t *out); // menus consume left and right clicks for navigation
 int input_map_pads_of(const InputMap *m, int action, int layout, uint8_t *out, int max);
+int input_bindings_match(const uint8_t *a, int na, const uint8_t *b, int nb);   // the same ids, in any order
+// 1 with *out = action's first key that is not the left or right mouse button (in a menu those navigate); 0 for none.
+int input_menu_key(const Binding *bindings, int count, int action, uint8_t *out);
 // Key slot (0 or 1) of action becomes key; KEY_NONE clears the slot. A key another action has moves here: returns that
 // action, -1 when none lost it.
 int input_map_set_key(InputMap *m, int action, int slot, int key);

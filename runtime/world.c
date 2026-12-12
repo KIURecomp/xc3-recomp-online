@@ -80,7 +80,6 @@
 #define FN_CAM_INV_X   0x2de8fcull
 #define FN_CAM_INV_Y   0x2de87cull
 #define FN_GAME_DATA   0x2fa238ull
-#define FN_FIND_CRAFT  0x2ec8d0ull
 #define FN_STATUS_ADD  0x1c5514ull
 #define FN_ADD_AGGRO   0x20d9b8ull
 #define FN_SC_TRIGGER  0x57a53cull    // trigger ZL shortcut / direct menu open (world, hash_u32)
@@ -88,8 +87,6 @@
 #define FN_SC_UNLOCKED 0x5a7020ull    // shortcut story unlock check (&world, row_id) -> bool
 #define FN_SC_ALLOWED  0x5a727cull    // shortcut context availability check (&world, row_id) -> bool
 #define SC_WORLD_SCR   0xcf0u         // 8B patch-page scratch for &world pointer arg
-#define FN_ADD_ITEM_W 0x2ec1b8ull
-#define FN_ADD_MONEY_W 0x2fa708ull
 #define FN_ADD_FR_CYL_W 0x60a53cull
 #define FN_DROP_BURST_W 0xbd8640ull
 #define FN_DECIDE_ACT_W 0x1bcfdcull
@@ -219,14 +216,12 @@ static void world_mmo_shortcuts(Cpu *c, uint64_t self, const uint8_t *state, int
         rt_call(c, MOD_MAIN_BASE + FN_SC_TRIGGER, 2, world, (uint64_t)hash);
         return;
     }
-    if (!(rt_call(c, MOD_MAIN_BASE + FN_SC_FIELD_OK, 4, world, 1, 0, 1) & 1)) return;
-    uint8_t *page = (uint8_t *)rt_patch_page();
-    if (page) {
-        uint64_t wptr = (uint64_t)(uintptr_t)(page + SC_WORLD_SCR);
-        memcpy(page + SC_WORLD_SCR, &world, 8);
-        if (!(rt_call(c, MOD_MAIN_BASE + FN_SC_UNLOCKED, 2, wptr, (uint64_t)sc_row) & 1)) return;
-        if (!(rt_call(c, MOD_MAIN_BASE + FN_SC_ALLOWED, 2, wptr, (uint64_t)sc_row) & 1)) return;
-    }
+    if (!(rt_call(c, MOD_MAIN_BASE + FN_SC_FIELD_OK, 4, world, (uint64_t)1, (uint64_t)0, (uint64_t)1) & 1)) return;
+    uint8_t *arg = (uint8_t *)rt_patch_page() + SC_WORLD_SCR;
+    uint64_t wptr = (uint64_t)(uintptr_t)arg;
+    memcpy(arg, &world, 8);
+    if (!(rt_call(c, MOD_MAIN_BASE + FN_SC_UNLOCKED, 2, wptr, (uint64_t)sc_row) & 1)) return;
+    if (!(rt_call(c, MOD_MAIN_BASE + FN_SC_ALLOWED, 2, wptr, (uint64_t)sc_row) & 1)) return;
     rt_call(c, MOD_MAIN_BASE + FN_SC_TRIGGER, 2, world, (uint64_t)hash);
 }
 
@@ -302,46 +297,34 @@ static void hero_lock_hook(Cpu *c) {
     if (mp_game_hero_locked()) c->x[0] = 1;
 }
 
-static void drop_item_hook(Cpu *c) {
+// The game's own item grant at a hooked call, told to the party. shared: the item may come from a party orb
+// (object, or the orb being created when 0), whose pickup the relay decides instead.
+static void item_hook(Cpu *c, int shared, uint64_t object) {
     uint16_t id = (uint16_t)c->x[1], cnt = (uint16_t)c->x[2];
-    if (mp_loot_pick(c->x[19], cnt)) {
+    if (shared && mp_loot_pick(object, cnt)) {
         c->x[0] = 1;
         return;
     }
-    uint64_t res = rt_call(c, MOD_MAIN_BASE + FN_ADD_ITEM_W, 5, c->x[0], c->x[1], c->x[2], c->x[3], c->x[4]);
+    uint64_t res = rt_call(c, MOD_MAIN_BASE + FN_ADD_ITEM, 5, c->x[0], c->x[1], c->x[2], c->x[3], c->x[4]);
     if (res && cnt) mp_game_item_picked(0, id, cnt);
     c->x[0] = res;
 }
+
+static void drop_item_hook(Cpu *c) { item_hook(c, 1, c->x[19]); }
+static void drop_info_hook(Cpu *c) { item_hook(c, 1, 0); }
+static void ether_base_hook(Cpu *c) { item_hook(c, 0, 0); }
 
 static void drop_gold_hook(Cpu *c) {
     uint32_t amount = (uint32_t)c->x[1];
     if (mp_loot_pick(c->x[20], amount)) return;
-    rt_call(c, MOD_MAIN_BASE + FN_ADD_MONEY_W, 3, c->x[0], c->x[1], c->x[2]);
+    rt_call(c, MOD_MAIN_BASE + FN_ADD_MONEY, 3, c->x[0], c->x[1], c->x[2]);
     if (amount) mp_game_item_picked(1, 0, amount);
-}
-
-static void drop_info_hook(Cpu *c) {
-    uint16_t id = (uint16_t)c->x[1], cnt = (uint16_t)c->x[2];
-    if (mp_loot_pick(0, cnt)) {
-        c->x[0] = 1;
-        return;
-    }
-    uint64_t res = rt_call(c, MOD_MAIN_BASE + FN_ADD_ITEM_W, 5, c->x[0], c->x[1], c->x[2], c->x[3], c->x[4]);
-    if (res && cnt) mp_game_item_picked(0, id, cnt);
-    c->x[0] = res;
-}
-
-static void ether_base_hook(Cpu *c) {
-    uint16_t id = (uint16_t)c->x[1], cnt = (uint16_t)c->x[2];
-    uint64_t res = rt_call(c, MOD_MAIN_BASE + FN_ADD_ITEM_W, 5, c->x[0], c->x[1], c->x[2], c->x[3], c->x[4]);
-    if (res && cnt) mp_game_item_picked(0, id, cnt);
-    c->x[0] = res;
 }
 
 static void ether_fr_hook(Cpu *c) {
     uint32_t cnt = (uint32_t)c->x[1];
     rt_call(c, MOD_MAIN_BASE + FN_ADD_FR_CYL_W, 2, c->x[0], c->x[1]);
-    if (cnt && (int32_t)cnt > 0) mp_game_item_picked(2, 0, cnt);
+    if ((int32_t)cnt > 0) mp_game_item_picked(2, 0, cnt);
 }
 
 static void drop_queue_hook(Cpu *c) {
@@ -367,10 +350,10 @@ static void decide_action_hook(Cpu *c) {
         rt_call(c, MOD_MAIN_BASE + FN_DECIDE_ACT_W, 2, actor, context);
 }
 
+// The three menu hooks run at the head of an update: the mouse code calls the game on a copy of the registers.
 static void list_update_hook(Cpu *c) {
-    uint64_t self = c->x[0];
-    ui_mouse_list_seen(c, self);
-    c->x[0] = self;
+    Cpu call = *c;
+    ui_mouse_list_seen(&call, c->x[0]);
 }
 
 static void map_cam_hook(Cpu *c) {
@@ -381,20 +364,13 @@ static void map_cam_hook(Cpu *c) {
 }
 
 static void sort_update_hook(Cpu *c) {
-    uint64_t x0 = c->x[0], x8 = c->x[8], x19 = c->x[19];
-    ui_mouse_sort_seen(c, x19);
-    c->x[0] = x0;
-    c->x[8] = x8;
-    c->x[19] = x19;
+    Cpu call = *c;
+    ui_mouse_sort_seen(&call, c->x[19]);
 }
 
 static void guide_update_hook(Cpu *c) {
-    uint64_t x0 = c->x[0], x1 = c->x[1], x19 = c->x[19], x20 = c->x[20];
-    ui_mouse_guide_seen(c, x20);
-    c->x[0] = x0;
-    c->x[1] = x1;
-    c->x[19] = x19;
-    c->x[20] = x20;
+    Cpu call = *c;
+    ui_mouse_guide_seen(&call, c->x[20]);
 }
 
 // Direct 1:1 mouse yaw/pitch, wheel zoom, and Shift+wheel height into XC3's Cam1 (field/battle) and Cam2 (ship)
@@ -532,7 +508,7 @@ static void cam2_mouse_hook(Cpu *c) {
 static void crafted_find_hook(Cpu *c) {
     uint64_t box = c->x[0], h48 = c->x[1];
     uint64_t peer = mp_game_find_crafted(h48);
-    c->x[0] = peer ? peer : rt_call(c, MOD_MAIN_BASE + FN_FIND_CRAFT, 2, box, h48);
+    c->x[0] = peer ? peer : rt_call(c, MOD_MAIN_BASE + FN_FIND_CRAFTED, 2, box, h48);
 }
 
 static void status_added_hook(Cpu *c) {

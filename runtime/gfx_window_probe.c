@@ -1,5 +1,5 @@
 // --probe-window: presents 300 frames of a cycling clear colour through vk_present_image, reads the swapchain image back
-// and compares every pixel, measures the vsync rate, flips the focus state and drives the cursor release with synthetic
+// and compares every pixel, measures the vsync rate, flips the focus state and drives a camera drag with synthetic
 // window events (the window back end's wsys_probe_*, gfx_wsys.h) and resizes the window. Run with XC3_VK_VALIDATION=1
 // to count validation errors.
 #include <stdio.h>
@@ -7,8 +7,7 @@
 
 #include "gfx.h"
 #include "gfx_wsys.h"
-#include "input.h"
-#include "ui/menu.h"
+#include "input_wsys.h"
 #include "vk.h"
 #include "platform/platform.h"
 
@@ -156,24 +155,18 @@ int probe_window(void) {
     }
     printf("probe-window: focus off/on pushed 2 messages (15)\n");
 
-    // Cursor release: Esc releases, a client click recaptures, a title bar activation releases (where the window system
-    // reports one). The probe window may not be the foreground window, so this checks the release flag, not the capture.
-    wsys_probe_escape();
-    int esc = input_cursor_released();
-    wsys_probe_click(0);
-    int click = input_cursor_released();
-    wsys_probe_click(1);
-    int client = input_cursor_released();
-    int caption = wsys_probe_click(2) ? input_cursor_released() : 1;
+    // Camera drag: a left press in the client area starts one and losing the focus ends it. The probe window may not
+    // be the foreground window, so this checks the held button, not the cursor capture.
+    wsys_probe_press();
+    int held = ikb_world_mouse_mask();
     wsys_probe_focus(0);
+    int dropped = ikb_world_mouse_mask();
     wsys_probe_focus(1);
-    int back = input_cursor_released();
-    if (menu_is_open()) menu_toggle();   // Esc opened the menu: the presents below compare the bare game image
-    if (!esc || click || client || !caption || back) {
-        printf("probe-window: released esc=%d click=%d client=%d caption=%d reactivated=%d\n", esc, click, client, caption, back);
-        return fail("cursor release");
+    if (held != 1 || dropped) {
+        printf("probe-window: drag held=%d after focus loss=%d\n", held, dropped);
+        return fail("camera drag");
     }
-    printf("probe-window: cursor released by Esc and title bar activation, recaptured by a click\n");
+    printf("probe-window: a client press starts a camera drag and a focus loss ends it\n");
 
     // Resize: the client area changes, the swapchain follows, presenting still reads back exact.
     gfx_window_resize(1280, 720);

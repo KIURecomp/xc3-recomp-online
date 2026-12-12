@@ -1,7 +1,6 @@
 """Check XC3 3.0.0's event queue and deferred IDs against native code and the production hook."""
 import ctypes
 import os
-import shutil
 import struct
 import subprocess
 import sys
@@ -11,10 +10,11 @@ from unicorn import Uc, UC_ARCH_ARM64, UC_HOOK_CODE, UC_MODE_ARM, UC_PROT_ALL
 from unicorn.arm64_const import UC_ARM64_REG_PC, UC_ARM64_REG_X8, UC_ARM64_REG_X10, UC_ARM64_REG_X19, UC_ARM64_REG_X21, UC_ARM64_REG_X26, UC_ARM64_REG_X27
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / 'recomp'))
+sys.path[:0] = [str(ROOT / 'recomp'), str(ROOT / 'tools')]
 from nso import Nso
 from patches import load
 from layout import write
+from msys2 import clang_env
 
 
 def defer_hook():
@@ -24,11 +24,7 @@ def defer_hook():
     export = '__declspec(dllexport)' if os.name == 'nt' else '__attribute__((visibility("default")))'
     source.write_text(f'#include "world.c"\n{export} void defer(void *owner, uint32_t id) {{\n'
                       '    Cpu c = {0}; c.x[19] = (uintptr_t)owner; c.x[26] = id; defer_entity_hook(&c);\n}\n')
-    env = dict(os.environ)
-    if os.name == 'nt':
-        ucrt = Path(env.get('MSYS2_ROOT', r'C:\msys64')) / 'ucrt64/bin'
-        env['PATH'] = str(ucrt) + os.pathsep + env['PATH']
-    cc = env.get('CC') or shutil.which('clang', path=env['PATH']) or 'clang'
+    cc, env = clang_env()
     library = work / ('defer.dll' if os.name == 'nt' else 'defer.so')
     subprocess.run([cc, '-O1', '-shared', '-fPIC', '-fvisibility=hidden', '-fno-unwind-tables',
                     '-fno-asynchronous-unwind-tables', '-ffunction-sections', '-fdata-sections', '-Wl,--gc-sections',

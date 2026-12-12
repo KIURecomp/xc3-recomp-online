@@ -328,7 +328,7 @@ static void wire(void) {
     pose.orders[0][0] = 7, pose.orders[1][MP_ORDERS - 1] = 3;
     pose.story = 1234, pose.presses = 7, pose.press_ring[6] = 0x400, pose.press_ring[0] = 0x8000;
     pose.event_id = 10005, pose.event_held = 4, pose.event_follower = 1;
-    pose.tp[6] = 341, pose.chain_score = 130, pose.chain_scored = 3, pose.chain_checked = 2, pose.chain_ended = 1, pose.chain_used_mask = 0x15, pose.chain_alive_mask = 0x7f, pose.set = 0xfeed;
+    pose.tp[6] = 341, pose.chain_score = 130, pose.chain_scored = 3, pose.chain_checked = 2, pose.chain_ended = 1, pose.chain_used_mask = 0x15, pose.chain_alive_mask = 0x7f;
     strcpy(pose.picker, "Picker");
     snprintf(pose.event, sizeof pose.event, "ev01010100");
     o = (MpOut){0};
@@ -368,7 +368,7 @@ static void wire(void) {
           back.orders[0][0] == 7 && back.orders[1][MP_ORDERS - 1] == 3 && back.story == 1234 && back.tp[6] == 341 &&
           back.chain_score == 130 && back.chain_scored == 3 && back.chain_checked == 2 && back.chain_ended == 1 &&
           back.chain_used_mask == 0x15 && back.chain_alive_mask == 0x7f &&
-          !strcmp(back.picker, "Picker") && back.set == 0xfeed && back.presses == 7 && back.press_ring[6] == 0x400 && back.press_ring[0] == 0x8000 &&
+          !strcmp(back.picker, "Picker") && back.presses == 7 && back.press_ring[6] == 0x400 && back.press_ring[0] == 0x8000 &&
           !strcmp(back.event, "ev01010100") && back.fused == 5 && back.fused_forms == 2 && back.gauge == 42.5f && back.foes[2].type == 0 && back.mates[1].slot == 0);
     CHECK(back.fused_heat[0] == 237 && back.fused_heat[1] == 18 && !back.fused_heat[2]);
     CHECK(back.chain_order_tp == 202 && back.chain_art_tp == 74 && back.chain_outcome.ratio == 1305 && back.chain_outcome.round == 1 && back.chain_outcome.pick == 4 &&
@@ -886,7 +886,7 @@ static void mmo(void) {
     CHECK(input_mmo(&st, down, mouse, 0, 0, 1, sl, sr, &ev) == (1ull << B_ZL | 1ull << B_UP));
     down[KEY_1] = 0; down[KEY_4] = 1;
     CHECK(input_mmo(&st, down, mouse, 0, 0, 1, sl, sr, &ev) == (1ull << B_ZL | 1ull << B_LEFT));
-    // ALT+1..7 party switch & direct field shortcuts
+    // Alt+1..6 party switch & direct field shortcuts
     memset(down, 0, sizeof down);
     down[KEY_LALT] = down[KEY_3] = 1;
     CHECK(input_mmo(&st, down, mouse, 0, 0, 0, sl, sr, &ev) == 0 && ev.party_slot == 2);

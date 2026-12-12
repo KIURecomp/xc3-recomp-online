@@ -59,7 +59,7 @@ typedef struct {
 } Avatar;
 
 typedef struct {
-    uint32_t region_map;
+    uint32_t region_map, region_ms;
     uint16_t region[2];
     int has_cached;
 } PoseState;
@@ -459,7 +459,7 @@ uint64_t mp_component(Cpu *c, uint64_t e, uint64_t type) {
     return e ? rt_call(c, MOD_MAIN_BASE + FN_COMPONENT, 2, e, world_rd64(MOD_MAIN_BASE + type)) : 0;
 }
 
-uint64_t mp_transform(Cpu *c, uint64_t g, uint32_t handle) {
+static uint64_t mp_transform(Cpu *c, uint64_t g, uint32_t handle) {
     uint64_t comp = mp_component(c, mp_entity(c, g, handle), TRANSFORM_TYPE);
     return comp ? rt_call(c, world_rd64(world_rd64(comp) + 0x108), 2, comp, (uint64_t)1) : 0;
 }
@@ -507,7 +507,7 @@ uint64_t mp_battle_actor(Cpu *c, uint32_t handle) {
 }
 
 
-uint64_t mp_party_of(uint64_t g) {
+static uint64_t mp_party_of(uint64_t g) {
     uint64_t sys = mp_game_system(g, SYS_PARTY), at = sys ? world_rd64(sys + 0x40) : 0;
     return at ? at - 8 : 0;
 }
@@ -910,7 +910,7 @@ int mp_enemies(uint64_t g, Enemy *out, int max) {
         uint64_t obj = link - 0x70;
         uint32_t h = 0, faction = 0;
         if (!plat_mem_read(obj + 0x34, &h, 4) || !h || is_avatar_handle(h)) continue;
-        // FN_SPAWN_NPC registers friendly NPCs / stand-in avatars into ENEMY_KIND with obj+0x20c == 1.
+        // Friendly NPCs and stand-in avatars are listed under ENEMY_KIND too, with obj+0x20c == 1.
         if (plat_mem_read(obj + 0x20c, &faction, 4) && faction == 1) continue;
         out[n].handle = h;
         out[n].ai_muted = 0;
@@ -1102,7 +1102,7 @@ typedef struct { uint32_t id; char name[64]; } FoeNameEnt;
 static FoeNameEnt foe_names[64];
 static uint32_t foe_names_next;
 
-void mp_foe_name_clear(void) {
+static void mp_foe_name_clear(void) {
     memset(foe_names, 0, sizeof foe_names);
     foe_names_next = 0;
 }
@@ -1204,9 +1204,11 @@ static int pose_read(Cpu *c, uint64_t g, MpPose *p, int staged) {
     mp_anim_read(c, g, lead_h, &p->mot_hash, &p->mot_time_q, &p->move_speed_q, &drawn);
     if (drawn) p->flags |= MP_POSE_DRAWN;
     int clock = clock_read(g);
-    if (p->map != ps.region_map || !ps.region[1]) {
+    // A map without landmarks has no table to find: look again once a second, the search reads every table.
+    if (p->map != ps.region_map || (!ps.region[1] && p->sample_ms - ps.region_ms >= 1000)) {
         region_read(g, ps.region);
         ps.region_map = p->map;
+        ps.region_ms = p->sample_ms;
     }
     memcpy(p->region, ps.region, sizeof ps.region);
     p->chr = (int8_t)chr;
@@ -1277,7 +1279,7 @@ static uint32_t avatar_place(Cpu *c, uint64_t g, const MpPeer *peer) {
         a->chr = p->chr;
         a->animation = (MpAnimation){.drawn = -1};
         a->sm.target_ns = 0;
-        rt_log("mp: %s stands in as character %d (entity %#x)", name, p->chr, a->handle);
+        if (a->handle) rt_log("mp: %s stands in as character %d (entity %#x)", name, p->chr, a->handle);
     }
     if (a->handle) avatar_motion(c, g, a, peer);
     return a->handle;
@@ -1983,7 +1985,7 @@ void mp_game_tick(Cpu *c, uint64_t self) {
     mp_combat_actions_open(1);
 }
 
-// Switch controlled party member for MMO binds (ALT+1..7 or ALT+Scroll):
+// Switch controlled party member for MMO binds (Alt+1..6 or Alt+Scroll):
 // - Single-player (or solo outside an MP party): absolute party order 0..5 (or all FR members).
 // - Multiplayer party: ordered list of playable slots currently assigned to this player.
 void mp_game_mmo_switch_party(Cpu *c, uint64_t g, int want_idx, int cycle_dir) {
@@ -2006,6 +2008,9 @@ void mp_game_mmo_switch_party(Cpu *c, uint64_t g, int want_idx, int cycle_dir) {
     int na = 0, cur_pos = -1;
     for (int s = 0; s < 6; s++) {
         if (my_idx >= 0 && status.party.owner[s] != my_idx) continue;
+        uint64_t at;
+        int lead = mp_fused(s / 2, &at);
+        if (lead >= 0 && lead != s) continue;   // fused into its partner's Ouroboros
         uint32_t mh = mp_member_of(g, s);
         if (!mh) continue;
         if (battle && mp_hp_get(c, g, mh) == 0) continue;

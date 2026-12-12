@@ -5,9 +5,11 @@ param([string]$Setup = "$PSScriptRoot\..\..\..\totk-pc-recomp",
       [string]$Out = "$PSScriptRoot\..\build\upd")   # another folder (a worktree's build) reuses build\upd's objects
 $ErrorActionPreference = 'Stop'
 $Setup = (Resolve-Path $Setup).Path
+# Compiler chatter left out of the output; the toolchain's own paths start with the setup folder.
+$Noise = 'warning|note:|^\s+\||^\s*\d+ \||^' + [regex]::Escape($Setup.Replace('\', '/')) + '|^\s*\^|_Nonnull|_Nullable|^\[\d+/\d+\] CC'
 & "$PSScriptRoot\..\.venv\Scripts\python.exe" "$PSScriptRoot\build_game.py" --version upd `
     --expected "$PSScriptRoot\data\expected-xc3-3.0.0.json" --toolchain "$Setup\llvm" --deps "$Setup\runtime\deps" `
-    --ninja "$Setup\bin\ninja.exe" --out $Out 2>&1 | Select-String -NotMatch 'warning|note:|^\s+\||^\s*\d+ \||^E:/Game|^\s*\^|_Nonnull|_Nullable|^\[\d+/\d+\] CC'
+    --ninja "$Setup\bin\ninja.exe" --out $Out 2>&1 | Select-String -NotMatch $Noise
 if ($LASTEXITCODE) { exit $LASTEXITCODE }
 $out = $Out
 Copy-Item "$Setup\bin\SDL3.dll", "$Setup\bin\libopus-0.dll" $out -Force

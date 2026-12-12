@@ -35,9 +35,11 @@ from pathlib import Path
 
 import lz4.block
 
+import msys2
+
 ROOT = Path(__file__).resolve().parent.parent
 XLATE = ROOT / 'build' / 'xlate' / ('xc3_xlate.exe' if os.name == 'nt' else 'xc3_xlate')
-SPIRV_VAL = Path(r'C:\msys64\ucrt64\bin\spirv-val.exe') if os.name == 'nt' else Path(shutil.which('spirv-val') or '/usr/bin/spirv-val')
+SPIRV_VAL = msys2.UCRT / 'spirv-val.exe' if os.name == 'nt' else Path(shutil.which('spirv-val') or '/usr/bin/spirv-val')
 ZSTD = b'\x28\xb5\x2f\xfd'
 # NVN program control section magic, u32 0x98761234 (d2r-mobile dm/gfx/tools/shader_map.py)
 CONTROL_MAGIC = b'\x34\x12\x76\x98'

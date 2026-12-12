@@ -14,7 +14,7 @@ int ui_mouse_wants_click(float x, float y);                     // 1: hovering n
 int ui_mouse_menu_open(void);                                   // MMO_FIELD, MMO_MENU or MMO_CHAIN_ARTS
 int ui_mouse_map_open(void);                                    // 1: World/Area Map or Affinity Chart is active
 
-// ---- Guest main thread (world.c)
+// ---- Guest main thread (world.c, mp_combat.c)
 void ui_mouse_list_seen(Cpu *c, uint64_t list);                 // called from MenuListBase::update hook (main+0x72b760)
 void ui_mouse_map_update(Cpu *c, uint64_t ctrl, uint64_t cam, uint32_t *moved_flag);   // MapCameraController::update (main+0x60e7f4)
 void ui_mouse_sort_seen(Cpu *c, uint64_t sort_ctrl);            // MenuCommonSortController::update (main+0x714a98)

@@ -1,18 +1,17 @@
 // Between input.c (gamepad, merging, scripts) and the keyboard and mouse of the window system's back end (input_win.c
-// with Win32, input_sdl.c with SDL). Any thread.
+// with Win32, input_sdl.c with SDL). Any thread. The back end's window thread also feeds the native UI's mouse
+// (ui_mouse.h) and reports mouse use to input.c (input_mouse_activity, input.h).
 #pragma once
 #include <stdint.h>
 
 // ---- what the back end provides
 int ikb_foreground(void);                     // the game window is in front: keys count
 int ikb_down(int key);                        // key id (input_map.h KEY_*) held, mouse buttons included
-int ikb_escape(void);                         // Esc held (no key id: it belongs to the menu)
 int ikb_captured(void);                       // the cursor is captured for the mouse camera (world drag)
 int ikb_world_mouse_mask(void);               // bit 0: LMB held in 3D world, bit 1: RMB held in 3D world
 void ikb_mouse_take(int32_t *dx, int32_t *dy);   // raw mouse motion since the last call, in counts
 float ikb_wheel_take(void);                   // world camera wheel notches, including partial notches
 void ikb_cursor_update(void);                 // what input_cursor_allowed says may have changed
-void ikb_menu_closed(void);                   // the menu closed: a capture that Esc gave up comes back
 
 // ---- what input.c provides the back end
 int input_cursor_allowed(void);               // no text entry or menu open, the mouse camera on, input not disabled

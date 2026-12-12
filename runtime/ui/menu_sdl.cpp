@@ -1,13 +1,15 @@
 // SDL3 adapter of the in-game menu: the window's events to menu events (menu.h), as ui/menu_win.cpp does for Win32.
 // Window thread (gfx_window_sdl.c's event loop, after input_sdl_event).
 //
-// F1 opens and closes the menu, Esc opens it (with the menu open, Esc goes to the menu, which closes). Esc also releases
-// the cursor (input_sdl.c sees the event first; closing the menu gives the capture back). While the menu is open, its
+// F1 opens and closes the menu, Esc opens it under the classic key style (with the menu open, Esc goes to the menu,
+// which closes). There Esc also ends a camera drag (input_sdl.c sees the event first). While the menu is open, its
 // keys, the mouse and focus changes go to it; the game reads the keyboard through input_sdl.c and gets nothing while
-// the menu is open (input_menu). Mouse positions come in window units and go to the menu in pixels.
+// the menu is open (input_menu). With the menu closed, the mouse goes to an interactive HUD overlay
+// (menu_wants_mouse, menu.h). Mouse positions come in window units and go to the menu in pixels.
 #include <SDL3/SDL.h>
 
 #include "imgui.h"
+#include "imgui_internal.h"   // ImTextCharFromUtf8
 
 extern "C" {
 #include "input.h"
@@ -59,7 +61,8 @@ extern "C" void menu_sdl_event(const SDL_Event *e) {
     sync_text_input();
     switch (e->type) {
     case SDL_EVENT_KEY_DOWN:
-        // Esc closes the host menu if open; in classic mode it also opens it, whereas in MMO mode Esc is Pause (F1 opens menu)
+        // Esc opens the menu under the classic key style only: under the MMO style it is Pause and F1 opens the menu.
+        // With the menu open, Esc is not a toggle here: it goes to the menu, which closes itself.
         if (!e->key.repeat && (e->key.scancode == SDL_SCANCODE_F1 ||
                                (e->key.scancode == SDL_SCANCODE_ESCAPE && !menu_is_open() && !input_mmo_active()))) {
             menu_toggle();
@@ -81,16 +84,10 @@ extern "C" void menu_sdl_event(const SDL_Event *e) {
         return;
     case SDL_EVENT_TEXT_INPUT:
         if (!menu_is_open() || !e->text.text) return;
-        for (const unsigned char *p = (const unsigned char *)e->text.text; *p;) {
-            unsigned int cp = 0;
-            if (*p < 0x80) { cp = *p++; }
-            else if ((*p & 0xe0) == 0xc0 && p[1]) { cp = ((p[0] & 0x1fu) << 6) | (p[1] & 0x3fu); p += 2; }
-            else if ((*p & 0xf0) == 0xe0 && p[1] && p[2]) {
-                cp = ((p[0] & 0x0fu) << 12) | ((p[1] & 0x3fu) << 6) | (p[2] & 0x3fu); p += 3;
-            } else if ((*p & 0xf8) == 0xf0 && p[1] && p[2] && p[3]) {
-                cp = ((p[0] & 0x07u) << 18) | ((p[1] & 0x3fu) << 12) | ((p[2] & 0x3fu) << 6) | (p[3] & 0x3fu); p += 4;
-            } else { p++; continue; }
-            if (cp >= 32) menu_event_char(cp);
+        for (const char *p = e->text.text, *end = p + strlen(p); p < end;) {
+            unsigned int cp;
+            p += ImTextCharFromUtf8(&cp, p, end);
+            if (cp >= 32 && cp != 127 && cp <= 0xffff) menu_event_char(cp);   // as WM_CHAR in menu_win.cpp
         }
         return;
     case SDL_EVENT_MOUSE_MOTION:
@@ -100,18 +97,15 @@ extern "C" void menu_sdl_event(const SDL_Event *e) {
     case SDL_EVENT_MOUSE_BUTTON_UP: {
         float mx = e->button.x * d, my = e->button.y * d;
         int down = e->type == SDL_EVENT_MOUSE_BUTTON_DOWN;
-        if (!menu_is_open() && !menu_overlay_interactive()) return;
-        if (!menu_is_open() && down && !menu_overlay_hit(mx, my)) return;
         int b = e->button.button == SDL_BUTTON_LEFT ? 0 : e->button.button == SDL_BUTTON_RIGHT ? 1
               : e->button.button == SDL_BUTTON_MIDDLE ? 2 : -1;
-        if (b < 0) return;
+        if (b < 0 || !menu_wants_mouse(mx, my, down)) return;
         menu_event_mouse_pos(mx, my);
         menu_event_mouse_button(b, down);
         return;
     }
     case SDL_EVENT_MOUSE_WHEEL:
-        if (menu_is_open() || (menu_overlay_interactive() && menu_overlay_hit(e->wheel.mouse_x * d, e->wheel.mouse_y * d)))
-            menu_event_wheel(e->wheel.x, e->wheel.y);
+        if (menu_wants_mouse(e->wheel.mouse_x * d, e->wheel.mouse_y * d, 1)) menu_event_wheel(e->wheel.x, e->wheel.y);
         return;
     case SDL_EVENT_WINDOW_FOCUS_GAINED:
     case SDL_EVENT_WINDOW_FOCUS_LOST:
