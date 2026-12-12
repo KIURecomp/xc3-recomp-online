@@ -1234,11 +1234,13 @@ void ui_mouse_map_update(Cpu *c, uint64_t ctrl, uint64_t cam, uint32_t *moved_fl
 
 // ---- Per-Screen Native Mouse Handlers
 
-// Two arrow LayParts whose pointers sit side by side at pair: the side under the pointer (0 or 1), -1 for neither.
+// Two page arrows whose pointers sit side by side at pair, each an animation object with its LayParts at +0x38:
+// the side under the pointer (0 or 1), -1 for neither.
 static int arrow_pair_hit(uint64_t pair) {
     for (int side = 0; side < 2; side++) {
         float rect[4];
-        if (part_canvas_uv_rect(world_rd64(pair + side * 8), rect) && hover_rect(rect, 1)) return side;
+        uint64_t part = world_rd64(world_rd64(pair + side * 8) + 0x38);
+        if (part_canvas_uv_rect(part, rect) && hover_rect(rect, 1)) return side;
     }
     return -1;
 }

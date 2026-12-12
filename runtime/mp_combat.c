@@ -901,9 +901,10 @@ static void inject_action(uint64_t actor, uint8_t kind, uint8_t aslot, uint8_t f
         memcpy((void *)(uintptr_t)(actor + 0x16c), &aid, 2);
     } else if (kind == 0) {
         uint64_t status = world_rd64(actor + 0x38);
-        uint64_t entry = status && aslot < 3 ? status + 0xa8 + aslot * 0x30 : 0; // main+0x1951d4
+        aslot %= 3;   // the auto-attack has three steps; a peer's byte goes no further into the game's table
+        uint64_t entry = status ? status + 0xa8 + aslot * 0x30 : 0; // main+0x1951d4
         uint8_t aid8 = 0;
-        uint16_t aid = (entry && plat_mem_read(entry + 0x2c, &aid8, 1) && aid8) ? aid8 : (uint16_t)(0xb + (aslot % 3));
+        uint16_t aid = (entry && plat_mem_read(entry + 0x2c, &aid8, 1) && aid8) ? aid8 : (uint16_t)(0xb + aslot);
         uint32_t idx32 = aslot;
         memcpy((void *)(uintptr_t)(actor + 0x128), &idx32, 4);
         memcpy((void *)(uintptr_t)(actor + 0x16c), &aid, 2);
