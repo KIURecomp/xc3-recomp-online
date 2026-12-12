@@ -444,6 +444,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
 // ---- shared drops and pickups
 
 #define SHARED_LOOT_TAG 0xba771e01u
+#define GOLD_MAX 999999999u   // the game's gold cap, in main+0x2fa708
 
 // main+0xbd7e5c takes a resolved orb with a process-local map placement ID.
 typedef struct {
@@ -546,6 +547,9 @@ void mp_items_tick(Cpu *c, uint64_t g, uint32_t map) {
             it = (MpItem){.kind = drop.flags & 1 ? MP_ITEM_GOLD : MP_ITEM_BAG, .item_id = drop.item, .count = drop.count};
             memcpy(it.from, "enemy drop", sizeof "enemy drop");
         } else if (!mp_client_item_take(&it)) break;
+        // The game reads an item count as 16 bits and adds gold and cylinders in 32: a larger count from a peer would
+        // wrap and take them away.
+        if (it.count > (it.kind == MP_ITEM_BAG ? UINT16_MAX : GOLD_MAX)) continue;
         if (it.kind == MP_ITEM_BAG) {
             uint64_t box = rt_call(c, MOD_MAIN_BASE + FN_ITEM_BOX, 1, world);
             if (box) {
