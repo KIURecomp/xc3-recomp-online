@@ -525,6 +525,27 @@ int mp_field_heal(int target_remote, int source_mine, int source_remote) {
     return source_remote ? MP_FIELD_DROP : MP_FIELD_KEEP;
 }
 
+// ---- an event a member plays in the field (mp.h, MpFieldEvent)
+
+int mp_field_event(const MpFieldEvent *e) {
+    if (e->kind == MP_EV_TALK) return MP_EV_OWN;
+    if (e->kind == MP_EV_UNNAMED) return MP_EV_LATER;   // a quest-list id names a talk or a scene: wait for the name
+    if (!e->same_point) return MP_EV_STAY_POINT;
+    if ((e->kind == MP_EV_QUEST_STEP || e->kind == MP_EV_GIMMICK) && !e->ahead) return MP_EV_STAY_DONE;
+    return MP_EV_JOIN;
+}
+
+int mp_gimmick_due(const float spot[3], const float leader[3], int joined, uint64_t *since_ns, uint64_t now_ns) {
+    float dx = leader[0] - spot[0], dz = leader[2] - spot[2], dy = leader[1] - spot[1];
+    if (dx * dx + dz * dz > MP_GIMMICK_REACH_M * MP_GIMMICK_REACH_M || dy > MP_GIMMICK_RISE_M || dy < -MP_GIMMICK_RISE_M) {
+        *since_ns = 0;
+        return 0;
+    }
+    if (!*since_ns) *since_ns = now_ns ? now_ns : 1;
+    uint64_t wait = (joined ? MP_GIMMICK_JOINED_MS : MP_GIMMICK_DWELL_MS) * 1000000ull;
+    return now_ns >= *since_ns && now_ns - *since_ns >= wait;
+}
+
 // ---- who shows a party character that another member plays (mp.h, MpShow)
 
 int mp_show_near(int was_near, float dist2) {

@@ -1,5 +1,6 @@
 // Exercise native story input and autosaves while a party is active.
 #include <assert.h>
+#include <stdarg.h>
 #include "mp_sync.c"
 
 int mp_on, mp_mode_fr, mp_party_fight;
@@ -16,6 +17,11 @@ static const char *logged;   // the last log line's format
 static uint32_t local_set;
 static MpView view;
 static int taken, placements;
+// Check_Gimmick_Events: this game's GimmickManager, its event gimmick and what the game's functions answer.
+static uint8_t gimmick_manager[0x690], gimmick[0x200], gimmick_requests_block[0xb00];
+static uint64_t gimmick_chain[8], links_slot, battle_slot;
+static int gimmick_test, gimmick_holds = 1, gimmick_starts;
+static const uint64_t gimmick_vtable = 0x5000;
 
 void *rt_patch_page(void) { return page; }
 uint64_t plat_now_ns(void) { return ++clock_ns; }
@@ -30,14 +36,25 @@ uint32_t world_event(void) { return event_id; }
 uint64_t world_rd64(uint64_t at) {
     if (at == MOD_MAIN_BASE + 0x1b64a90) return (uintptr_t)&theater_registered;
     if (at == MOD_MAIN_BASE + 0x1b64a98) return (uintptr_t)&theater_type;
-    assert(local_event || quest_manager);   // only these tests give the game memory to read
+    if (at == MOD_MAIN_BASE + GMK_EVENT_VTABLE) return gimmick_vtable;
+    if (at == MOD_MAIN_BASE + LINKS) return (uintptr_t)&links_slot;
+    if (at == MOD_MAIN_BASE + BATTLE) return (uintptr_t)&battle_slot;
+    assert(local_event || quest_manager || gimmick_test);   // only these tests give the game memory to read
     uint64_t value;
     memcpy(&value, (const void *)(uintptr_t)at, sizeof value);
     return value;
 }
 uint64_t mp_game_system(uint64_t g, uint64_t slot) {
     if (slot == SYS_QUEST) return (uintptr_t)quest_manager;
+    if (slot == SYS_GIMMICKS) return gimmick_test ? (uintptr_t)gimmick_manager : 0;
     return slot == SYS_DATA ? (uintptr_t)game_data : slot == 0x1b517e8;
+}
+// The event players world_event_players reports: an event gimmick's event on standby for Check_Gimmick_Events.
+static WorldEventPlayer players[2];
+static int players_n;
+int world_event_players(uint64_t self, WorldEventPlayer *out, int max) {
+    memcpy(out, players, sizeof *players * (size_t)players_n);
+    return players_n;
 }
 uint32_t mp_body_of(uint64_t g, int slot) { return 1; }
 static int spectating;
@@ -54,6 +71,22 @@ uint64_t rt_call(Cpu *c, uint64_t function, int count, ...) {
     if (function == MOD_MAIN_BASE + FN_STORY) return point;
     if (function == MOD_MAIN_BASE + 0xd22464) return theater_playing;
     if (function == MOD_MAIN_BASE + FN_EVENT_NAME) return (uintptr_t)local_event;
+    if (gimmick_test) {
+        va_list args;
+        va_start(args, count);
+        uint64_t first = count ? va_arg(args, uint64_t) : 0, second = count > 1 ? va_arg(args, uint64_t) : 0;
+        va_end(args);
+        if (function == MOD_MAIN_BASE + FN_GIMMICK_FIND) return first == (uintptr_t)gimmick_manager && second == 0x966596e4 ? (uintptr_t)gimmick : 0;
+        if (function == MOD_MAIN_BASE + FN_GIMMICK_COND) return assert(first == (uintptr_t)gimmick + 0x30), gimmick_holds;
+        if (function == MOD_MAIN_BASE + FN_GIMMICK_EVENT) {
+            assert(first == (uintptr_t)gimmick);
+            gimmick_starts++;
+            gimmick_requests_block[0xab0] = 1;   // the gimmick's request waits in its manager
+            return 0;
+        }
+        if (function == MOD_MAIN_BASE + FN_GIMMICK_READY) return assert(first == (uintptr_t)gimmick_requests_block), 1;
+        if (function == MOD_MAIN_BASE + FN_EVENT_FREE || function == MOD_MAIN_BASE + FN_FIELD_FREE) return 0;
+    }
     assert(function == MOD_MAIN_BASE + FN_EVENTS);
     if (!local_event) return 0;
     event_system[(0xb48 + 0x58) / 8] = (uintptr_t)&event_queue[0];   // one queued event, the one that plays
@@ -483,6 +516,175 @@ static void Check_Catch_Up_After_Menu(void) {
     Tick(0, 0);
 }
 
+// Story 1073, the boulders of gev_gmk_coop_ma01a_0170 (run cont36): the event gimmick stands on a point, has no
+// trigger area, and no party game started it while its players stood at its spot for twelve minutes. A party game
+// asks the gimmick to start it once its leader has stood at the spot for a second; a member's game near is brought
+// there and its own gimmick starts the same event; a game that played it already stays; outside a party, and for a
+// gimmick the game starts itself (an area, an access point), nothing is asked.
+static void Gimmick_Wait(void) {   // the event goes on standby afresh (the leader came within 15 m of the gimmick)
+    players_n = 0;
+    Tick(0, 0);
+    players_n = 1;
+    players[0].standby = 1;
+    players[0].started = 0;
+    memset(gimmick_requests_block, 0, sizeof gimmick_requests_block);
+    gimmick_starts = 0;
+}
+
+static void Check_Gimmick_Events(void) {
+    // GMK_Event as quest_row reads it: +0xc rows, +0x10 first id, +0x20 row data, +0x24 row size, +0x28 strings.
+    static uint8_t table[0x100], location[0x10];
+    static uint64_t table_object[4];
+    static float spot[3] = {5.0f, 0.0f, 0.0f};
+    memcpy(table + 0xc, (uint32_t[]){2, 152}, 8);
+    memcpy(table + 0x20, (uint32_t[]){0x40, 0x18, 0xa0}, 12);
+    strcpy((char *)table + 0xa0 + 1, "gev_other");
+    strcpy((char *)table + 0xa0 + 0x10, "gev_gmk_coop_ma01a_0170");
+    memcpy(table + 0x40, (uint32_t[]){0x12345678}, 4);
+    memcpy(table + 0x40 + 0xa, (uint32_t[]){1}, 4);
+    memcpy(table + 0x58, (uint32_t[]){0x966596e4}, 4);                      // row 153: the gimmick's id
+    memcpy(table + 0x58 + 0xa, (uint32_t[]){0x10}, 4);
+    table_object[3] = (uintptr_t)table;
+    memcpy(game_data + 0x23a000 + 0x1480 + 8 * TAB_GMK_EVENT, (uint64_t[]){(uintptr_t)table_object}, 8);
+    // The gimmick: its class, the way to its manager (main+0x4a9580, +0x688), its place and its row.
+    memcpy(gimmick, (uint64_t[]){gimmick_vtable + 16, (uintptr_t)gimmick_chain, (uintptr_t)spot, (uintptr_t)location}, 32);
+    gimmick_chain[1] = (uintptr_t)&gimmick_chain[2];
+    gimmick_chain[4] = (uintptr_t)gimmick_manager;
+    memcpy(gimmick_manager + 0x688, (uint64_t[]){(uintptr_t)gimmick_requests_block}, 8);
+    memcpy(gimmick + 0x1a2, (uint16_t[]){153}, 2);
+    location[8] = 1;                                                         // a point
+    gimmick_test = 1;
+
+    MpPose *peer = &view.peers[0].pose, before = *peer;
+    memset(&story, 0, sizeof story);
+    peer->event_id = 0;
+    peer->event[0] = 0;
+    peer->story = point;
+    peer->pos[0] = 60.0f;
+    strcpy(players[0].name, "gev_gmk_coop_ma01a_0170");
+    players[0].kind = 3;
+    held = 0;
+    Gimmick_Wait();
+    local_x = 20.0f;   // in its 15 m ring, not at the spot
+    for (int k = 0; k < 5; k++, clock_ns += 1000000000) Tick(0, 0);
+    assert(!gimmick_starts);
+    local_x = 5.3f;
+    Tick(0, 0);
+    clock_ns += 900000000;
+    Tick(0, 0);
+    assert(!gimmick_starts);
+    clock_ns += 200000000;
+    logged = NULL;
+    Tick(0, 0);
+    assert(gimmick_starts == 1 && logged && strstr(logged, "started by"));
+    for (int k = 0; k < 4; k++, clock_ns += 1000000000) Tick(0, 0);
+    assert(gimmick_starts == 1);   // asked once while the leader stays
+    // The request still waits in the manager after six seconds: why is said once.
+    clock_ns += GIMMICK_STUCK_NS;
+    logged = NULL;
+    Tick(0, 0);
+    assert(logged && strstr(logged, "starts nothing"));
+    logged = NULL;
+    Tick(0, 0);
+    assert(!logged && gimmick_starts == 1);
+    // The leader walks off and comes back: asked again.
+    local_x = 20.0f;
+    Tick(0, 0);
+    local_x = 5.0f;
+    memset(gimmick_requests_block, 0, sizeof gimmick_requests_block);
+    Tick(0, 0);
+    clock_ns += 1100000000;
+    Tick(0, 0);
+    assert(gimmick_starts == 2);
+    // The event plays, then is over: the field is not free meanwhile.
+    players[0].standby = 0;
+    players[0].started = 1;
+    for (int k = 0; k < 3; k++, clock_ns += 1000000000) Tick(17571, 0);
+    assert(gimmick_starts == 2);
+
+    // This game played it before: its gimmick's condition no longer holds, and nothing is asked.
+    gimmick_holds = 0;
+    Gimmick_Wait();
+    local_x = 5.0f;
+    logged = NULL;
+    for (int k = 0; k < 4; k++, clock_ns += 600000000) Tick(0, 0);
+    assert(!gimmick_starts && logged && strstr(logged, "does not hold"));
+    gimmick_holds = 1;
+    // A gimmick with a trigger area, or one the player presses A at, is the game's own to start.
+    for (int kind = 0; kind < 2; kind++) {
+        location[8] = kind ? 1 : 3;
+        table[0x58 + 8] = (uint8_t)kind;
+        Gimmick_Wait();
+        for (int k = 0; k < 4; k++, clock_ns += 600000000) Tick(0, 0);
+        assert(!gimmick_starts);
+    }
+    location[8] = 1;
+    table[0x58 + 8] = 0;
+    // The game asked its manager already and the request starts nothing: not asked again, and why is said once.
+    Gimmick_Wait();
+    gimmick_requests_block[0xab0] = 1;
+    local_x = 5.0f;
+    int busy = 0, stuck = 0;
+    for (int k = 0; k < 16; k++, clock_ns += 500000000) {
+        logged = NULL;
+        Tick(0, 0);
+        busy += logged && strstr(logged, "holds a request already") != NULL;
+        stuck += logged && strstr(logged, "starts nothing") != NULL;
+    }
+    assert(!gimmick_starts && busy == 1 && stuck == 1);
+    // Outside a party nothing is asked: the solo player's gimmicks are their game's own.
+    strcpy(view.party.m[1].name, "Other");
+    Gimmick_Wait();
+    for (int k = 0; k < 4; k++, clock_ns += 600000000) Tick(0, 0);
+    assert(!gimmick_starts);
+    strcpy(view.party.m[1].name, "Local");
+
+    // The member plays it at the spot: this game, 25 m off at the same story point, is brought there, and its own
+    // gimmick starts the same event 0.2 s later; then it takes the member's presses.
+    memset(&story, 0, sizeof story);
+    Gimmick_Wait();
+    local_x = 30.0f;
+    peer->event_id = 17571;
+    strcpy(peer->event, "gev_gmk_coop_ma01a_0170");
+    peer->pos[0] = 5.0f;
+    int placed = placements;
+    logged = NULL;
+    Tick(0, 0);
+    assert(placements == placed + 1 && mp_name_eq(story.with, "Starter") && logged && strstr(logged, "started by") &&
+           !gimmick_starts);
+    local_x = 5.0f;   // where mp_entity_place put the leader
+    Tick(0, 0);
+    clock_ns += 250000000;
+    Tick(0, 0);
+    assert(gimmick_starts == 1 && mp_name_eq(story.with, "Starter"));
+    clock_ns += 4900000000ull;   // the event still loads: the join holds past its own five seconds
+    Tick(0, 0);
+    assert(mp_name_eq(story.with, "Starter"));
+    players[0].standby = 0;
+    players[0].started = 1;
+    Tick(17571, 0);
+    assert(taken && mp_name_eq(story.with, "Starter"));
+
+    // Another game played it before: it stays where it is.
+    memset(&story, 0, sizeof story);
+    gimmick_holds = 0;
+    peer->event_id = 0;
+    Gimmick_Wait();
+    peer->event_id = 17571;
+    local_x = 30.0f;
+    placed = placements;
+    logged = NULL;
+    Tick(0, 0);
+    assert(placements == placed && !story.with[0] && logged && strstr(logged, "does not wait"));
+    gimmick_holds = 1;
+
+    players_n = 0;
+    gimmick_test = 0;
+    *peer = before;
+    memset(&story, 0, sizeof story);
+    Tick(0, 0);
+}
+
 static void Check_Story_Hero(void) {
     static uint64_t data[(PC_PARTY_CNT + 8) / 8];
     build_data = (uintptr_t)data;
@@ -514,6 +716,7 @@ int main(void) {
     Check_Talks();
     Check_Quest_Steps();
     Check_Catch_Up_After_Menu();
+    Check_Gimmick_Events();
     Check_Story_Hero();
     puts("story sync checks passed");
     return 0;

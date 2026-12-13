@@ -2141,6 +2141,41 @@ static void field_heal(void) {
     CHECK(mp_field_heal(1, 0, 0) == MP_FIELD_DROP);   // and another member's character on that member's game
 }
 
+// The party rule for an event a member plays in the field (MpFieldEvent), as Bea's game takes Ann's events.
+static void field_events(void) {
+    // Talks are each player's own: the shopkeeper's (sq000102t, a quest talk), a tlk, at any story point.
+    CHECK(mp_field_event(&(MpFieldEvent){MP_EV_TALK, 1, 1}) == MP_EV_OWN);
+    CHECK(mp_field_event(&(MpFieldEvent){MP_EV_TALK, 0, 0}) == MP_EV_OWN);
+    CHECK(mp_field_event(&(MpFieldEvent){MP_EV_UNNAMED, 1, 1}) == MP_EV_LATER);   // "#16019": talk or scene, not yet known
+    // Story 1073: Ann plays gev_gmk_coop_ma01a_0170 at the boulders. Bea's game, at 1073 with its gimmick still
+    // waiting (flag 1818 clear), joins; a game that played it already, or that is at another point, stays.
+    CHECK(mp_field_event(&(MpFieldEvent){MP_EV_GIMMICK, 1, 1}) == MP_EV_JOIN);
+    CHECK(mp_field_event(&(MpFieldEvent){MP_EV_GIMMICK, 1, 0}) == MP_EV_STAY_DONE);
+    CHECK(mp_field_event(&(MpFieldEvent){MP_EV_GIMMICK, 0, 1}) == MP_EV_STAY_POINT);
+    // A quest step's scene: joined only by a game whose quest leads to it (cont24); any other scene: joined.
+    CHECK(mp_field_event(&(MpFieldEvent){MP_EV_QUEST_STEP, 1, 1}) == MP_EV_JOIN);
+    CHECK(mp_field_event(&(MpFieldEvent){MP_EV_QUEST_STEP, 1, 0}) == MP_EV_STAY_DONE);
+    CHECK(mp_field_event(&(MpFieldEvent){MP_EV_QUEST_STEP, 0, 1}) == MP_EV_STAY_POINT);
+    CHECK(mp_field_event(&(MpFieldEvent){MP_EV_SCENE, 1, 0}) == MP_EV_JOIN);
+    CHECK(mp_field_event(&(MpFieldEvent){MP_EV_SCENE, 0, 1}) == MP_EV_STAY_POINT);
+
+    // The spot of gev_gmk_coop_ma01a_0170. Ann stood 0.3 m from it for 12 minutes in run cont36 and nothing started.
+    const float spot[3] = {-1115.1f, -8.3f, 1081.9f};
+    const uint64_t ms = 1000000ull, t0 = 7000 * ms;
+    uint64_t since = 0;
+    CHECK(!mp_gimmick_due(spot, (float[3]){-1100.0f, -8.3f, 1081.9f}, 0, &since, t0) && !since);   // 15 m off
+    CHECK(!mp_gimmick_due(spot, (float[3]){-1115.4f, -8.3f, 1081.9f}, 0, &since, t0) && since == t0);
+    CHECK(!mp_gimmick_due(spot, (float[3]){-1115.4f, -8.3f, 1081.9f}, 0, &since, t0 + 900 * ms));
+    CHECK(mp_gimmick_due(spot, (float[3]){-1115.4f, -8.3f, 1081.9f}, 0, &since, t0 + 1000 * ms));
+    // Eve's game started it from 3.3 m; a ledge 5 m above or below is not the spot.
+    since = 0;
+    CHECK(!mp_gimmick_due(spot, (float[3]){-1118.4f, -8.3f, 1081.7f}, 0, &since, t0) && since == t0);
+    CHECK(!mp_gimmick_due(spot, (float[3]){-1115.1f, -3.3f, 1081.9f}, 0, &since, t0 + 2000 * ms) && !since);
+    // Leaving the spot starts the count again; a game brought there for a member's event waits only a moment.
+    CHECK(!mp_gimmick_due(spot, spot, 1, &since, t0 + 3000 * ms) && since == t0 + 3000 * ms);
+    CHECK(mp_gimmick_due(spot, spot, 1, &since, t0 + 3200 * ms));
+}
+
 // The hand-over of a party character's body between this game's AI and the member who plays it (MpShow). Ann's game
 // has Eunie, whom Bea plays.
 static void show(void) {
@@ -2664,6 +2699,7 @@ int main(void) {
     roster();
     standing();
     field_heal();
+    field_events();
     show();
     fade();
     wire();

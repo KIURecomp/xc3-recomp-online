@@ -358,6 +358,41 @@ int mp_field_heal(int target_remote, int source_mine, int source_remote);
 // How long after a member's field last healed a character that character still counts as standing in the field.
 #define MP_FIELD_INSIDE_MS 2500
 
+// ---- the party rule for an event a member plays in the field (mp_party.c, pure). One rule for every event, put in a
+// kind by the game's own data and never by one event's name: the event list and file kind tell a talk from a scene
+// (mp_sync.c, story_talk), a QST_Purpose whose CallEventA names it makes a quest step, and a GMK_Event row whose
+// EventID names it makes a gimmick event (cooperation spots, ...). The kind decides what the other party games do:
+//
+//   kind        started by                  another party game at the member's story point
+//   talk        each player, Talk prompt    nothing: the talk is its player's own (quest talks 16xxx too)
+//   quest step  the game's quest            joins when its own quest leads to that step, else stays
+//   gimmick     any member at its spot      joins while its own gimmick still waits for the event, else stays
+//   scene       the game's story            joins
+//
+// To join is to be brought to where the member started the event and to play this game's own copy of it there, with
+// the starter's presses and skip: the quest code finishes this game's step (quest step), this game's gimmick starts
+// it (gimmick, mp_gimmick_due), or the story's own trigger does (scene). Each game's event writes its own flags,
+// gimmick states, moved map parts and party places; nothing of that is copied from game to game, because the game
+// changes them only as its event's commands say. A member who comes later finds the gimmick still waiting in their
+// game and plays the event there. A player outside the party is never moved or started.
+enum { MP_EV_UNNAMED, MP_EV_TALK, MP_EV_QUEST_STEP, MP_EV_GIMMICK, MP_EV_SCENE };   // MpFieldEvent.kind
+typedef struct {
+    uint8_t kind;         // MP_EV_*
+    uint8_t same_point;   // the member plays it from this game's story point
+    uint8_t ahead;        // quest step: this game's quest leads to it; gimmick: this game's gimmick still waits for it
+} MpFieldEvent;
+enum { MP_EV_OWN, MP_EV_LATER, MP_EV_STAY_POINT, MP_EV_STAY_DONE, MP_EV_JOIN };   // what this game does
+int mp_field_event(const MpFieldEvent *e);
+// A party game starts its event gimmick itself when its leader stands at the gimmick's spot (within
+// MP_GIMMICK_REACH_M across, MP_GIMMICK_RISE_M up or down) for MP_GIMMICK_DWELL_MS, or MP_GIMMICK_JOINED_MS when
+// it was brought there for a member who plays that event. mp_gimmick_due keeps the arrival time in *since_ns (0: not
+// at the spot) and returns 1 once the leader has stood there long enough.
+#define MP_GIMMICK_REACH_M 4.0f
+#define MP_GIMMICK_RISE_M 3.0f
+#define MP_GIMMICK_DWELL_MS 1000
+#define MP_GIMMICK_JOINED_MS 200
+int mp_gimmick_due(const float spot[3], const float leader[3], int joined, uint64_t *since_ns, uint64_t now_ns);
+
 // ---- who shows a party character that another member plays (mp_party.c, pure). Each game has the character's body
 // in its own party: its AI moves the body until the member who plays the character is near, then the member's pose
 // does. MpShow is the hand-over between the two, one per party slot, so the body never jumps: over a short gap the

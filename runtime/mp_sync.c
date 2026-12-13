@@ -40,6 +40,7 @@ typedef struct {
     float join_pos[3], join_prev_pos[3], join_prev_yaw;
     uint32_t join_map, join_body, last_id, set;
     uint32_t join_event;           // the member's event this game was brought to them for
+    uint8_t join_kind;             // its kind under the party rule (MP_EV_*)
     uint64_t wait_at, join_at, entered_at, previous_exit;
     struct { uint32_t id; uint64_t ns; } finished[MP_STORY_RING];
     uint8_t finishes;
@@ -51,6 +52,15 @@ typedef struct {
     uint8_t shared_tasks;              // a step of it from shared_step on waits for the fight (lesson_tasks_left)
     uint32_t follow_key;               // lesson id << 16 | step: the step lesson_follow watches, and since when
     uint64_t follow_since;
+    struct {
+        char event[64];                // the event on standby here, "" none
+        uint8_t named;                 // a GMK_Event row names it: an event gimmick plays it
+        uint8_t said;                  // the log lines already given for it (GIMMICK_SAID_*)
+        uint32_t row;                  // the GMK_Event row of this game's gimmick for it, 0 none loaded yet
+        uint64_t looked;               // when its gimmick was last looked for
+        uint64_t since;                // since when the leader stands at its spot (mp_gimmick_due), 0 not there
+        uint64_t asked;                // when this game asked its gimmick to start it, 0 not since the leader came
+    } gimmick;
 } StoryState;
 
 typedef struct {
@@ -611,20 +621,6 @@ static int quest_calls(uint64_t data, const char *event) {
     return 0;
 }
 
-// Whether this game still has the scene `event` ahead of it, where a party member plays it now at this game's story
-// point: 1 when the game's main-story quest leads to the purpose that starts it (quest_step_complete can then start
-// it here) and when no quest starts it at all (the game starts such a scene where the member stands); 0 when a quest
-// purpose starts it and this game's quest does not lead there, because this game finished that purpose in an earlier
-// session or is several scenes short of it. A story point spans many purposes, so two games at one point can be on
-// either side of a scene. 1 too while the quest data cannot be read: an event the pose has no name for yet.
-static int quest_event_ahead(uint64_t g, const char *event) {
-    uint64_t qm = mp_game_system(g, SYS_QUEST), data = mp_game_system(g, SYS_DATA);
-    uint32_t path[QUEST_STEPS_MAX];
-    int steps = 0;
-    if (!qm || !data || !*event || *event == '#') return 1;
-    return quest_reach(qm, data, event, path, &steps) || !quest_calls(data, event);
-}
-
 static int quest_stop(const char *why, const char *event, int done) {
     static const char *last;
     if (why != last) rt_log("mp: quest step for %s: %s (%d purposes completed)", event, why, done);
@@ -743,6 +739,218 @@ static int story_talk(const char *event, uint32_t id) {
     size_t n = strcspn(event, ".");
     if (!n || *event == '#') return id >= 20000 ? 1 : id >= 16000 ? -1 : 0;
     return !strncmp(event, "tlk", 3) || !strncmp(event, "ask", 3) || event[n - 1] == 't';
+}
+
+// ---- event gimmicks: field scenes a gimmick of the map starts (cooperation spots and others)
+//
+// An event gimmick (GMK_Event, the class main+0x49e0c0 builds) puts its event on standby when the leader comes
+// within 15 m, and asks its manager to start it (main+0x49e488) when the leader enters its trigger area or, for a
+// Target 1 gimmick, presses A at it. The manager (GimmickManager + 0x688) starts the event once the field is free
+// (main+0x4adcfc). Every gev_gmk_coop_* gimmick stands on a place of shape 1, a point (SYS_GimmickLocation): no
+// trigger area is built for it (main+0x4d9e10), so its start comes from outside the gimmick, and in a party it never
+// came. Run cont36, story 1073, gev_gmk_coop_ma01a_0170: Eve, alone, had it start two seconds after she reached its
+// spot; Ann, Bea and Cal stood within 1.4 m of the spot for twelve minutes, out of battle, and their games kept it on
+// standby. A party game therefore starts such a gimmick itself, through the gimmick's own start, when its leader
+// stands at the spot (mp_gimmick_due): the gimmick checks its condition and makes the access report as it would.
+
+enum { GIMMICK_SAID_STARTED = 1, GIMMICK_SAID_REFUSED = 2, GIMMICK_SAID_BUSY = 4, GIMMICK_SAID_STUCK = 8 };
+#define GIMMICK_STUCK_NS 6000000000ull   // a request this old that started nothing is looked into once
+#define GIMMICK_ROWS_MAX 8               // GMK_Event rows of one event looked at (several places can play one event)
+
+typedef struct {
+    uint64_t gimmick;   // the gimmick object, 0 when this game has none loaded for the event
+    uint32_t row;       // its GMK_Event row id
+    uint8_t target;     // GMK_Event Target: 1 = the player presses A at an access point
+    uint8_t shape;      // its place's shape: 2 sphere, 3 box, 4 cylinder have a trigger area; others are a point
+    uint8_t waits;      // its condition holds: it still waits for its event here
+    float spot[3];
+} GimmickFound;
+
+// The ids of the GMK_Event rows whose EventID is `event` (at most `max`), and their number. One pass over the table:
+// its header is read once, then one read per row for the name.
+static int gimmick_rows(uint64_t data, const char *event, uint32_t *ids, int max) {
+    uint64_t obj = world_rd64(data + TABLES + 0x1480 + 8ull * TAB_GMK_EVENT), t = obj ? world_rd64(obj + 0x18) : 0;
+    uint32_t h[8];   // +0xc rows, +0x10 first id, +0x20 row data, +0x24 row size, +0x28 strings (quest_row)
+    int n = 0;
+    if (!t || !plat_mem_read(t + 0xc, h, sizeof h)) return 0;
+    for (uint32_t k = 0; k < h[0] && k < 0x4000 && n < max; k++) {
+        uint32_t name = quest_u(t + h[5] + (uint64_t)k * h[6] + 0xa, 4);
+        if (name && quest_same_event(event, (const char *)(uintptr_t)(t + h[7] + name))) ids[n++] = h[1] + k;
+    }
+    return n;
+}
+
+// The gimmick of GMK_Event row `id` that this game has loaded, as the gimmick manager finds it by the row's gimmick
+// id; it must be of the event gimmick class and built from that row. 0 when there is none.
+static int gimmick_load(Cpu *c, uint64_t g, uint32_t id, GimmickFound *f) {
+    uint64_t manager = mp_game_system(g, SYS_GIMMICKS), data = manager ? mp_game_system(g, SYS_DATA) : 0;
+    uint64_t row = data ? quest_row(data, TAB_GMK_EVENT, id, NULL) : 0;
+    memset(f, 0, sizeof *f);
+    uint64_t gimmick = row ? rt_call(c, MOD_MAIN_BASE + FN_GIMMICK_FIND, 2, manager, (uint64_t)quest_u(row, 4)) : 0;
+    uint64_t place = gimmick ? world_rd64(gimmick + 0x10) : 0, location = gimmick ? world_rd64(gimmick + 0x18) : 0;
+    if (!place || !location || world_rd64(gimmick) != world_rd64(MOD_MAIN_BASE + GMK_EVENT_VTABLE) + 16 ||
+        quest_u(gimmick + 0x1a2, 2) != id || !plat_mem_read(place, f->spot, sizeof f->spot)) return 0;
+    f->gimmick = gimmick;
+    f->row = id;
+    f->target = (uint8_t)quest_u(row + 8, 1);
+    f->shape = (uint8_t)quest_u(location + 8, 1);
+    f->waits = rt_call(c, MOD_MAIN_BASE + FN_GIMMICK_COND, 1, gimmick + 0x30) & 1;
+    return 1;
+}
+
+// This game's event gimmick for `event`: one whose condition holds is taken first. Returns 1 when a GMK_Event row
+// names the event (it is a gimmick event), with f->gimmick 0 when this game has no gimmick of it loaded.
+static int gimmick_find(Cpu *c, uint64_t g, const char *event, GimmickFound *f) {
+    uint64_t data = mp_game_system(g, SYS_GIMMICKS) ? mp_game_system(g, SYS_DATA) : 0;
+    uint32_t ids[GIMMICK_ROWS_MAX];
+    int n = data && *event && *event != '#' ? gimmick_rows(data, event, ids, GIMMICK_ROWS_MAX) : 0;
+    memset(f, 0, sizeof *f);
+    for (int k = 0; k < n && !f->waits; k++) {
+        GimmickFound here;
+        if (gimmick_load(c, g, ids[k], &here)) *f = here;
+    }
+    return n != 0;
+}
+
+// The kind of the event `event` a party member plays now (mp.h, MpFieldEvent), and whether this game still has it
+// ahead. A quest step is ahead when this game's main-story quest leads to the purpose that starts it
+// (quest_step_complete can then start it here), and not when this game finished that purpose in an earlier session
+// or is several scenes short of it: a story point spans many purposes, so two games at one point can be on either
+// side of a scene. A gimmick event is ahead while this game's gimmick for it still waits (its condition holds; the
+// event's own commands end that, as flag 1818 ends gev_gmk_coop_ma01a_0170's). Ahead too while the data cannot be
+// read; an event the pose has no name for yet waits for its name.
+static MpFieldEvent field_event(Cpu *c, uint64_t g, const char *event, uint32_t id, int same_point) {
+    MpFieldEvent e = {.same_point = (uint8_t)same_point, .ahead = 1};
+    int talk = story_talk(event, id);
+    e.kind = talk > 0 ? MP_EV_TALK : talk < 0 ? MP_EV_UNNAMED : MP_EV_SCENE;
+    uint64_t qm = mp_game_system(g, SYS_QUEST), data = mp_game_system(g, SYS_DATA);
+    if (e.kind != MP_EV_SCENE || !data || !*event || *event == '#') return e;
+    if (qm && quest_calls(data, event)) {
+        uint32_t path[QUEST_STEPS_MAX];
+        int steps = 0;
+        e.kind = MP_EV_QUEST_STEP;
+        e.ahead = same_point && quest_reach(qm, data, event, path, &steps) != 0;
+        return e;
+    }
+    GimmickFound f;
+    if (gimmick_find(c, g, event, &f)) {
+        e.kind = MP_EV_GIMMICK;
+        e.ahead = !f.gimmick || f.waits;   // not loaded here yet: it can still wait, as far as this game can tell
+    }
+    return e;
+}
+
+// The gimmick event manager a gimmick asks (main+0x4a9580, then +0x688): +0xa00 the request's event name,
+// +0xab0 a request is pending, +0xac0 its event was asked of the event system.
+static uint64_t gimmick_requests(uint64_t gimmick) {
+    uint64_t manager = world_rd64(world_rd64(world_rd64(gimmick + 8) + 8) + 0x10);
+    return manager ? world_rd64(manager + 0x688) : 0;
+}
+
+// Why a request of this game's gimmick manager started nothing: the three checks main+0x4adcfc makes before it asks
+// the event system, and what the last of them reads (main+0x1a08d8: the interlink records main+0x22e2c4 looks at,
+// the battle object's +0x4a0 timer).
+static void gimmick_stuck(Cpu *c, const char *event, uint64_t requests) {
+    uint8_t pending = (uint8_t)quest_u(requests + 0xab0, 1), asked = (uint8_t)quest_u(requests + 0xac0, 1);
+    char name[64] = "";
+    uint32_t len = quest_u(requests + 0xa80, 4);
+    if (len && len < sizeof name) plat_mem_read(requests + 0xa00, name, len);
+    if (!pending) {
+        rt_log("mp: event gimmick %s: no event started for 6 s and its manager holds no pending request (the gimmick's "
+               "condition did not hold, or the request was taken and lost)", event);
+        return;
+    }
+    int ready = (int)(rt_call(c, MOD_MAIN_BASE + FN_GIMMICK_READY, 1, requests) & 1);
+    int world = (int)(rt_call(c, MOD_MAIN_BASE + FN_EVENT_FREE, 1, world_rd64(requests)) & 1);
+    int field = (int)(rt_call(c, MOD_MAIN_BASE + FN_FIELD_FREE, 0) & 1);
+    uint64_t links = world_rd64(world_rd64(MOD_MAIN_BASE + LINKS)), battle = world_rd64(world_rd64(MOD_MAIN_BASE + BATTLE));
+    char held[96] = "";
+    for (int pair = 0, at = 0; links && pair < 3; pair++) {
+        uint64_t r = links + (uint64_t)pair * LINK;
+        at += snprintf(held + at, sizeof held - (size_t)at, "%s%u/%u/%u", pair ? " " : "", quest_u(r + 0xe4, 1),
+                       quest_u(r + LINK_STEP, 1), quest_u(r + LINK_BODY, 4));
+    }
+    float timer = 0.0f;
+    if (battle) plat_mem_read(battle + 0x4a0, &timer, sizeof timer);
+    rt_log("mp: event gimmick %s: its manager holds the request (%s, asked of the event system %u) and starts nothing: "
+           "manager free %d, world free %d, no battle, chain or interlink %d (interlinks on/step/body %s, battle timer %.2f)",
+           event, name, asked, ready, world, field, held, timer);
+}
+
+// A party game starts the event gimmick that waits on standby when its leader stands at the gimmick's spot. Only a
+// gimmick without an access point and without a trigger area of its own: the game starts the others itself, at the
+// player's A and in their area. A request that starts nothing is looked into once (gimmick_stuck).
+static void gimmick_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me, int field, uint64_t now_ns) {
+    WorldEventPlayer players[WORLD_EVENT_PLAYERS];
+    int count = mp_me_in(&v->party) >= 0 ? world_event_players(g, players, WORLD_EVENT_PLAYERS) : 0, waiting = -1;
+    for (int k = 0; k < count; k++) {
+        if (!players[k].standby) waiting = -2;   // another event loads or plays: the field is not free
+        else if (waiting == -1 && players[k].kind == 3) waiting = k;
+    }
+    if (waiting < 0) {
+        if (waiting == -1) memset(&story.gimmick, 0, sizeof story.gimmick);
+        return;
+    }
+    const char *event = players[waiting].name;
+    GimmickFound f;
+    if (strcmp(story.gimmick.event, event)) {
+        memset(&story.gimmick, 0, sizeof story.gimmick);
+        snprintf(story.gimmick.event, sizeof story.gimmick.event, "%s", event);
+        story.gimmick.named = (uint8_t)gimmick_find(c, g, event, &f);
+        story.gimmick.row = f.gimmick ? f.row : 0;
+        story.gimmick.looked = now_ns;
+    }
+    if (!story.gimmick.named || !field) return;
+    if (!story.gimmick.row || !gimmick_load(c, g, story.gimmick.row, &f)) {
+        // Not loaded when it went on standby, or unloaded since: looked for again once a second.
+        if (mp_elapsed_ns(now_ns, story.gimmick.looked) < SEC_NS) return;
+        story.gimmick.looked = now_ns;
+        gimmick_find(c, g, event, &f);
+        story.gimmick.row = f.gimmick ? f.row : 0;
+    }
+    if (!f.gimmick || f.target == 1 || (f.shape >= 2 && f.shape <= 4)) return;
+    uint64_t requests = gimmick_requests(f.gimmick);
+    int joined = story.join_active && *story.with;
+    int due = mp_gimmick_due(f.spot, me->pos, joined, &story.gimmick.since, now_ns);
+    if (story.gimmick.asked) {
+        if (!story.gimmick.since) story.gimmick.asked = 0;   // the leader left the spot: coming back asks again
+        else if (!(story.gimmick.said & GIMMICK_SAID_STUCK) && requests && mp_elapsed_ns(now_ns, story.gimmick.asked) >= GIMMICK_STUCK_NS) {
+            story.gimmick.said |= GIMMICK_SAID_STUCK;
+            gimmick_stuck(c, event, requests);
+        }
+        return;
+    }
+    if (!due) return;
+    if (!f.waits) {
+        if (!(story.gimmick.said & GIMMICK_SAID_REFUSED))
+            rt_log("mp: event gimmick %s: the leader stands at its spot and its condition does not hold in this game; it is not started", event);
+        story.gimmick.said |= GIMMICK_SAID_REFUSED;
+        story.gimmick.asked = now_ns;
+        return;
+    }
+    if (requests && (quest_u(requests + 0xab0, 1) || quest_u(requests + 0xac0, 1))) {
+        // The game asked already (its own start, or another gimmick's). Should that request start nothing while the
+        // leader stays, why is said once, as for this game's own request.
+        if (!(story.gimmick.said & GIMMICK_SAID_BUSY))
+            rt_log("mp: event gimmick %s: the leader stands at its spot and the gimmick event manager holds a request "
+                   "already; this game waits for it", event);
+        story.gimmick.said |= GIMMICK_SAID_BUSY;
+        if (!(story.gimmick.said & GIMMICK_SAID_STUCK) && mp_elapsed_ns(now_ns, story.gimmick.since) >= GIMMICK_STUCK_NS) {
+            story.gimmick.said |= GIMMICK_SAID_STUCK;
+            gimmick_stuck(c, event, requests);
+        }
+        return;
+    }
+    story.gimmick.asked = now_ns;
+    rt_call(c, MOD_MAIN_BASE + FN_GIMMICK_EVENT, 1, f.gimmick);
+    float dx = me->pos[0] - f.spot[0], dz = me->pos[2] - f.spot[2];
+    if (joined)
+        rt_log("mp: event gimmick %s started by %s: this game was brought to its spot and its own gimmick starts it there", event, story.with);
+    else if (!(story.gimmick.said & GIMMICK_SAID_STARTED))
+        rt_log("mp: event gimmick %s started by %s: the leader stood %.1f m from its spot (%.1f, %.1f, %.1f) for %.1f s and "
+               "this game asks the gimmick to start it; party members near join it", event, mp_client_name(),
+               sqrtf(dx * dx + dz * dz), f.spot[0], f.spot[1], f.spot[2], MP_GIMMICK_DWELL_MS / 1000.0);
+    story.gimmick.said |= GIMMICK_SAID_STARTED;
 }
 
 void mp_story_cancel_join(void) {
@@ -910,18 +1118,25 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             story.seen[idx].event = 0;
             story.seen[idx].level = 0;
         }
-        // A member's talk moves and holds nobody: whoever wants it uses the Talk prompt of their own game. Only a
-        // scene of the story is joined, and only one this game still has ahead of it (quest_event_ahead).
+        // The party rule (mp.h, MpFieldEvent) decides by the kind of the member's event. A talk moves and holds
+        // nobody: whoever wants it uses the Talk prompt of their own game. A scene is joined from the same story point,
+        // a quest step or a gimmick event only while this game still has it ahead.
         int peer_talk = p->event_id ? story_talk(event, p->event_id) : 0;
         int starts = can_join && !*story.with && mate && !p->event_follower && p->event_id && p->event_id != story.last_id &&
-                     !peer_talk && (idx < 0 || story.seen[idx].event != p->event_id);
-        if (starts && p->story != story.point) {
-            rt_log("mp: %s plays the story event %s from point %u of the story; this game is at %u and does not",
-                   name, event, p->story, story.point);
-        } else if (starts && !quest_event_ahead(g, event)) {
+                     (idx < 0 || story.seen[idx].event != p->event_id);
+        MpFieldEvent kind = {0};
+        if (starts) kind = field_event(c, g, event, p->event_id, p->story == story.point);
+        int rule = starts ? mp_field_event(&kind) : MP_EV_OWN;
+        if (rule == MP_EV_STAY_POINT) {
+            rt_log("mp: %s plays the %s %s from point %u of the story; this game is at %u and does not", name,
+                   kind.kind == MP_EV_GIMMICK ? "event gimmick" : "story event", event, p->story, story.point);
+        } else if (rule == MP_EV_STAY_DONE && kind.kind == MP_EV_GIMMICK) {
+            rt_log("mp: event gimmick %s started by %s: this game's gimmick for it does not wait for it (this game played it "
+                   "before), so this player stays where they are", event, name);
+        } else if (rule == MP_EV_STAY_DONE) {
             rt_log("mp: %s plays the story event %s, which a quest step starts; this game's quest does not lead to that step now "
                    "(it finished the step before, or is not near it yet), so this player stays where they are", name, event);
-        } else if (starts) {
+        } else if (rule == MP_EV_JOIN) {
             story.join_map = me->map;
             story.join_body = mp_body_of(g, my_slot);
             if (!story.join_body) continue;
@@ -932,12 +1147,17 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             story.join_active = story.join_restore = 1;
             story.join_asked = 0;
             story.join_event = p->event_id;
+            story.join_kind = kind.kind;
             mp_entity_place(c, g, story.join_body, p->pos, p->yaw, 1, 1);
             story.replay_buttons = 0;
             story.with_joined = 0;
             snprintf(story.with, sizeof story.with, "%s", name);
-            rt_log("mp: %s plays the story event %s from this point of the story; you are moved there, where this game's story starts it",
-                   name, event);
+            if (kind.kind == MP_EV_GIMMICK)
+                rt_log("mp: event gimmick %s started by %s: this game's gimmick still waits for it; you are moved to %s, "
+                       "where this game's gimmick starts it", event, name, name);
+            else
+                rt_log("mp: %s plays the story event %s from this point of the story; you are moved there, where this game's story starts it",
+                       name, event);
         }
         // A member this game was level with went on without it: their scene was over before this game could join (a
         // skip takes a second), or this game was busy. The game's quest code finishes this game's step and the game
@@ -982,11 +1202,14 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             } else if (!playing && story.join_active && *event && can_join && mp_body_of(g, my_slot) == story.join_body) {
                 // Keep the native Talk prompt available. A blind interact can open an unrelated camp or container.
                 if (held || (story.join_at != now_ns && mp_dist2(me->pos, story.join_pos) > 0.25f)) story.join_restore = 0;
-                with_here = mp_elapsed_ns(now_ns, story.join_at) < JOIN_TIMEOUT_NS;
+                // A gimmick this game asked to start loads its event first: the wait runs from that request.
+                with_here = mp_elapsed_ns(now_ns, story.join_at) < JOIN_TIMEOUT_NS ||
+                            (story.gimmick.asked && mp_elapsed_ns(now_ns, story.gimmick.asked) < JOIN_TIMEOUT_NS);
                 // The scene belongs to a step of the main story, and this game starts it only when its own copy of the
                 // step is finished: it was brought here, so it never walked into its own area or ended its own fight.
-                // The game's quest code finishes the step, and then starts the scene itself.
-                if (!story.join_asked && mp_elapsed_ns(now_ns, story.join_at) >= JOIN_ASK_NS) {
+                // The game's quest code finishes the step, and then starts the scene itself. A gimmick event is
+                // started by this game's gimmick instead (gimmick_share).
+                if (!story.join_asked && story.join_kind != MP_EV_GIMMICK && mp_elapsed_ns(now_ns, story.join_at) >= JOIN_ASK_NS) {
                     story.join_asked = 1;
                     quest_step_complete(c, g, event);
                 }
@@ -1060,6 +1283,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
     }
     me->presses = story.presses;
     memcpy(me->press_ring, story.ring, sizeof story.ring);
+    gimmick_share(c, g, v, me, field, now_ns);
     if (!play || !events || playing) return;
     rt_call(c, MOD_MAIN_BASE + FN_ASK_NEW, 1, (uint64_t)(uintptr_t)story.ask);
     rt_call(c, MOD_MAIN_BASE + FN_ASK_NAME, 2, (uint64_t)(uintptr_t)story.ask, (uint64_t)(uintptr_t)play);

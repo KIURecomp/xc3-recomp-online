@@ -142,10 +142,9 @@ own money.
   every game; where his holder already wears the accessory, choosing it counts as the lesson's equip. A menu
   lesson step that takes twelve presses of A over 30 seconds without moving is ended for a party member, so the
   menu opens again. When your menu closes, the game takes up the party's story where a member went on without you.
-- Nearby players at the same story point can join a scene. An NPC conversation is each player's own: use the
-  local Talk prompt. A member's talk or shop visit moves nobody, and your own takes only your input. A scene that
-  a quest step starts is joined only by a game whose quest still leads to that step: a member who finished the
-  step in an earlier session stays where they are.
+- Nearby players at the same story point can join an event a member plays in the field. One rule decides which
+  events are joined and how; see [Events in the field](#events-in-the-field). An NPC conversation is each player's
+  own: use the local Talk prompt. A member's talk or shop visit moves nobody, and your own takes only your input.
   In a joined scene the starter's dialogue choices and skip input are shared. When the starter skips and is out of the scene while
   a member's game still plays it (that game started it later), the member's game presses the skip button itself,
   as repeated presses: the game does not take a button held since the scene's first frames for a press. If the
@@ -159,6 +158,46 @@ own money.
   leader to another map, **Follow** offers travel to a landmark on that map once you have visited it.
 - Nearby party members share the leader's clock and weather. Opening a menu out of combat pauses your own game
   and keeps you out of new encounters until you resume.
+
+### Events in the field
+
+The party treats every event a member's game plays in the field by one rule (`mp_field_event` in
+`runtime/mp_party.c`). The rule looks only at the event's kind, which comes from the game's own data, never from the
+event's name:
+
+| Kind | Told by | Started by | Another party game at the member's story point |
+|---|---|---|---|
+| Talk | the talk list (`tlk`, `ask`), or a quest-list name ending in `t` | each player, with the Talk prompt | does nothing: the talk, its shop and its choices belong to its player |
+| Quest step | a QST_Purpose names it as its CallEventA | the game's quest | joins while its own quest leads to that step, else stays |
+| Gimmick event | a GMK_Event row names it (cooperation spots and others) | any member at the gimmick's spot | joins while its own gimmick still waits for the event, else stays |
+| Scene | any other story event | the game's story | joins |
+
+A game at another story point never joins. To join, the game moves its leader to where the member started the
+event and plays its own copy of the event there, with the starter's presses and skip. For a quest step, the game's
+quest code first finishes the step. For a gimmick event, the game's own gimmick starts the event. For any other
+scene, the story's own trigger starts it. Each game's event writes that game's flags, gimmick states, moved map parts
+and party places, so nothing is copied from one game to another: the game changes them only as the event's commands
+say. A member who played an event in an earlier session has a gimmick that no longer waits, or a quest past the
+step, and stays where they are. A member who arrives later finds their own gimmick still waiting and plays the event
+when they reach its spot. Players outside the party are never moved, and their gimmicks start as in the
+single-player game.
+
+Event gimmicks on a point. Every `gev_gmk_coop_*` gimmick stands on a place of shape 1, a point, and the game builds
+no trigger area for it. In run cont36 (story 1073, `gev_gmk_coop_ma01a_0170`, the boulders), the event went on
+standby on every party game, and none of them started it while their players stood within 1.4 m of the spot for
+twelve minutes. The solo player's game started it two seconds after she reached the spot. A party game therefore
+starts such a gimmick itself when its leader stands within 4 m of the spot for one second (0.2 s when the game moved
+the leader there for a member). It uses the gimmick's own start, which checks the gimmick's condition and makes its
+access report. If the gimmick's manager still holds the request six seconds later, the log names the check that
+refuses it.
+
+Cases that keep their own handling:
+
+- A gimmick with an access point (GMK_Event Target 1, started with A) or with its own trigger area: the game starts
+  it for the player who presses or enters. The rule above only joins the other members to it.
+- A gimmick that plays no event (a door, a ladder, a chest, a collection point): it stays each game's own. Its items
+  are shared like any pickup.
+- Event Theater replays stay local, and a battle that a scene starts follows the battle rules above.
 
 See the [controls guide](controls.md#mmo-controls) for mouse, keyboard and gamepad bindings.
 

@@ -138,6 +138,15 @@
 #define FN_ASK_NAME      0x3a57a8ull    // set event request name (ask, name)
 #define FN_ASK           0x3a47d0ull    // submit event request (events, ask)
 #define FN_STORY         0x3037a8ull    // current scenario_flag (world)
+#define SYS_GIMMICKS     0x1b51810ull   // GOT slot int -> GimmickManager (main+0xe8a3a8; its gimmick event manager at +0x688)
+#define TAB_GMK_EVENT    0x10           // GMK_Event: +0 gimmick id, +6 Condition, +8 Target, +0xa EventID (main+0x49e0c0)
+#define GMK_EVENT_VTABLE 0x1b52060ull   // GOT slot: the event gimmick class's vtable; an object points 16 bytes in
+#define FN_GIMMICK_FIND  0x4baa24ull    // gimmick by its id (manager, id), as rematched graves are found
+#define FN_GIMMICK_COND  0x4da1f4ull    // a gimmick's condition holder (gimmick + 0x30) holds now
+#define FN_GIMMICK_EVENT 0x49e488ull    // an event gimmick starts its event: condition, access report, request to its manager
+#define FN_GIMMICK_READY 0x4ae114ull    // the gimmick event manager may start a request: no other event, lesson or lock
+#define FN_EVENT_FREE    0xd6896cull    // the world takes a field event now (world): no menu, lock or held state
+#define FN_FIELD_FREE    0x1a08d8ull    // no battle, chain attack or interlink holds the field ()
 #define FN_WEATHER       0x4510a4ull    // transition weather (weather_sys, &row)
 #define FN_TARGET_SET    0xe8a5e8ull    // switch active combat target (world, target_handle)
 #define FN_BATTLE_ENTRY  0xe68728ull    // request battle on the actor's native side (world, handle, on)
