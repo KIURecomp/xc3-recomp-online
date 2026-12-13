@@ -147,6 +147,8 @@
 #define FN_GIMMICK_READY 0x4ae114ull    // the gimmick event manager may start a request: no other event, lesson or lock
 #define FN_EVENT_FREE    0xd6896cull    // the world takes a field event now (world): no menu, lock or held state
 #define FN_FIELD_FREE    0x1a08d8ull    // no battle, chain attack or interlink holds the field ()
+#define FN_GIMMICK_HELD  0x4adc28ull    // the gimmick of the request the gimmick event manager holds, 0 for none (manager)
+#define FN_STATE_HOLD    0x44d650ull    // sets or ends a hold on a world state bit (hold object, on): manager +0xac8
 #define FN_WEATHER       0x4510a4ull    // transition weather (weather_sys, &row)
 #define FN_TARGET_SET    0xe8a5e8ull    // switch active combat target (world, target_handle)
 #define FN_BATTLE_ENTRY  0xe68728ull    // request battle on the actor's native side (world, handle, on)
@@ -351,6 +353,9 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me);
 void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *ally, int n, const MpPose *me);
 void mp_foes_hud_tick(Cpu *c, uint64_t g, const uint8_t *state);
 int mp_buff_icon(uint64_t data, unsigned row);
+// The story point a story or field scene sets when it ends (evt.bdat, EVT_listEv and EVT_listFev ScenarioFlag), found
+// by the event's file name ("ev02078100", a folder and an extension allowed); 0 when no list has it.
+uint32_t mp_event_story_set(uint64_t g, const char *event);
 
 // ---- story / builds / items / tutorials subsystem (mp_sync.c)
 void mp_sync_reset(Cpu *c, uint64_t g);

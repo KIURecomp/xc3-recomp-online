@@ -546,6 +546,17 @@ int mp_gimmick_due(const float spot[3], const float leader[3], int joined, uint6
     return now_ns >= *since_ns && now_ns - *since_ns >= wait;
 }
 
+int mp_access_gate(int held, int free, int pressed, uint64_t *since_ns, uint64_t now_ns) {
+    if (!held || !free) {
+        // A request held through a battle or an event that plays is the game's normal wait: the count starts again.
+        *since_ns = 0;
+        return held ? MP_ACCESS_HELD : MP_ACCESS_OPEN;
+    }
+    if (!*since_ns) *since_ns = now_ns ? now_ns : 1;
+    int stale = now_ns >= *since_ns && now_ns - *since_ns >= MP_ACCESS_STALE_MS * 1000000ull;
+    return stale && pressed ? MP_ACCESS_RELEASE : MP_ACCESS_HELD;
+}
+
 // ---- who shows a party character that another member plays (mp.h, MpShow)
 
 int mp_show_near(int was_near, float dist2) {
@@ -609,6 +620,8 @@ int mp_pose_watches(const MpPose *pose, int slot) {
 }
 
 int mp_show_waits(int scene, uint64_t waited_ms) { return !scene || waited_ms < MP_SHOW_SCENE_MS; }
+
+int mp_mate_health_given(uint32_t my_map, const MpPose *pose) { return pose->map == my_map && !pose->event[0]; }
 
 // ---- why a party member's character is drawn translucent (mp.h)
 
@@ -693,6 +706,59 @@ const char *mp_claim(MpClaims *claims, uint32_t body, const char *who) {
     return NULL;
 }
 
+// ---- which of a spawn point's enemies an enemy is (mp.h)
+
+static int foe_group(const MpFoeKey *a, const MpFoeKey *b) {   // same type, homes MP_FOE_HOME_M apart at most (mp_apart)
+    float d = 0.0f;
+    for (int k = 0; k < 3; k++) d += a->home[k] > b->home[k] ? a->home[k] - b->home[k] : b->home[k] - a->home[k];
+    return a->type == b->type && d < MP_FOE_HOME_M;
+}
+
+void mp_foe_ordinals(const MpFoeKey *foes, const int *kept, int n, uint8_t *out) {
+    uint8_t given[256] = {0};   // the caller's lists hold at most ENEMY_MAX (128) enemies
+    if (n > 256) n = 256;
+    // First the enemies that keep their ordinal. Two that claim one ordinal in one group (the game reused a handle)
+    // cannot both keep it: the first in the list does, the second is numbered as a new one.
+    for (int i = 0; i < n; i++) {
+        if (kept[i] < 0 || kept[i] > 255) continue;
+        int taken = 0;
+        for (int j = 0; j < i && !taken; j++) taken = given[j] && out[j] == kept[i] && foe_group(&foes[i], &foes[j]);
+        if (taken) continue;
+        out[i] = (uint8_t)kept[i];
+        given[i] = 1;
+    }
+    for (int i = 0; i < n; i++) {
+        if (given[i]) continue;
+        uint8_t nth = 0;
+        for (int again = 1; again && nth < 255;) {
+            again = 0;
+            for (int j = 0; j < n; j++)
+                if (j != i && given[j] && out[j] == nth && foe_group(&foes[i], &foes[j])) {
+                    nth++;
+                    again = 1;
+                    break;
+                }
+        }
+        out[i] = nth;
+        given[i] = 1;
+    }
+}
+
+// ---- which game runs an enemy (mp.h)
+
+int mp_foe_runner_cmp(const char *a, int a_plays, const char *b, int b_plays) {
+    if (!a_plays != !b_plays) return a_plays ? -1 : 1;
+    return mp_name_cmp(a, b);
+}
+
+int mp_foe_runs_here(const char *me, int me_plays, int ran, const char *runner, int runner_plays) {
+    if (!runner) return 1;
+    if (mp_foe_runner_cmp(me, me_plays, runner, runner_plays) >= 0) return 0;
+    // Ranked first: keep running an enemy this game ran, take one over from a watcher's game, and follow the game that
+    // had it first otherwise (its HP holds what everyone dealt so far).
+    return ran || (me_plays && !runner_plays);
+}
+
 // ---- character builds while a party forms (mp.h)
 
 int mp_build_gate(MpBuildGate *gate, const MpParty *p, int me, int slot, uint64_t now_ns) {
@@ -726,6 +792,25 @@ int mp_build_arts(const uint8_t *rec, uint16_t arts[MP_BUILD_ARTS]) {
         if (id && id != 0xffff) arts[n++] = id;
     }
     return n;
+}
+
+unsigned mp_build_edits(const uint8_t *put, const uint8_t *now) {
+    unsigned edits = 0;
+    uint16_t a[MP_BUILD_ARTS] = {0}, b[MP_BUILD_ARTS] = {0};
+    int an = mp_build_arts(put, a), bn = mp_build_arts(now, b);
+    if (put[8] != now[8]) edits |= MP_EDIT_CLASS;
+    if (an != bn || memcmp(a, b, sizeof a)) edits |= MP_EDIT_ARTS;
+    if (memcmp(put + 0x30f0, now + 0x30f0, 0x0e)) edits |= MP_EDIT_OUTFIT;
+    // The Arts of the class in use, as mp_build_arts reads them: +0x28 to +0x44 from (class - 1) * 0xc0.
+    int cls = now[8];
+    size_t arts_at = cls >= 1 && cls <= 64 ? (size_t)(cls - 1) * 0xc0 + 0x28 : 0;
+    for (size_t o = 0x10; o < 0x3010 && !(edits & MP_EDIT_CLASSES); o++) {
+        size_t in_entry = (o - 0x10) % 0xc0;
+        if (in_entry >= 0x88 && in_entry < 0x98) continue;
+        if (arts_at && o >= arts_at && o < arts_at + 0x1c) continue;
+        if (put[o] != now[o]) edits |= MP_EDIT_CLASSES;
+    }
+    return edits;
 }
 
 int mp_palette_check(const uint16_t *arts, int n, const uint16_t live[MP_PALETTE_SLOTS]) {

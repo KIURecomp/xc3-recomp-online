@@ -75,7 +75,8 @@ typedef struct {
     int8_t form;
 } RemoteAction;
 typedef struct { char name[MP_NAME]; uint32_t baseline, foes[MP_FOES]; } ActionSource;
-typedef struct { uint32_t handle; MpSmooth sm; MpAnimation animation; uint64_t idle_actor; uint8_t seen; char owner[MP_NAME]; } FoeSmooth;
+// join_said: the enemy's joining of this game's battle was logged (mp_foes_show).
+typedef struct { uint32_t handle; MpSmooth sm; MpAnimation animation; uint64_t idle_actor; uint8_t seen, join_said; char owner[MP_NAME]; } FoeSmooth;
 typedef struct { MpGrant g; uint64_t at_ns; } OutGrant;
 typedef struct { uint8_t n, valid; MpEffect st[MP_STATUS_MAX]; } MateSnap;
 typedef struct {
@@ -118,6 +119,8 @@ typedef struct {
     uint64_t drawn_ns[MP_CHARS];       // when mirror_drawn last set it
     MpHpHold hp_hold[MP_CHARS];        // the HP floor of each character whose health a member's pose gives (mp_mate_vitals_set)
     uint32_t hp_held[MP_CHARS];        // and the party handle it was written to
+    uint64_t far_ns[MP_CHARS];         // when an out-of-range member's pose last gave the character's health (mates_far_health)
+    uint8_t far_down[MP_CHARS];        // and whether that health was 0
     // The proof that the holder's health is written every frame: per character and battle, the frames written and
     // those in which this game's battle copy was below / above the holder's HP or had another maximum just before.
     struct { uint32_t frames, low, high, max, gap; uint8_t said, fights; } hp_seen[MP_CHARS];
@@ -1962,6 +1965,42 @@ static void fade_audit(Cpu *c, uint64_t g, const MpView *v, int me_idx, uint8_t 
     }
 }
 
+// The health of the characters a member holds whose pose is out of range (farther than MP_SHOW_LEAVE_M on this map).
+// mp_mates_show used to skip such a pose: the hold on each character ended and the body went back to this game's AI
+// with whatever HP this game had. In run cont38, Ann's Noah fell on her game 156 m from Bea, and Bea's game had Noah
+// fighting next to Bea at 886 of 886 HP while Bea's bot walked off to revive the Noah of Ann's pose. The holder's
+// health is now written as for a near member (HP, maximum and the HP floor, mp_mate_vitals_set), so the character is
+// down here while it is down on the holder's game. Only the body stays this game's: its AI moves it, and nothing of the
+// pose places or fades it. A revive needs the holder's game: mp_heals_take takes a member's revive only in range.
+static void mates_far_health(Cpu *c, uint64_t g, const MpView *v, const MpPose *me, const MpPose *p, const char *peer_name,
+                             int holder, int spectating, int my_slot, int fights, uint8_t vitals[MP_CHARS]) {
+    uint64_t now_ns = plat_now_ns();
+    float far = sqrtf(mp_dist2(me->pos, p->pos));
+    for (int j = 0; j < p->mates_n; j++) {
+        const MpMate *m = &p->mates[j];
+        if (m->slot >= MP_CHARS || v->party.owner[m->slot] != holder || (!spectating && m->slot == my_slot)) continue;
+        uint32_t h = mp_member_of(g, m->slot);
+        if (!h) continue;
+        if (combat.hp_held[m->slot] && combat.hp_held[m->slot] != h) mp_mate_vitals_release(c, g, combat.hp_held[m->slot], &combat.hp_hold[m->slot]);
+        MpVitalsWas was;
+        mp_mate_vitals_set(c, g, h, m->hp, m->max_hp, &combat.hp_hold[m->slot], &was);
+        vitals_seen(v->party.mode, m->slot, peer_name, m, &was, fights);
+        combat.hp_held[m->slot] = h;
+        vitals[m->slot] = 1;
+        const char *who = mp_char_name(v->party.mode, m->slot);
+        int fresh = !combat.far_ns[m->slot] || mp_elapsed_ns(now_ns, combat.far_ns[m->slot]) >= SEC_NS;
+        if (fresh)
+            rt_log("mp: %s's member %s is %.0f m away, out of range: this game's AI moves the character, with %u of %u HP as on "
+                   "%s's game (this game had %u)", who, peer_name, far, m->hp, m->max_hp, peer_name, was.hp);
+        else if (!m->hp && !combat.far_down[m->slot])
+            rt_log("mp: %s fell on the game of %s, %.0f m away: down here too", who, peer_name, far);
+        else if (m->hp && combat.far_down[m->slot])
+            rt_log("mp: %s stands again on the game of %s (%u of %u HP), %.0f m away: here too", who, peer_name, m->hp, m->max_hp, far);
+        combat.far_ns[m->slot] = now_ns | 1;
+        combat.far_down[m->slot] = m->hp == 0;
+    }
+}
+
 void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
     uint8_t now[MP_CHARS] = {0}, skip = 0;
     uint8_t fighting_mates = 0, mates_up = 0;
@@ -1981,7 +2020,14 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
         const MpPose *p = &v->peers[k].pose;
         const char *peer_name = v->peers[k].name;
         int holder = mp_party_find(&v->party, peer_name);
-        if (holder < 0 || p->map != me->map || !mp_in_range(me->pos, p->pos)) continue;
+        if (holder < 0 || p->map != me->map) continue;
+        if (!mp_in_range(me->pos, p->pos)) {
+            // Out of range the member's pose moves nothing here, and this game's AI walks the characters they hold with
+            // this party. Their health stays the holder's (mp_mate_health_given): a character down on its holder's
+            // game is down here too, not a fighter at full HP that this game's healers go to revive.
+            if (mp_mate_health_given(me->map, p)) mates_far_health(c, g, v, me, p, peer_name, holder, spectating, my_slot, fights, vitals);
+            continue;
+        }
         int8_t matches[MP_FOES];
         // `joint`: both games are in the same battle, so the member's game decides what their characters do in it.
         // In a battle only one of the two is in, the member's characters are still shown at the member's place
@@ -3903,15 +3949,18 @@ static int foe_action_read(Cpu *c, uint64_t actor, uint8_t *action, uint8_t *rea
     return status && plat_mem_read(react_block(c, status), combo, 1) && got_action && got_reaction;
 }
 
-static void join_foe(Cpu *c, uint64_t g, uint32_t handle, const MpFoe *foe) {
+// Asks the game to put the enemy into this game's battle against the character it targets on the member's game.
+// 1 when asked.
+static int join_foe(Cpu *c, uint64_t g, uint32_t handle, const MpFoe *foe) {
     uint64_t side = mp_side_of(c, g, handle);
     uint8_t flags = 0;
-    if (!side || !plat_mem_read(side + 0x18, &flags, 1) || (flags & 8) || !mp_hp_get(c, g, handle)) return;
+    if (!side || !plat_mem_read(side + 0x18, &flags, 1) || (flags & 8) || !mp_hp_get(c, g, handle)) return 0;
     uint32_t target = foe->aggro_target < MP_CHARS ? mp_body_of(g, foe->aggro_target) : mp_leader_handle(g);
-    if (!target || !mp_hp_get(c, g, target)) return;
+    if (!target || !mp_hp_get(c, g, target)) return 0;
     // BattleActor reads the side's target at main+0x1b41b8 before consuming its native battle request.
     memcpy((void *)(uintptr_t)(side + 0x10), &target, sizeof target);
     rt_call(c, MOD_MAIN_BASE + FN_BATTLE_ENTRY, 3, g + 0x208, (uint64_t)handle, (uint64_t)1);
+    return 1;
 }
 
 static void apply_foe_motion(Cpu *c, uint64_t g, const MpPeer *peer, const MpPose *me, uint64_t now_ns) {
@@ -3944,19 +3993,25 @@ void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *al
     for (int i = 0; i < combat.spawned_n; i++) combat.spawned[i].seen = 0;
     for (int i = 0; i < MP_FOES * 2; i++) combat.foe_sm[i].seen = 0;
     __atomic_store_n(&combat.watch_n, 0, __ATOMIC_RELEASE);
-    // Two passes: party allies first, then non-allies (skipping any enemy already in me->foes).
-    for (int pass = 0; pass < 2; pass++) {
+    // Three passes. First the enemies a party member's game runs. Then the other enemies of a member's battle, which
+    // that game follows another game for: the game that runs them may be no fight source here (a member who only
+    // watches, mp_game.c peers_update), and every enemy of the battle joins the battles of the members within
+    // JOIN_FIGHT_RANGE, also one that linked in or aggroed late (run cont39: two t612 of Ann's battle, run by Dee's
+    // game, never reached Bea's and Cal's). Those are offered only while not in this game's battle, so that two games
+    // that follow one enemy do not move it after each other. Last the enemies of non-members, watched only. An enemy an
+    // earlier pass placed is not placed again.
+    for (int pass = 0; pass < 3; pass++) {
         for (int i = 0; i < n; i++) {
             int is_ally = ally[i] != 0;
-            if ((pass == 0) != is_ally) continue;
+            if ((pass < 2) != is_ally) continue;
             int8_t matches[MP_FOES];
             int shared = match_foes(me, &fights[i]->pose, matches);
             for (int j = 0; j < fights[i]->pose.foes_n && now_n < ENEMY_MAX; j++) {
                 const MpFoe *f = &fights[i]->pose.foes[j];
-                if (!f->runs || !f->hp) continue;
+                if (!f->hp || (pass == 1 ? f->runs : !f->runs)) continue;
                 int local = 0;
                 while (local < me->foes_n && matches[local] != j) local++;
-                if (local < me->foes_n && (!is_ally || me->foes[local].runs)) continue;
+                if (local < me->foes_n && (!is_ally || me->foes[local].runs || pass == 1)) continue;
                 int best = -1;
                 for (int k = 0; k < count && best < 0; k++) {
                     if (local < me->foes_n) {
@@ -4067,8 +4122,13 @@ void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *al
                     mute_enemy_ai(c, g, &matched, !engage);
                     if (engage && local == me->foes_n && !(me->flags & MP_POSE_PAUSED) && !world_event() &&
                         (fights[i]->pose.flags & (MP_POSE_BATTLE | MP_POSE_PAUSED)) == MP_POSE_BATTLE &&
-                        !fights[i]->pose.event[0] && mp_elapsed_ns(now_ns, fights[i]->ns) < SEC_NS) {
-                        join_foe(c, g, matched.handle, f);
+                        !fights[i]->pose.event[0] && mp_elapsed_ns(now_ns, fights[i]->ns) < SEC_NS &&
+                        join_foe(c, g, matched.handle, f) && fsm && !fsm->join_said) {
+                        fsm->join_said = 1;
+                        rt_log("mp: enemy %u/%u of %s's battle (%s), %.0f m from this player: it joins this game's battle",
+                               f->type, f->nth, fights[i]->name,
+                               f->runs ? "their game runs it" : "their game follows another game for it",
+                               sqrtf(mp_dist2(me->pos, f->pos)));
                     }
                 }
                 // Mirror idle/walk/turn animation continuously when enemy is not mid-attack or in any reaction.
@@ -4371,10 +4431,14 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
     }
     for (int i = 0; i < combat.taken_n; i++) combat.taken[i].seen = 0;
 
-    int8_t matches[MP_SEEN][MP_FOES], members[MP_SEEN];
+    int8_t matches[MP_SEEN][MP_FOES], members[MP_SEEN], plays[MP_SEEN];
+    // Whether a game's member plays a character or only watches decides which game runs an enemy (mp_foe_runs_here).
+    int mine = mp_party_find(&v->party, name);
+    int me_plays = mine < 0 || mp_party_pick(&v->party, mine, 0) >= 0;
     for (int k = 0; k < v->peers_n; k++) {
         const MpPeer *peer = &v->peers[k];
         members[k] = (int8_t)mp_party_find(&v->party, peer->name);
+        plays[k] = (int8_t)(members[k] < 0 || mp_party_pick(&v->party, members[k], 0) >= 0);
         if (peer->pose.map != me->map || peer->pose.event[0] || (peer->pose.flags & MP_POSE_PAUSED) || !mp_in_range(me->pos, peer->pose.pos)) members[k] = -1;
         if (members[k] >= 0) {
             match_foes(me, &peer->pose, matches[k]);
@@ -4413,7 +4477,7 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
             if (members[k] < 0 || matches[k][i] < 0) continue;
             const MpFoe *t = &v->peers[k].pose.foes[(int)matches[k][i]];
             if (t->runs) {
-                if (!runs || mp_name_cmp(v->peers[k].name, runs_name) < 0) {
+                if (!runs || mp_foe_runner_cmp(v->peers[k].name, plays[k], runs_name, plays[runs_peer]) < 0) {
                     runs = t;
                     runs_name = v->peers[k].name;
                     runs_peer = k;
@@ -4430,8 +4494,11 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
             }
         }
 
-        int first = !runs_name || mp_name_cmp(name, runs_name) < 0;
-        int follow_now = runs && !(x.ran && first);
+        int runner_plays = runs ? plays[runs_peer] : 1;
+        int follow_now = !mp_foe_runs_here(name, me_plays, x.ran, runs_name, runner_plays);
+        if (runs && !follow_now && !x.ran && !runner_plays)
+            rt_log("mp: enemy %u/%u: %s's game ran it, and %s only watches; this game's member plays, so this game runs it "
+                   "from now on and the battles of the members near see it", x.type, x.nth, runs_name, runs_name);
         if (!follow_now) {
             // Owner: accumulate verified peer dealt/shield_dealt/dispel/wake deltas.
             for (int p = 0; p < peer_n; p++) {

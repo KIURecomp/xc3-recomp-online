@@ -392,6 +392,16 @@ int mp_field_event(const MpFieldEvent *e);
 #define MP_GIMMICK_DWELL_MS 1000
 #define MP_GIMMICK_JOINED_MS 200
 int mp_gimmick_due(const float spot[3], const float leader[3], int joined, uint64_t *since_ns, uint64_t now_ns);
+// The access gate of a game in a party. The game hands the player's A at an access point (an ether channel, a
+// collection point, a container, a gimmick started with A) to the gimmick only while its gimmick event manager holds
+// no request of a gimmick that still exists (mp_sync.c, access_gate). A request is held from a gimmick's start until
+// the event it asked for has ended. One held for MP_ACCESS_STALE_MS while the field stays free (`free`: no battle,
+// pause or event that loads or plays) waits for an event that is not coming, such as one a battle dropped while it was
+// loading. If the player presses A then (`pressed`), the request is let go so the access point answers. *since_ns
+// keeps when the free wait began (0: no request held or the field is not free). Returns MP_ACCESS_*.
+enum { MP_ACCESS_OPEN, MP_ACCESS_HELD, MP_ACCESS_RELEASE };
+#define MP_ACCESS_STALE_MS 8000
+int mp_access_gate(int held, int free, int pressed, uint64_t *since_ns, uint64_t now_ns);
 
 // ---- who shows a party character that another member plays (mp_party.c, pure). Each game has the character's body
 // in its own party: its AI moves the body until the member who plays the character is near, then the member's pose
@@ -431,6 +441,11 @@ int mp_pose_watches(const MpPose *pose, int slot);
 // last seen. Without end for a pause, a lesson card or a battle start; MP_SHOW_SCENE_MS for a story scene of theirs.
 enum { MP_SHOW_SCENE_MS = 30000 };
 int mp_show_waits(int scene, uint64_t waited_ms);
+// Whether a member's pose gives this game the health of the characters that member holds: on the same map and out of
+// a story scene of theirs, near or far. Near (mp_show_near), the pose also moves the character. Farther than
+// MP_SHOW_LEAVE_M, this game's AI moves it with this game's party, and its HP and maximum stay the holder's. A
+// character that fell on its holder's game is down here too, and one standing there does not fall here.
+int mp_mate_health_given(uint32_t my_map, const MpPose *pose);
 static inline int mp_show_follows(const MpShow *s) { return s->state == MP_SHOW_PEER_IN || s->state == MP_SHOW_PEER; }
 static inline int mp_show_fading(const MpShow *s) { return s->state != MP_SHOW_AI && s->state != MP_SHOW_PEER; }
 
@@ -472,6 +487,34 @@ typedef struct { int n; uint32_t body[MP_CLAIMS]; char who[MP_CLAIMS][MP_NAME]; 
 // `who` moves `body` this frame: NULL when nobody else does, else the name of the one who already moves it.
 const char *mp_claim(MpClaims *claims, uint32_t body, const char *who);
 
+// ---- which of a spawn point's enemies an enemy is (mp_party.c, pure; mp_game.c, mp_enemies). Games name an enemy by
+// its type, its home (spawn point) and its ordinal ("nth") among the enemies of that type whose homes lie within
+// MP_FOE_HOME_M of its own (summed over the three axes, as mp_apart), as a story battle's pair of one type shares one
+// spawn point. Every game must give one
+// enemy the same ordinal. Counting the enemies listed before it did not do that: once the first of a pair was gone
+// from one game's list, that game called the second one 0 while the others still called it 1. A defeat, a hit or a
+// copy then named the wrong enemy. In run cont38 (story 1076, two t616) the copy of Ann's enemy came back as a new
+// story enemy on Bea's and Cal's games, and they fought it 20 s after Ann's game had won. So an enemy keeps the
+// ordinal it was given while it lives (`kept[i]`, -1 for an enemy seen for the first time now). A new enemy takes the
+// lowest ordinal that no other enemy of its group holds, which in a fresh list is the count of those before it.
+#define MP_FOE_HOME_M 1.0f
+typedef struct { uint32_t type; float home[3]; } MpFoeKey;
+void mp_foe_ordinals(const MpFoeKey *foes, const int *kept, int n, uint8_t *out);
+
+// ---- which game runs an enemy that several games have in battle (mp_party.c, pure; mp_combat.c, mp_fight_together).
+// One game runs the enemy (its HP, its attacks, its defeat) and the others follow it. The game that had the enemy first
+// keeps running it, and a game that gets it later follows, whatever the names. A game whose member plays a character
+// ranks before one whose member only watches (a member the roster gives no character; a game outside the party ranks
+// as one that plays), and then the lower name ranks first. A watcher's game is no fight source for the others (mp_game.c,
+// peers_update), so the enemies it runs never reached their battles: in run cont39 (story 1076) two t612 that joined
+// Ann's battle late were run by Dee's game, which only watched, and Bea's and Cal's games never fought them. So a game
+// whose member plays takes over an enemy a watcher's game runs as soon as it has the enemy in battle.
+// `plays`: 1 when the game's member plays a character. <0: `a` ranks first.
+int mp_foe_runner_cmp(const char *a, int a_plays, const char *b, int b_plays);
+// 1 when this game runs the enemy now, 0 when it follows `runner`'s game (the first-ranked other game that runs it; NULL
+// for none). `ran`: this game ran it last tick.
+int mp_foe_runs_here(const char *me, int me_plays, int ran, const char *runner, int runner_plays);
+
 // ---- character builds while a party forms, and the Arts a build gives (mp_party.c, pure; used by mp_sync.c)
 // While members join and trade, a character can change hands several times within a second. A holder's build is
 // written over this game's record of the character, and a watcher's game hands the character it controls to its
@@ -491,6 +534,15 @@ int mp_watch_settled(uint64_t *since_ns, int none, uint64_t now_ns);
 // 0xffff) to `arts` and returns their number; 0 for a record without a class.
 enum { MP_PALETTE_SLOTS = 16, MP_BUILD_ARTS = 7 };
 int mp_build_arts(const uint8_t *rec, uint16_t arts[MP_BUILD_ARTS]);
+// What this game changed on the record of a character another member holds: `put` is the build last written over the
+// record, `now` the record when a menu or a scene let go of the game. The menus edit such a record like any other (a
+// lesson such as 23, the class change, runs on one game and has its player change classes there); mp_builds_share
+// writes the holder's build over it again and names what it dropped. Bits: the class in use (u8 at +8), the Arts of
+// that class (mp_build_arts), the outfit (14 bytes at +0x30f0), and the rest of the 64 class entries (0xc0 bytes each
+// from +0x10: skills, gems, accessories and the class's progress; the entries' heap cache pointers at +0x88 and +0x90
+// are the game's own and left out).
+enum { MP_EDIT_CLASS = 1, MP_EDIT_ARTS = 2, MP_EDIT_OUTFIT = 4, MP_EDIT_CLASSES = 8 };
+unsigned mp_build_edits(const uint8_t *put, const uint8_t *now);
 // A live palette (the art id of each of its MP_PALETTE_SLOTS slots) against the Arts of the build it was made from.
 enum { MP_PALETTE_OK, MP_PALETTE_EMPTY, MP_PALETTE_DIFFERS };
 int mp_palette_check(const uint16_t *arts, int n, const uint16_t live[MP_PALETTE_SLOTS]);

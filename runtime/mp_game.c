@@ -1042,11 +1042,69 @@ static int is_avatar_handle(uint32_t handle) {
     return 0;
 }
 
+// The ordinal each enemy of the world's list was given (mp.h, mp_foe_ordinals), by handle, so it keeps that ordinal
+// while it lives. mp_enemies runs on the world tick and in the hit hook: the lock keeps the two apart.
+static struct {
+    PlatMutex lock;
+    uint64_t world;
+    int n;
+    uint32_t handle[ENEMY_MAX], type[ENEMY_MAX];
+    uint8_t nth[ENEMY_MAX];
+} foe_nth = {.lock = PLAT_MUTEX_INIT};
+
+// Numbers the `n` enemies of this world's list (mp_foe_ordinals) and remembers them. `complete`: the list holds every
+// enemy of the world, so one missing from it is gone; otherwise the ones not in it are kept as they were.
+static void foe_ordinals(uint64_t g, Enemy *out, int n, int complete) {
+    MpFoeKey keys[ENEMY_MAX];
+    int kept[ENEMY_MAX];
+    uint8_t nth[ENEMY_MAX];
+    if (n > ENEMY_MAX) n = ENEMY_MAX;
+    plat_mutex_lock(&foe_nth.lock);
+    if (foe_nth.world != g) {
+        foe_nth.world = g;
+        foe_nth.n = 0;
+    }
+    for (int i = 0; i < n; i++) {
+        keys[i].type = out[i].type;
+        memcpy(keys[i].home, out[i].home, sizeof keys[i].home);
+        kept[i] = -1;
+        for (int k = 0; k < foe_nth.n; k++)
+            if (foe_nth.handle[k] == out[i].handle && foe_nth.type[k] == out[i].type) {
+                kept[i] = foe_nth.nth[k];
+                break;
+            }
+    }
+    mp_foe_ordinals(keys, kept, n, nth);
+    uint32_t old_handle[ENEMY_MAX], old_type[ENEMY_MAX];
+    uint8_t old_nth[ENEMY_MAX];
+    int old_n = foe_nth.n;
+    memcpy(old_handle, foe_nth.handle, sizeof old_handle);
+    memcpy(old_type, foe_nth.type, sizeof old_type);
+    memcpy(old_nth, foe_nth.nth, sizeof old_nth);
+    foe_nth.n = 0;
+    for (int i = 0; i < n; i++) {
+        out[i].nth = nth[i];
+        foe_nth.handle[foe_nth.n] = out[i].handle;
+        foe_nth.type[foe_nth.n] = out[i].type;
+        foe_nth.nth[foe_nth.n++] = nth[i];
+    }
+    for (int k = 0; !complete && k < old_n && foe_nth.n < ENEMY_MAX; k++) {
+        int listed = 0;
+        for (int i = 0; i < n && !listed; i++) listed = out[i].handle == old_handle[k];
+        if (listed) continue;
+        foe_nth.handle[foe_nth.n] = old_handle[k];
+        foe_nth.type[foe_nth.n] = old_type[k];
+        foe_nth.nth[foe_nth.n++] = old_nth[k];
+    }
+    plat_mutex_unlock(&foe_nth.lock);
+}
+
 int mp_enemies(uint64_t g, Enemy *out, int max) {
     uint64_t mgr = mp_game_system(g, SYS_ENTITIES), head = mgr + 0x98 + ENEMY_KIND * 0x18ull;
     Enemy proxies[MP_FOES];
     int n = 0, proxy_count = 0;
-    for (uint64_t link = mgr ? world_rd64(head) : 0; link && link != head && n < max; link = world_rd64(link)) {
+    uint64_t link = mgr ? world_rd64(head) : 0;
+    for (; link && link != head && n < max; link = world_rd64(link)) {
         uint64_t obj = link - 0x70;
         uint32_t h = 0, faction = 0;
         if (!plat_mem_read(obj + 0x34, &h, 4) || !h || is_avatar_handle(h)) continue;
@@ -1063,12 +1121,12 @@ int mp_enemies(uint64_t g, Enemy *out, int max) {
                 continue;
             }
             out[n].nth = 0;
-            for (int k = 0; k < n; k++) out[n].nth += out[k].type == out[n].type && mp_apart(out[k].home, out[n].home) < 1;
             n++;
         }
     }
     // A story can create its own enemies after a peer has already supplied temporary copies.
     int native_count = n;
+    foe_ordinals(g, out, native_count, !link || link == head);
     for (int index = 0; index < proxy_count && n < max; index++) {
         const Enemy *proxy = &proxies[index];
         int native = 0;
@@ -1144,6 +1202,37 @@ static float cell_f(const Table *t, uint32_t row, Col c) {
     float f;
     memcpy(&f, &v, 4);
     return f;
+}
+
+uint32_t mp_event_story_set(uint64_t g, const char *event) {
+    // evt.bdat: EVT_listEv (story scenes, ids from 10001) and EVT_listFev (field scenes, ids from 15001), both with
+    // the event's file name in `name` (a string: an offset into the table's strings) and the point in `ScenarioFlag`.
+    enum { EVT_LIST_EV = 0x23ee284b, EVT_LIST_FEV = 0x25b62687, EVT_NAME = 0xdbaf43f0, EVT_SCENARIO_FLAG = 0xcefbb4dd };
+    static const uint32_t lists[2] = {EVT_LIST_EV, EVT_LIST_FEV};
+    static uint64_t found_data;
+    static Table found[2];
+    static int found_ok[2];
+    uint64_t data = mp_game_system(g, SYS_DATA);
+    if (!data || !event) return 0;
+    if (data != found_data || !found_ok[0] || !found_ok[1]) {   // looked for again until both are loaded
+        for (int l = 0; l < 2; l++) found_ok[l] = table_find(data, lists[l], &found[l]);
+        found_data = data;
+    }
+    const char *slash = strrchr(event, '/');
+    if (slash) event = slash + 1;
+    size_t len = strcspn(event, ".");
+    char name[40];
+    if (!len || len >= sizeof name) return 0;
+    for (int l = 0; l < 2; l++) {
+        const Table *t = &found[l];
+        Col at = column(t, EVT_NAME), set = column(t, EVT_SCENARIO_FLAG);
+        if (!found_ok[l] || at.size != 4 || set.size != 2) continue;
+        for (uint32_t row = 0; row < t->h[1] && row < 0x4000; row++) {
+            if (!plat_mem_read(t->at + t->h[8] + cell(t, row, at), name, len + 1)) continue;
+            if (!memcmp(name, event, len) && !name[len]) return cell(t, row, set);
+        }
+    }
+    return 0;
 }
 
 int mp_buff_icon(uint64_t data, unsigned row) {

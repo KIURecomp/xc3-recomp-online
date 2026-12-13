@@ -2174,6 +2174,79 @@ static void field_events(void) {
     // Leaving the spot starts the count again; a game brought there for a member's event waits only a moment.
     CHECK(!mp_gimmick_due(spot, spot, 1, &since, t0 + 3000 * ms) && since == t0 + 3000 * ms);
     CHECK(mp_gimmick_due(spot, spot, 1, &since, t0 + 3200 * ms));
+
+    // The access gate. Run cont38: Ann pressed A at the ether channel of quest 121 for fifteen minutes and nothing
+    // answered. A manager that holds no request passes every press.
+    since = 0;
+    CHECK(mp_access_gate(0, 1, 1, &since, t0) == MP_ACCESS_OPEN && !since);
+    // A request held through a battle (the field not free) is the game's own wait, however long, and is kept.
+    CHECK(mp_access_gate(1, 0, 1, &since, t0) == MP_ACCESS_HELD && !since);
+    CHECK(mp_access_gate(1, 0, 1, &since, t0 + 60000 * ms) == MP_ACCESS_HELD && !since);
+    // After the battle the field is free: the count starts, and a press before MP_ACCESS_STALE_MS keeps the request.
+    CHECK(mp_access_gate(1, 1, 0, &since, t0 + 61000 * ms) == MP_ACCESS_HELD && since == t0 + 61000 * ms);
+    CHECK(mp_access_gate(1, 1, 1, &since, t0 + 68000 * ms) == MP_ACCESS_HELD);
+    // Stale, but nobody presses: kept. The first press after that lets it go.
+    CHECK(mp_access_gate(1, 1, 0, &since, t0 + 75000 * ms) == MP_ACCESS_HELD);
+    CHECK(mp_access_gate(1, 1, 1, &since, t0 + 75100 * ms) == MP_ACCESS_RELEASE);
+    // An event that loads in between (the field not free) starts the count again.
+    since = 0;
+    CHECK(mp_access_gate(1, 1, 0, &since, t0) == MP_ACCESS_HELD);
+    CHECK(mp_access_gate(1, 0, 1, &since, t0 + 7000 * ms) == MP_ACCESS_HELD && !since);
+    CHECK(mp_access_gate(1, 1, 1, &since, t0 + 9000 * ms) == MP_ACCESS_HELD && since == t0 + 9000 * ms);
+    CHECK(mp_access_gate(1, 1, 1, &since, t0 + 17000 * ms) == MP_ACCESS_RELEASE);
+}
+
+// Which of a spawn point's enemies an enemy is (mp_foe_ordinals). Story 1076, run cont38: the battle's two t616
+// share one spawn point. Every game numbers them 0 and 1 in the order its list has them.
+static void foe_ordinals(void) {
+    const MpFoeKey t616 = {616, {-950.0f, -100.0f, 1820.0f}}, t610 = {610, {-930.0f, -112.0f, 1850.0f}};
+    MpFoeKey pair[3] = {t616, t616, t610};
+    int fresh[3] = {-1, -1, -1};
+    uint8_t nth[3] = {9, 9, 9};
+    mp_foe_ordinals(pair, fresh, 3, nth);
+    CHECK(nth[0] == 0 && nth[1] == 1 && nth[2] == 0);
+    // Cal's game won against the first: on Ann's game it is gone from the list. The second keeps 1, as on Bea's and
+    // Cal's games, whose lists may still hold the first. Counting gave it 0 here and 1 there.
+    MpFoeKey alone[2] = {t616, t610};
+    int kept[2] = {1, 0};
+    mp_foe_ordinals(alone, kept, 2, nth);
+    CHECK(nth[0] == 1 && nth[1] == 0);
+    // A home 0.6 m off (summed over the axes) is the same spawn point; another type is never in the group.
+    MpFoeKey near[3] = {t616, {616, {-950.3f, -100.2f, 1820.1f}}, {610, {-950.0f, -100.0f, 1820.0f}}};
+    int some[3] = {-1, -1, -1};
+    mp_foe_ordinals(near, some, 3, nth);
+    CHECK(nth[0] == 0 && nth[1] == 1 && nth[2] == 0);
+    // A new enemy at that spawn point while the second still lives takes the lowest free ordinal, 0.
+    MpFoeKey wave[2] = {t616, t616};
+    int second_lives[2] = {1, -1};
+    mp_foe_ordinals(wave, second_lives, 2, nth);
+    CHECK(nth[0] == 1 && nth[1] == 0);
+    // Two that claim one ordinal (a handle the game gave out again): the first keeps it, the second is numbered anew.
+    int clash[2] = {0, 0};
+    mp_foe_ordinals(wave, clash, 2, nth);
+    CHECK(nth[0] == 0 && nth[1] == 1);
+}
+
+// Which game runs an enemy several games have in battle (mp_foe_runs_here). Run cont39, story 1076: two t612 joined
+// Ann's battle late while Dee's game, whose member only watches, ran them; Bea's and Cal's games never fought them.
+static void foe_runner(void) {
+    // Nobody else runs it: this game does.
+    CHECK(mp_foe_runs_here("Bea", 1, 0, NULL, 1));
+    // Among players the game that had it first keeps it, whatever the names; a later one follows.
+    CHECK(!mp_foe_runs_here("Ann", 1, 0, "Bea", 1));
+    CHECK(mp_foe_runs_here("Ann", 1, 1, "Bea", 1));
+    CHECK(!mp_foe_runs_here("Bea", 1, 1, "Ann", 1));
+    // Ann's game takes the t612 over from Dee's at once, and Dee's game follows Ann's from then on.
+    CHECK(mp_foe_runs_here("Ann", 1, 0, "Dee", 0));
+    CHECK(!mp_foe_runs_here("Dee", 0, 1, "Ann", 1));
+    // Also when the watcher's name comes first.
+    CHECK(mp_foe_runs_here("Bea", 1, 0, "Aaron", 0));
+    CHECK(!mp_foe_runs_here("Aaron", 0, 1, "Bea", 1));
+    // Two watchers' games: the names decide, as between players.
+    CHECK(!mp_foe_runs_here("Dee", 0, 0, "Cid", 0) && mp_foe_runs_here("Cid", 0, 1, "Dee", 0));
+    // Ranking: a player before a watcher, then the lower name.
+    CHECK(mp_foe_runner_cmp("Zed", 1, "Ann", 0) < 0 && mp_foe_runner_cmp("Ann", 0, "Zed", 1) > 0);
+    CHECK(mp_foe_runner_cmp("Ann", 1, "Bea", 1) < 0 && mp_foe_runner_cmp("bea", 0, "Bea", 0) == 0);
 }
 
 // The hand-over of a party character's body between this game's AI and the member who plays it (MpShow). Ann's game
@@ -2255,6 +2328,12 @@ static void show(void) {
     // Bea is near but her pose has no place for Eunie: the body waits where it is through a pause, a lesson card
     // or a battle start however long, and through a story scene of hers for 30 s.
     CHECK(mp_show_waits(0, 0) && mp_show_waits(0, 3600000) && mp_show_waits(1, 29999) && !mp_show_waits(1, 30000));
+    // Run cont38: Ann, 156 m from Bea on map 18, has Noah down. Her pose gives Noah's health to Bea's game near or far,
+    // so Bea's game does not have him fighting at full HP; not from another map, and not while Ann plays a scene.
+    MpPose ann = {.map = 18};
+    CHECK(mp_mate_health_given(18, &ann) && !mp_mate_health_given(19, &ann));
+    snprintf(ann.event, sizeof ann.event, "%s", "sq000204f");
+    CHECK(!mp_mate_health_given(18, &ann));
 
     // One mover a body and frame: Bea moves Eunie's body, Ann her own Noah; Dee, who watches Lanz, must not also
     // move the body Cal moves.
@@ -2421,6 +2500,24 @@ static void builds(void) {
     CHECK(mp_palette_check(arts, 0, live) == MP_PALETTE_OK);     // a record without Arts asks for none
     rec[8] = 64;                                                 // the last class entry stays inside the record
     CHECK(mp_build_arts(rec, arts) == 0);
+    // What a menu changed on a character another member holds (mp_build_edits): Lanz, Cal's, as the class lesson on
+    // Ann's game leaves him. The build Ann's game last wrote is Cal's: Heavy Guard with the Arts above.
+    static uint8_t written[MP_BUILD_BYTES], now[MP_BUILD_BYTES];
+    rec[8] = 5;
+    memcpy(written, rec, sizeof written);
+    memcpy(now, rec, sizeof now);
+    CHECK(mp_build_edits(written, now) == 0);
+    memset(now + 0x10 + 3 * 0xc0 + 0x88, 0x5a, 16);              // the game's heap cache pointers of a class entry
+    CHECK(mp_build_edits(written, now) == 0);
+    now[8] = 1;                                                  // the lesson made him a Swordfighter: other Arts too
+    CHECK(mp_build_edits(written, now) == (MP_EDIT_CLASS | MP_EDIT_ARTS));
+    now[8] = 5;
+    memcpy(now + 4 * 0xc0 + 0x30, (uint16_t[]){47}, 2);          // one Art of his class swapped
+    CHECK(mp_build_edits(written, now) == MP_EDIT_ARTS);
+    memcpy(now + 4 * 0xc0 + 0x30, (uint16_t[]){45}, 2);
+    now[0x10 + 6 * 0xc0 + 0x60] ^= 1;                            // a skill or gem of another class's entry
+    now[0x30f0] ^= 1;                                            // and the outfit
+    CHECK(mp_build_edits(written, now) == (MP_EDIT_CLASSES | MP_EDIT_OUTFIT));
     // An empty palette a second into a battle an enemy began (Ann's game, all four characters): nobody has a weapon
     // out and the game has set nobody up yet, so it is left to the game, for as long as that lasts.
     uint64_t empty = 0, grace = MP_PALETTE_GRACE_MS * ms;
@@ -2700,6 +2797,8 @@ int main(void) {
     standing();
     field_heal();
     field_events();
+    foe_ordinals();
+    foe_runner();
     show();
     fade();
     wire();

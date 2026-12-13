@@ -65,6 +65,11 @@ are on your map and within 140 metres (150 metres once shown, so a member at the
 field, in a battle only one of you has entered, and standing still through their pause or lesson card. Your game's AI
 plays your copy of the character with your party only when the member is farther away, on another map, offline, or
 in a story scene of their own for more than 30 seconds. The base game's Hero always stays with each game's own AI.
+A member who is farther away but on your map still decides the character's health: your copy has the HP and
+maximum HP the character has on their game, and it is down while it is down there. A character down on its
+holder's game is never your AI's fighter at full HP, and only its holder's game, or a member near it, can revive it.
+The log says when this starts and when the character falls or stands:
+`mp: Noah's member Ann is 156 m away, out of range: this game's AI moves the character, with 0 of 886 HP as on Ann's game`.
 
 The change between the two never moves a character across the map. When the member comes near, your AI's character
 stands still and fades out, and the member's fades in where they really are. When the member goes, the character
@@ -93,7 +98,11 @@ Each frame names one mover for every body. Should two ever claim one, the game r
 Characters use their holder's level, class, Arts, skills, gems, accessories and outfit. Each game restores its own
 records for progression and saving. Your copy of a borrowed character earns local rewards. Story changes and Hero
 unlocks follow your save. Only the holder changes a character's build: what you change in the menus on a character
-another member holds is dropped when the menu closes, and the holder's build is shown again.
+another member holds is dropped when the menu closes, and the holder's build is shown again. That is the whole record:
+the class in use with the Arts, skills and gems of each class, the accessories and the outfit, also when a menu lesson
+(such as the class lesson, 23) ends the menu. The log names what went, once per menu and character:
+`mp: Eunie (Bea's): what this game changed in a menu or a scene is dropped (the class (5 here, 3 in Bea's build) with
+its Arts): Bea's build is shown again`.
 
 Money and the inventory belong to each save. Pickups in the field are given to every member (see below); what you
 buy, sell or craft is yours alone. A purchase a quest asks for is made by each member in their own game, with their
@@ -104,9 +113,22 @@ own money.
 - Party members within 35 metres join a battle. The encounter owner runs the enemies, applies damage and reactions,
   and reports defeats. Each player controls their characters' attacks. Players outside the party can watch
   translucent enemies. Retrying a Named Grave respawns it for party members on the same map.
+- Every enemy of a member's battle joins the battle of each member within 35 metres of it, also one that links in,
+  is called in or aggroes after the battle began, and also when the member's game follows another game for it. One
+  game runs each enemy: the game that had it in battle first, and a later one follows it. A game whose member plays a
+  character takes an enemy over from the game of a member who only watches as soon as it has the enemy in battle,
+  as the others do not take their battles from a watcher's game. In run cont39 two enemies that joined Ann's battle
+  late were run by Dee's game, which only watched, and never reached Bea's and Cal's battles. The log says
+  `mp: enemy 612/0 of Ann's battle (their game runs it), 12 m from this player: it joins this game's battle` and
+  `mp: enemy 612/0: Dee's game ran it, and Dee only watches; this game's member plays, so this game runs it ...`.
 - An enemy has one HP for the party: the encounter owner's. The other members' games report the damage their
   characters dealt, the owner takes it off, and no other game defeats the enemy before the owner does. Each game
   still gives its own copy of an enemy its level and maximum HP.
+- Games name an enemy by its type, its spawn point and its number among the enemies of that type at that spawn
+  point. An enemy keeps its number while it lives, so when the first of a story battle's pair falls, the second keeps
+  its number on every game. Before, the game that removed the first enemy renumbered the second, and its defeat
+  named an enemy the other games had already beaten. They then made a copy of the second and fought it on for
+  another 20 seconds.
 - A character's HP and maximum HP are those of the game of the player who holds it. The other games show them
   every frame, including a level gained during the battle, and a hit an enemy lands on their copy takes nothing
   off: the character loses HP and falls only when it does on its holder's game. Heals and revives by other members
@@ -153,7 +175,15 @@ own money.
   story does not start the scene within half a second has its main-story step finished by the game's quest code,
   which then starts the scene: a scene that follows a finished quest step starts only where that step was
   finished. A member the party went on without (a skipped scene is over in a second) catches up the same way,
-  one scene at a time; a friend who arrives further along in the story pulls nobody forward. After a scene it followed, a game logs any difference
+  one scene at a time, and never past the member: the scene its quest would start next must set a story point
+  (`ScenarioFlag` of evt.bdat) no later than the member's. In run cont39 Bea's game, left at point 1076, finished
+  four steps and played the scene of point 1082 while Ann was in the scenes of 1077 to 1081 with the class lesson
+  and a boss battle still ahead. A friend who arrives further along in the story pulls nobody forward.
+  A catch-up finishes the steps on the way whatever their condition: a battle, a place, a scene, a game flag. A
+  step whose condition is a menu action on a character, as "Change Noah's Class to Zephyr" (game flag 305; the
+  class lesson, 23, runs for it), is finished without the action and without the lesson: the class is the holder's to change
+  on the holder's game, and every other game shows the holder's build. The flag stays clear on the game that caught
+  up. After a scene it followed, a game logs any difference
   from the starter's story point or flag changes. Event Theater replays stay local. If the story moves the
   leader to another map, **Follow** offers travel to a landmark on that map once you have visited it.
 - Nearby party members share the leader's clock and weather. Opening a menu out of combat pauses your own game
@@ -190,6 +220,16 @@ starts such a gimmick itself when its leader stands within 4 m of the spot for o
 the leader there for a member). It uses the gimmick's own start, which checks the gimmick's condition and makes its
 access report. If the gimmick's manager still holds the request six seconds later, the log names the check that
 refuses it.
+
+Access points. The game passes A at an access point (an ether channel, a collection point, a container, a gimmick
+started with A) to the gimmick only while its gimmick event manager holds no request. A request lasts from a gimmick's
+start until its event ends. In run cont38, A at the ether channel of quest 121 did nothing on the leader's game for
+fifteen minutes. A solo player's game harvested the same channel at the first press. The quest's next event
+(`sq000204f`) had been on standby when a battle began there, and the battle dropped it while it was loading.
+A party game now checks the gate at each A press in the field and logs a press the game drops, with the request
+that holds it. If the request has been held for 8 seconds in a free field (no battle, pause or event that loads
+or plays), the game lets it go and the next press reaches the access point:
+`mp: A was pressed at an access point while the gimmick event manager held the request ...: the request is let go`.
 
 Cases that keep their own handling:
 

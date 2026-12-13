@@ -61,6 +61,12 @@ typedef struct {
         uint64_t since;                // since when the leader stands at its spot (mp_gimmick_due), 0 not there
         uint64_t asked;                // when this game asked its gimmick to start it, 0 not since the leader came
     } gimmick;
+    struct {
+        char name[64];                 // the event of the request the gimmick event manager holds, "" none
+        uint64_t since;                // since when it is held in a free field (mp_access_gate)
+        uint64_t held;                 // since when it is held at all
+        uint64_t said;                 // when a press it kept from the access points was last logged
+    } gate;
 } StoryState;
 
 typedef struct {
@@ -85,6 +91,9 @@ static int story_wait_hud;   // 1 while an event waits for party members; the me
 
 static PlatMutex build_lock = PLAT_MUTEX_INIT;
 static uint8_t own[MP_BUILDS][MP_BUILD_BYTES], own_chr[MP_BUILDS], swapped;
+// The holder's build last written over the record of a character another member holds, and that character's id (0
+// none): what the record held before this game's menus could change it (mp_build_edits).
+static uint8_t written[MP_BUILDS][MP_BUILD_BYTES], written_chr[MP_BUILDS];
 static _Alignas(16) uint8_t peer_craft[MP_BUILDS][MP_CRAFT_SLOTS][MP_CRAFT_BYTES];
 static uint8_t peer_craft_mask[MP_BUILDS];
 static int own_hero, mirrored_hero;
@@ -621,10 +630,11 @@ static int quest_calls(uint64_t data, const char *event) {
     return 0;
 }
 
+static const char *quest_why;   // why quest_step_complete last stopped, NULL before any stop
+
 static int quest_stop(const char *why, const char *event, int done) {
-    static const char *last;
-    if (why != last) rt_log("mp: quest step for %s: %s (%d purposes completed)", event, why, done);
-    last = why;
+    if (why != quest_why) rt_log("mp: quest step for %s: %s (%d purposes completed)", event, why, done);
+    quest_why = why;
     return done;
 }
 
@@ -632,7 +642,17 @@ static int quest_stop(const char *why, const char *event, int done) {
 // (NULL: the next one that has an event),
 // when every purpose before it has no event of its own. The game then starts the event itself at its next quest
 // update. Call from the world tick, in the field. Returns the number of purposes completed.
-static int quest_step_complete(Cpu *c, uint64_t g, const char *event) {
+// The purposes are completed whatever their condition: a battle, a place to reach, a scene, or a condition such as a
+// game flag. A purpose whose condition is a menu action or a lesson of the holder of a character ("Change Noah's Class
+// to Zephyr", quest 2 purpose 41: game flag 305; the class lesson, 23, runs for it) is completed here without it: the
+// character's class is its holder's to change, on the holder's game, and this game shows the holder's build anyway
+// (mp_builds_share). The flag is not set here, so a later check of it on this game finds it clear.
+// `upto`, when not 0, is the story point of the member this game catches up with (the catch-up, event NULL): the
+// purposes are left alone while the scene at the end of the path sets a later point (evt.bdat, mp_event_story_set),
+// as the member has not played it yet. In run cont39 Bea's game, at point 1076, completed four purposes (resting at
+// the Hillside Ferronis Hulk, Noah's class change, the Bodom Grebels battle) and played ev02078100 (point 1082) while
+// Ann's game was in the scenes of points 1077 to 1081 and had the class lesson and that battle still ahead.
+static int quest_step_complete(Cpu *c, uint64_t g, const char *event, uint32_t upto) {
     static uint8_t list[0x28];      // main+0xce519c: u16 quest ids[16], u64 count at +0x20
     static uint32_t done_value;     // main+0xcef23c reads a u32 through its second argument
     static const uint8_t again[6] = {0, 0, 1, 2, 1, 2};   // main+0x14e0554, the action for a re-checked purpose
@@ -640,15 +660,22 @@ static int quest_step_complete(Cpu *c, uint64_t g, const char *event) {
     const char *wanted = event;
     if (!event) event = "the next scene";
     if (!qm || !data || !*event || *event == '#') return quest_stop("no quest manager or event name", event, 0);
-    // u64 counts of queued CallEvents (+0x2d0) and undelivered task messages (+0x1f8), the byte "an event the purpose
-    // waits for is playing" (+0x374), and bit 1 of the word at +0x488, set while messages are being delivered.
-    if (world_rd64(qm + 0x2d0) || world_rd64(qm + 0x1f8) || quest_u(qm + 0x374, 1) || (quest_u(qm + 0x488, 4) & 2))
-        return quest_stop("the quest manager is busy", event, 0);
 
     uint32_t path[QUEST_STEPS_MAX];
     int steps = 0;
     uint64_t entry = quest_reach(qm, data, wanted, path, &steps);
     if (!entry) return quest_stop("no main-story purpose within reach calls it", event, 0);
+    if (!wanted) {   // name the scene the path ends in
+        uint64_t strings = 0, row = quest_row(data, TAB_QST_PURPOSE, path[steps - 1], &strings);
+        uint32_t name = row ? quest_u(row + 0xa, 4) : 0;
+        if (name) event = (const char *)(uintptr_t)(strings + quest_u(strings + 0x28, 4) + name);
+        uint32_t sets = upto ? mp_event_story_set(g, event) : 0;
+        if (sets > upto) return quest_stop("its scene sets a later story point than the member's: they have not played it yet", event, 0);
+    }
+    // u64 counts of queued CallEvents (+0x2d0) and undelivered task messages (+0x1f8), the byte "an event the purpose
+    // waits for is playing" (+0x374), and bit 1 of the word at +0x488, set while messages are being delivered.
+    if (world_rd64(qm + 0x2d0) || world_rd64(qm + 0x1f8) || quest_u(qm + 0x374, 1) || (quest_u(qm + 0x488, 4) & 2))
+        return quest_stop("the quest manager is busy", event, 0);
 
     // Before touching anything: every purpose on the way must be finishable through branch A by task types that
     // are safe to force. QST_Task +4: 1 = every slot is needed, 2 = any one; slots of 11 bytes from +5:
@@ -953,6 +980,70 @@ static void gimmick_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me,
     story.gimmick.said |= GIMMICK_SAID_STARTED;
 }
 
+// The access gate (mp.h, mp_access_gate). The game hands an A press at an access point to its gimmick through
+// main+0x4d97d0, which drops the press while the world state's byte +0xe9 has bit 0 set (the "state bit" of the
+// staged log) or while the gimmick event manager holds a request whose gimmick still exists (main+0x4adc28). The
+// manager holds a request from a gimmick's start (main+0x4adb9c) until the event it asked for has ended: its listener
+// (main+0x4ad6b4) clears the request at that event's end. A request asked of an event that never plays, or never
+// ends, keeps every access point of the game shut for as long as the map stays loaded.
+// In run cont38 (story 1076, quest 121 purpose 729) A at the ether channel did nothing on Ann's game for fifteen
+// minutes, where Eve's game, outside the party, harvested it at the first press. Ann's game had the quest's next
+// event, sq000204f, on standby when a battle began there. The event player went from standby to loading and was gone
+// with the battle, and it was on standby again after the battle. Eve's game had no battle at the channel. The run has
+// no line that says whether Ann's manager held a request then: the lines below are there to tell.
+// On each A press in the field of a party game, the gate is checked here. A press the game drops is logged with the
+// reason. A request held MP_ACCESS_STALE_MS in a free field is let go as the listener lets one go, without telling its
+// gimmick: the manager's flags are cleared and its hold on the world state (+0xac8) ends. The press after that reaches
+// the access point.
+static void access_gate(Cpu *c, uint64_t g, int party, int field, int pressed, uint64_t now_ns) {
+    uint64_t manager = party ? mp_game_system(g, SYS_GIMMICKS) : 0, requests = manager ? world_rd64(manager + 0x688) : 0;
+    if (!requests) {
+        memset(&story.gate, 0, sizeof story.gate);
+        return;
+    }
+    uint64_t gimmick = rt_call(c, MOD_MAIN_BASE + FN_GIMMICK_HELD, 1, requests);
+    char name[64] = "";
+    uint32_t len = gimmick ? quest_u(requests + 0xa80, 4) : 0;
+    if (len && len < sizeof name) plat_mem_read(requests + 0xa00, name, len);
+    if (!gimmick || strcmp(name, story.gate.name)) {
+        snprintf(story.gate.name, sizeof story.gate.name, "%s", name);
+        story.gate.since = 0;
+        story.gate.held = gimmick ? now_ns : 0;
+    }
+    WorldEventPlayer players[WORLD_EVENT_PLAYERS];
+    int count = world_event_players(g, players, WORLD_EVENT_PLAYERS), loading = 0, standby = 0;
+    for (int k = 0; k < count; k++) {
+        loading |= !players[k].standby;
+        standby |= players[k].standby;
+    }
+    const uint8_t *st = world_state(c, g);
+    int state_bit = st && (st[0xe9] & 1);
+    int gate = mp_access_gate(gimmick != 0, field && !loading && !state_bit, pressed, &story.gate.since, now_ns);
+    uint8_t asked = (uint8_t)quest_u(requests + 0xac0, 1);
+    float held_s = story.gate.held ? (float)(mp_elapsed_ns(now_ns, story.gate.held) / 1000000ull) / 1000.0f : 0.0f;
+    if (gate == MP_ACCESS_RELEASE) {
+        rt_call(c, MOD_MAIN_BASE + FN_STATE_HOLD, 2, requests + 0xac8, (uint64_t)0);
+        static const uint8_t zero[3];
+        memcpy((void *)(uintptr_t)(requests + 0xab0), zero, 1);   // pending
+        memcpy((void *)(uintptr_t)(requests + 0xac0), zero, 3);   // asked of the event system, and its two answers
+        rt_log("mp: A was pressed at an access point while the gimmick event manager held the request %s (asked of the "
+               "event system %u) for %.1f s, %.1f s of it in a free field with no event loading (an event on standby %d): "
+               "the request is let go so the access points answer",
+               name[0] ? name : "without an event", asked, held_s, (float)(mp_elapsed_ns(now_ns, story.gate.since) / 1000000ull) / 1000.0f, standby);
+        memset(&story.gate, 0, sizeof story.gate);
+        return;
+    }
+    if (!pressed || !field || (!gimmick && !state_bit) || !mp_log_due(&story.gate.said, now_ns, 10000)) return;
+    if (state_bit)
+        rt_log("mp: A was pressed in the field and no access point gets it: the world state bit is set (an event or a "
+               "lock holds the world)");
+    else
+        rt_log("mp: A was pressed in the field and no access point gets it: the gimmick event manager holds the request %s "
+               "(asked of the event system %u) for %.1f s; an event loads or plays %d, one is on standby %d. It is let go "
+               "at a press once it has been held %d s in a free field", name[0] ? name : "without an event", asked, held_s,
+               loading, standby, MP_ACCESS_STALE_MS / 1000);
+}
+
 void mp_story_cancel_join(void) {
     if (story.join_active) {
         story.join_active = 0;
@@ -1161,7 +1252,8 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         }
         // A member this game was level with went on without it: their scene was over before this game could join (a
         // skip takes a second), or this game was busy. The game's quest code finishes this game's step and the game
-        // plays the next scene itself, until the two are level again. Level means this game saw the member on this map
+        // plays the next scene itself, until the two are level again; never a scene that would take it past the
+        // member's story point (quest_step_complete, `upto`). Level means this game saw the member on this map
         // at its own story point or an earlier one: a friend who arrives far ahead in the story pulls nobody along.
         // A member who only watches has no story of its own to play: its game follows the party's wherever it is.
         if (idx >= 0 && mine >= 0 && mp_party_find(&v->party, name) >= 0 && p->story && p->story <= now) story.seen[idx].level = now;
@@ -1169,7 +1261,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                  (story.seen[idx].level == now || mp_game_spectating()) &&
                  mp_elapsed_ns(now_ns, story.catch_at) >= CATCH_UP_NS) {
             story.catch_at = now_ns;
-            if (quest_step_complete(c, g, NULL))
+            if (quest_step_complete(c, g, NULL, p->story))
                 rt_log("mp: %s went on from point %u of the story without this game; its step is finished so it plays the next scene", name, now);
         }
         if (mate && *story.with && mp_name_eq(story.with, name)) {
@@ -1211,7 +1303,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                 // started by this game's gimmick instead (gimmick_share).
                 if (!story.join_asked && story.join_kind != MP_EV_GIMMICK && mp_elapsed_ns(now_ns, story.join_at) >= JOIN_ASK_NS) {
                     story.join_asked = 1;
-                    quest_step_complete(c, g, event);
+                    quest_step_complete(c, g, event, 0);
                 }
             } else if (!*event && !playing) {
                 with_here = 0;
@@ -1283,6 +1375,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
     }
     me->presses = story.presses;
     memcpy(me->press_ring, story.ring, sizeof story.ring);
+    access_gate(c, g, mine >= 0, field, (edge >> B_A) & 1, now_ns);
     gimmick_share(c, g, v, me, field, now_ns);
     if (!play || !events || playing) return;
     rt_call(c, MOD_MAIN_BASE + FN_ASK_NEW, 1, (uint64_t)(uintptr_t)story.ask);
@@ -1810,6 +1903,25 @@ static void palettes_check(Cpu *c, uint64_t g, const MpView *v, int i, const MpP
     }
 }
 
+// Logs what this game's menus changed on the record of a character `holder` holds (mp_build_edits against `written`,
+// the build last written over it), now that `theirs`, the holder's build, goes over it again.
+static void builds_edits_dropped(const char *who, const char *holder, const uint8_t *written_rec, const uint8_t *rec,
+                                 const uint8_t *theirs) {
+    unsigned edits = mp_build_edits(written_rec, rec);
+    if (!edits) return;   // the record is as this game wrote it: the holder's build itself changed
+    char what[192];
+    int n = 0;
+    if (edits & MP_EDIT_CLASS)
+        n += snprintf(what + n, sizeof what - n, "the class (%u here, %u in %s's build) with its Arts", rec[8], theirs[8], holder);
+    else if (edits & MP_EDIT_ARTS)
+        n += snprintf(what + n, sizeof what - n, "the Arts");
+    if (edits & MP_EDIT_OUTFIT) n += snprintf(what + n, sizeof what - n, "%sthe outfit", n ? ", " : "");
+    if (edits & MP_EDIT_CLASSES)
+        snprintf(what + n, sizeof what - n, "%sskills, gems or accessories of a class", n ? ", " : "");
+    rt_log("mp: %s (%s's): what this game changed in a menu or a scene is dropped (%s): %s's build is shown again",
+           who, holder, what, holder);
+}
+
 void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
     int i = v->party.mode == (mp_mode_fr ? MP_MODE_FR : MP_MODE_BASE) ? mp_me_in(&v->party) : -1;
     int hero_lock = v->party.n > 0 && v->party.mode == MP_MODE_BASE && i >= 0 && v->party.owner[6] >= 0 &&
@@ -1829,7 +1941,8 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
     // mp_game_tick does not come here while a menu or a scene holds the game: a gap between two runs is one of those.
     if (!data || (me->flags & MP_POSE_PAUSED) || mp_in_chain()) return;
     uint64_t ran = plat_now_ns();
-    if (i >= 0 && builds.ran_ns && mp_elapsed_ns(ran, builds.ran_ns) >= BUILD_HELD_NS) mp_client_build_rearm();
+    int held = i >= 0 && builds.ran_ns && mp_elapsed_ns(ran, builds.ran_ns) >= BUILD_HELD_NS;
+    if (held) mp_client_build_rearm();
     builds.ran_ns = ran;
     int in_battle = (me->flags & MP_POSE_BATTLE) != 0;
 
@@ -1857,6 +1970,7 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
         memset(own_chr, 0, sizeof own_chr);
         memset(peer_craft_mask, 0, sizeof peer_craft_mask);
         memset(builds.owner_name, 0, sizeof builds.owner_name);
+        memset(written_chr, 0, sizeof written_chr);
     }
     build_data = data;
     check_story_hero_locked();
@@ -1881,6 +1995,7 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
             }
             swapped &= (uint8_t)~bit;
             own_chr[s] = 0;
+            written_chr[s] = 0;
             __atomic_store_n(&peer_craft_mask[s], 0, __ATOMIC_RELEASE);
             builds.owner_name[s][0] = 0;
         }
@@ -1927,12 +2042,19 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
             // Preserve local stats_obj vtable at +0x3010; copy the rest of the holder's PcRecord.
             memcpy(builds.got + 0x3010, rec + 0x3010, 8);
             int rec_chg = memcmp(rec, builds.got, MP_BUILD_BYTES) != 0;
+            // The first run after a menu or a scene: what this game changed on the record since the holder's build
+            // was last written (a menu, or a lesson that ended the menu) goes now, the class with its Arts, skills
+            // and gems included. Said once per menu, for each character it touched.
+            if (held && rec_chg && written_chr[s] == peer_chr)
+                builds_edits_dropped(mp_char_name(v->party.mode, s), holder_name, written[s], rec, builds.got);
             if (rec_chg) {
                 int look = build_look_changed(rec, builds.got);
                 if (in_battle && !same_arts(rec, builds.got)) rebuild_pal[s] = 1;
                 memcpy(rec, builds.got, MP_BUILD_BYTES);
                 if (!in_battle && look && local_chr[s] == peer_chr) refresh_chr[s] = peer_chr;
             }
+            memcpy(written[s], rec, MP_BUILD_BYTES);
+            written_chr[s] = peer_chr;
             if (in_battle && (rec_chg || craft_chg)) rebuild_enh[s] = 1;
         }
     }

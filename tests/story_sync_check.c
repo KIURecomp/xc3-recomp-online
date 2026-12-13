@@ -56,7 +56,14 @@ int world_event_players(uint64_t self, WorldEventPlayer *out, int max) {
     memcpy(out, players, sizeof *players * (size_t)players_n);
     return players_n;
 }
+// The world's state block (st[0xe9] bit 0: the state bit main+0x4d97d0 checks) and the access gate's calls of the game.
+static uint8_t world_state_block[0x100];
+static uint64_t state_hold_object = 1, state_hold_on = 1;
+const uint8_t *world_state(Cpu *c, uint64_t self) { return world_state_block; }
 uint32_t mp_body_of(uint64_t g, int slot) { return 1; }
+// The story point the scene of Check_Catch_Up_Bound sets (evt.bdat), 0 for every other scene.
+static uint32_t scene_sets;
+uint32_t mp_event_story_set(uint64_t g, const char *event) { return event && !strcmp(event, "sq000106f") ? scene_sets : 0; }
 static int spectating;
 int mp_game_spectating(void) { return spectating; }
 void mp_entity_place(Cpu *c, uint64_t g, uint32_t body, const float pos[3], float yaw, float alpha, int move) { placements++; }
@@ -86,6 +93,10 @@ uint64_t rt_call(Cpu *c, uint64_t function, int count, ...) {
         }
         if (function == MOD_MAIN_BASE + FN_GIMMICK_READY) return assert(first == (uintptr_t)gimmick_requests_block), 1;
         if (function == MOD_MAIN_BASE + FN_EVENT_FREE || function == MOD_MAIN_BASE + FN_FIELD_FREE) return 0;
+        // main+0x4adc28: the gimmick of a pending request, while that gimmick lives.
+        if (function == MOD_MAIN_BASE + FN_GIMMICK_HELD)
+            return assert(first == (uintptr_t)gimmick_requests_block), gimmick_requests_block[0xab0] ? (uintptr_t)gimmick : 0;
+        if (function == MOD_MAIN_BASE + FN_STATE_HOLD) return state_hold_object = first, state_hold_on = second, 0;
     }
     assert(function == MOD_MAIN_BASE + FN_EVENTS);
     if (!local_event) return 0;
@@ -431,7 +442,10 @@ static void Check_Talks(void) {
 // A scene a quest step starts (QST_Purpose CallEventA) is joined only by a game whose main-story quest leads to that
 // step. A game that finished the step in an earlier session is at the same story point and stays where it is (run
 // cont24: the leader was moved 150 m to members who were steps behind). A scene no quest starts is joined as before.
-static void Check_Quest_Steps(void) {
+// Quest 7 (main story): purpose 100 has no event and leads to 101, which starts sq000106f and leads to 102, which
+// starts fev01120010. The quest manager's one active quest is this one, busy, so no step is finished in these checks.
+// Returns the active entry (u32 words: +0 quest id, +8 current purpose).
+static uint32_t *Quest_Setup(void) {
     // Tables as quest_row reads them: +0xc rows, +0x10 first id, +0x20 row data, +0x24 row size, +0x28 strings.
     static uint32_t quests[0x40], purposes[0x80];
     static uint64_t quests_object[4], purposes_object[4], node[8];
@@ -454,7 +468,11 @@ static void Check_Quest_Steps(void) {
     memcpy(manager + 0x70, (uint64_t[]){(uintptr_t)node}, 8);
     memcpy(manager + 0x2d0, (uint64_t[]){1}, 8);                            // busy: no step is finished in this check
     quest_manager = manager;
+    return entry;
+}
 
+static void Check_Quest_Steps(void) {
+    uint32_t *entry = Quest_Setup();
     MpPose *peer = &view.peers[0].pose, before = *peer;
     static const struct { uint32_t purpose, id; const char *event; int joins; } cases[] = {
         {100, 16019, "sq000106f", 1},       // one purpose without an event away
@@ -493,6 +511,44 @@ static void Check_Quest_Steps(void) {
 // The party's story goes on while this player sits in a menu (run cont25: three members in a menu lesson while the
 // leader went from point 1026 to 1027). Nothing is tried while the menu is open; the catch-up starts with the first
 // tick in the field, also when the member who went on has left for another map.
+// The catch-up never takes this game past the member it follows (run cont39: Bea's game, at point 1076, completed four
+// purposes and played ev02078100, which sets 1082, while Ann's game was in the scenes of 1077 to 1081 and had the class
+// lesson and the Bodom Grebels battle ahead). Here purpose 100 leads to 101, whose scene sq000106f sets `scene_sets`.
+static void Check_Catch_Up_Bound(void) {
+    uint32_t *entry = Quest_Setup();
+    entry[2] = 100;
+    memset(&story, 0, sizeof story);
+    MpPose *peer = &view.peers[0].pose, before = *peer;
+    held = 0, local_x = 0;
+    peer->event_id = 0;
+    peer->event[0] = 0;
+    peer->map = 1;
+    peer->story = point;
+    clock_ns += 2 * CATCH_UP_NS;
+    Tick(0, 0);                              // level with the member
+    // The member is one point ahead; the scene sets the point after that: they have not played it.
+    peer->story = point + 1;
+    scene_sets = point + 2;
+    quest_why = NULL;
+    Tick(0, 0);
+    assert(story.catch_at && quest_why && strstr(quest_why, "later story point"));
+    // Once the member is past it (or at its point), the step goes on (here until the busy quest manager stops it).
+    scene_sets = point + 1;
+    clock_ns += CATCH_UP_NS;
+    Tick(0, 0);
+    assert(quest_why && strstr(quest_why, "busy"));
+    // A scene no list names (0) bounds nothing.
+    scene_sets = 0;
+    quest_why = NULL;
+    clock_ns += CATCH_UP_NS;
+    Tick(0, 0);
+    assert(quest_why && strstr(quest_why, "busy"));
+    quest_manager = NULL;
+    *peer = before;
+    memset(&story, 0, sizeof story);
+    Tick(0, 0);
+}
+
 static void Check_Catch_Up_After_Menu(void) {
     memset(&story, 0, sizeof story);
     MpPose *peer = &view.peers[0].pose, before = *peer;
@@ -685,6 +741,83 @@ static void Check_Gimmick_Events(void) {
     Tick(0, 0);
 }
 
+// One A press: down for a tick, then up.
+static void Press_A(unsigned flags) {
+    held = 1u << B_A;
+    Tick(0, flags);
+    held = 0;
+    Tick(0, flags);
+}
+
+// Story 1076, quest 121 purpose 729 (run cont38): A at the ether channel did nothing on Ann's game for fifteen
+// minutes. A press the game keeps from the access points is logged with the request its gimmick event manager holds;
+// a request held 8 s in a free field is let go at the next press, which then reaches the access point.
+static void Check_Access_Gate(void) {
+    memcpy(gimmick_manager + 0x688, (uint64_t[]){(uintptr_t)gimmick_requests_block}, 8);
+    gimmick_test = 1;
+    memset(&story, 0, sizeof story);
+    memset(gimmick_requests_block, 0, sizeof gimmick_requests_block);
+    players_n = 1;
+    players[0].standby = 1;
+    players[0].started = 0;
+    players[0].kind = 3;
+    strcpy(players[0].name, "sq000204f");
+    local_x = 50.0f;
+    // No request: a press is the access point's, and nothing is said.
+    logged = NULL;
+    Press_A(0);
+    assert(!logged);
+    // The manager holds sq000204f, asked of the event system, and the event is on standby.
+    gimmick_requests_block[0xab0] = 1;
+    gimmick_requests_block[0xac0] = 1;
+    strcpy((char *)gimmick_requests_block + 0xa00, "sq000204f");
+    memcpy(gimmick_requests_block + 0xa80, (uint32_t[]){9}, 4);
+    Tick(0, 0);
+    logged = NULL;
+    held = 1u << B_A;
+    Tick(0, 0);
+    assert(logged && strstr(logged, "no access point gets it") && gimmick_requests_block[0xab0]);
+    held = 0;
+    Tick(0, 0);
+    // Through a battle the request is the game's own wait, and stays however long the battle lasts.
+    for (int k = 0; k < 20; k++, clock_ns += 1000000000) Tick(0, MP_POSE_BATTLE);
+    Press_A(MP_POSE_BATTLE);
+    assert(gimmick_requests_block[0xab0]);
+    // Back in the field: kept for 8 s, then let go at the next press as the game's listener lets one go.
+    for (int k = 0; k < 7; k++, clock_ns += 1000000000) Tick(0, 0);
+    Press_A(0);
+    assert(gimmick_requests_block[0xab0] && gimmick_requests_block[0xac0]);
+    clock_ns += 2000000000;
+    Tick(0, 0);
+    logged = NULL;
+    state_hold_on = 1;
+    held = 1u << B_A;
+    Tick(0, 0);
+    assert(!gimmick_requests_block[0xab0] && !gimmick_requests_block[0xac0] && logged && strstr(logged, "is let go"));
+    held = 0;
+    Tick(0, 0);
+    assert(state_hold_object == (uintptr_t)gimmick_requests_block + 0xac8 && !state_hold_on);
+    // An event that loads meanwhile is no stale request: kept.
+    gimmick_requests_block[0xab0] = 1;
+    players[0].standby = 0;
+    for (int k = 0; k < 12; k++, clock_ns += 1000000000) Tick(0, 0);
+    Press_A(0);
+    assert(gimmick_requests_block[0xab0]);
+    // Outside a party the game's gate is its own.
+    players[0].standby = 1;
+    strcpy(view.party.m[1].name, "Other");
+    for (int k = 0; k < 12; k++, clock_ns += 1000000000) Tick(0, 0);
+    Press_A(0);
+    assert(gimmick_requests_block[0xab0]);
+    strcpy(view.party.m[1].name, "Local");
+
+    players_n = 0;
+    gimmick_test = 0;
+    memset(gimmick_requests_block, 0, sizeof gimmick_requests_block);
+    memset(&story, 0, sizeof story);
+    Tick(0, 0);
+}
+
 static void Check_Story_Hero(void) {
     static uint64_t data[(PC_PARTY_CNT + 8) / 8];
     build_data = (uintptr_t)data;
@@ -715,8 +848,10 @@ int main(void) {
     Check_Skip_Ends(1);
     Check_Talks();
     Check_Quest_Steps();
+    Check_Catch_Up_Bound();
     Check_Catch_Up_After_Menu();
     Check_Gimmick_Events();
+    Check_Access_Gate();
     Check_Story_Hero();
     puts("story sync checks passed");
     return 0;
