@@ -48,6 +48,11 @@ typedef struct {
     int again;
     uint64_t last_out_ns, hero_rebuild_ns;
     char owner_name[MP_BUILDS][MP_NAME];
+    MpBuildGate gate;             // since when each slot has the holder it has: a build waits for a settled roster
+    uint64_t battle_ns, check_ns; // when this game's battle began (0 outside one) and palettes_check last looked
+    uint8_t back[MP_BUILDS];      // the slot came back to this player: its palette is still to be found right
+    uint8_t tries[MP_BUILDS];     // palette rebuilds of the slot in this battle
+    uint8_t said[MP_BUILDS];      // findings about the slot's palette this battle's log already has (PAL_SAID_*)
 } BuildsState;
 
 static StoryState story;
@@ -203,8 +208,76 @@ static void lesson_receive(Cpu *c, uint64_t g, const MpPose *me, int staged) {
     }
 }
 
+#define LESSON_RELEASE_NS (20ull * SEC_NS)   // a lesson step nobody can complete for this long is ended
+
+// A battle lesson counts only Noah's arts and holds its enemy at a tenth of its health until its steps are done. A
+// party member who does not hold Noah and whose Noah holder is past the lesson (further in the story, on another map,
+// or out of the fight: a member who loaded an older save, say) can never finish it. The lesson's own last step sets
+// the byte at lesson+0x79 (main+0xd7cba4); the tutorial manager then marks the lesson done, closes its panel and
+// frees the controls (main+0xe634cc). The health floor (the byte at +4 of the block at main+0x1b8cad8, read by
+// main+0x2063b0) is lifted with it, as the lesson's own release point does.
+static void lesson_release(Cpu *c, uint64_t g, const MpPose *me) {
+    static MpView view;
+    static uint64_t since, looked;
+    static uint32_t key;
+    uint16_t id = 0, step = 0;
+    uint64_t now = plat_now_ns(), lesson = (me->flags & MP_POSE_BATTLE) ? active_lesson(g, &id, &step) : 0;
+    if (!lesson || key != ((uint32_t)id << 16 | step)) {
+        key = lesson ? (uint32_t)id << 16 | step : 0;
+        since = now;
+        return;
+    }
+    if (mp_elapsed_ns(now, looked) < SEC_NS) return;
+    looked = now;
+    mp_client_view(&view);
+    int mine = mp_me_in(&view.party), holder = mine >= 0 ? view.party.owner[0] : -1;
+    const MpPose *noah = holder >= 0 && holder != mine ? mp_find_party_peer(&view, me->map, me->pos, holder) : NULL;
+    uint16_t point = (uint16_t)rt_call(c, MOD_MAIN_BASE + FN_STORY, 1, g + 0x208);
+    if (mine < 0 || holder < 0 || holder == mine || (noah && noah->story <= point && (noah->flags & MP_POSE_BATTLE))) {
+        since = now;
+        return;
+    }
+    if (mp_elapsed_ns(now, since) < LESSON_RELEASE_NS) return;
+    uint64_t block = world_rd64(MOD_MAIN_BASE + 0x1b8cad8);
+    if (block) *(uint8_t *)(uintptr_t)(block + 4) = 0;
+    *(uint8_t *)(uintptr_t)(lesson + 0x79) = 1;
+    since = now;
+    rt_log("mp: lesson %u ends at step %u: it counts Noah's actions, and %s is not in this fight", id, step, view.party.m[holder].name);
+}
+
+// A member with no playable character watches the party and cannot fight. A fight its own game starts with no party
+// member in it (its story is behind theirs, so its game stages a battle they are long past) would never end, and the
+// catch-up with the party only works in the field. Such a fight ends as a party member's win would.
+static void spectator_fight(Cpu *c, uint64_t g, const MpPose *me) {
+    static MpView view;
+    static uint64_t since, looked;
+    uint64_t now = plat_now_ns();
+    if (!(me->flags & MP_POSE_BATTLE) || !mp_game_spectating()) {
+        since = now;
+        return;
+    }
+    if (mp_elapsed_ns(now, looked) < SEC_NS) return;
+    looked = now;
+    mp_client_view(&view);
+    // mp_game_spectating is also true while every character the member plays is down: that fight is theirs to lose.
+    int mine = mp_me_in(&view.party), fought = mine < 0 || mp_party_pick(&view.party, mine, 0) >= 0;
+    for (int m = 0; !fought && m < view.party.n; m++) {
+        const MpPose *p = m == mine ? NULL : mp_find_party_peer(&view, me->map, me->pos, m);
+        fought = p && (p->flags & MP_POSE_BATTLE);
+    }
+    if (fought) since = now;
+    if (mp_elapsed_ns(now, since) < LESSON_RELEASE_NS) return;
+    since = now;
+    int n = mp_combat_defeat_all(c, g);
+    if (n) rt_log("mp: no party member is in this game's fight and its player only watches: %d enemies count as defeated", n);
+}
+
 void mp_tutorials_tick(Cpu *c, uint64_t g, const MpPose *me, int staged) {
     lesson_receive(c, g, me, staged);
+    if (!staged) {
+        lesson_release(c, g, me);
+        spectator_fight(c, g, me);
+    }
     const char *test = cfg_get("XC3_MP_TUTORIAL");
     if (!test || story.tut_asked || !(me->flags & MP_POSE_BATTLE) || ++story.tut_fought < 600) return;
     uint64_t arg = (uint64_t)(uintptr_t)rt_patch_page() + ARGS, world = g + 0x208;
@@ -571,8 +644,10 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         // skip takes a second), or this game was busy. The game's quest code finishes this game's step and the game
         // plays the next scene itself, until the two are level again. Level means this game saw the member on this map
         // at its own story point or an earlier one: a friend who arrives far ahead in the story pulls nobody along.
+        // A member who only watches has no story of its own to play: its game follows the party's wherever it is.
         if (idx >= 0 && mine >= 0 && mp_party_find(&v->party, name) >= 0 && p->story && p->story <= now) story.seen[idx].level = now;
-        else if (idx >= 0 && mine >= 0 && mp_party_find(&v->party, name) >= 0 && can_join && !*story.with && p->story > now && story.seen[idx].level == now &&
+        else if (idx >= 0 && mine >= 0 && mp_party_find(&v->party, name) >= 0 && can_join && !*story.with && p->story > now &&
+                 (story.seen[idx].level == now || mp_game_spectating()) &&
                  mp_elapsed_ns(now_ns, story.catch_at) >= CATCH_UP_NS) {
             story.catch_at = now_ns;
             if (quest_step_complete(c, g, NULL))
@@ -1054,6 +1129,113 @@ static void sync_scope_locked(void) {
     }
 }
 
+// ---- a character's live palette against its build
+//
+// The palette (status holder +0xa8: three auto-attack steps, then 16 Art slots from +0x90, 0x30 bytes each with the
+// art id u16 at +0x22) is not part of the PcRecord. The holder's method at vtable +0x570 (main+0x1fd8a0 for a
+// character, FN_PALETTE_BUILD) clears it and fills it from the record: the game calls it after rebuildEnhances when
+// the character is set up for a battle (main+0x1f77bc, which also sets bit 0 of the holder's byte at +0x14e5) and in
+// the holder's update (main+0x1ffba0). A build written into the record changes nothing on a palette that was built
+// before, and a character the game never set up for the battle has an empty one whatever its record holds.
+enum { PAL_SAID_EMPTY = 1, PAL_SAID_DIFFERS = 2, PAL_SAID_GAVE_UP = 4 };
+
+static int palette_read(uint64_t st, uint16_t live[MP_PALETTE_SLOTS], int *autos) {
+    *autos = 0;
+    for (int k = 0; k < MP_PALETTE_SLOTS; k++) {
+        live[k] = 0;
+        if (!plat_mem_read(st + 0xa8 + 0x90 + (uint64_t)k * 0x30 + 0x22, &live[k], 2)) return 0;
+    }
+    for (int k = 0; k < 3; k++) {
+        uint16_t id = 0;
+        if (plat_mem_read(st + 0xa8 + (uint64_t)k * 0x30 + 0x22, &id, 2) && id) (*autos)++;
+    }
+    return 1;
+}
+
+static int palette_arts(const uint16_t live[MP_PALETTE_SLOTS]) {
+    int n = 0;
+    for (int k = 0; k < MP_PALETTE_SLOTS; k++) n += live[k] != 0;
+    return n;
+}
+
+// The status holder of the character in `slot`, 0 while it is fused: the Ouroboros has a holder and Arts of its own.
+static uint64_t palette_holder(Cpu *c, uint64_t g, int slot) {
+    uint32_t h = mp_member_of(g, slot);
+    return h && mp_body_of(g, slot) == h ? mp_statuses(c, h) : 0;
+}
+
+// Builds the palette again from the record, as the game's battle set-up does. 0 for a holder of another kind.
+static int palette_rebuild(Cpu *c, uint64_t st) {
+    if (!st || world_rd64(world_rd64(st) + 0x570) != MOD_MAIN_BASE + FN_PALETTE_BUILD) return 0;
+    rt_call(c, MOD_MAIN_BASE + FN_REBUILD_ENH, 2, st, (uint64_t)1);
+    rt_call(c, MOD_MAIN_BASE + FN_PALETTE_BUILD, 1, st);
+    return 1;
+}
+
+static int same_arts(const uint8_t *a, const uint8_t *b) {
+    uint16_t x[MP_BUILD_ARTS] = {0}, y[MP_BUILD_ARTS] = {0};
+    return mp_build_arts(a, x) == mp_build_arts(b, y) && !memcmp(x, y, sizeof x);
+}
+
+// Once a second in a battle, from its second second on: the palette of every party character against the Arts of
+// its record (this player's own build for a character this player holds, the holder's for another member's). An
+// empty palette is built again, at most three times a battle; so is one that differs on a character that just came
+// back to this player (`back`). Any other difference is only logged: the game leaves Arts off a palette for reasons
+// of its own. `arts`/`arts_n` are the records' Arts, read under build_lock by the caller.
+static void palettes_check(Cpu *c, uint64_t g, const MpView *v, int i, const MpPose *me, uint64_t now,
+                           uint16_t arts[MP_BUILDS][MP_BUILD_ARTS], const int arts_n[MP_BUILDS], const int chr[MP_BUILDS]) {
+    if (!(me->flags & MP_POSE_BATTLE)) {
+        builds.battle_ns = 0;
+        memset(builds.tries, 0, sizeof builds.tries);
+        memset(builds.said, 0, sizeof builds.said);
+        return;
+    }
+    if (!builds.battle_ns) builds.battle_ns = now | 1;
+    if (i < 0 || mp_elapsed_ns(now, builds.battle_ns) < SEC_NS || mp_elapsed_ns(now, builds.check_ns) < SEC_NS) return;
+    builds.check_ns = now;
+    int lead = mp_slot_of(me->chr);
+    for (int s = 0; s < mp_chars(v->party.mode); s++) {
+        int holder = v->party.owner[s], mine = holder == i;
+        uint64_t st = holder >= 0 && arts_n[s] >= 0 ? palette_holder(c, g, s) : 0;
+        uint16_t live[MP_PALETTE_SLOTS];
+        int autos = 0;
+        if (!st || !palette_read(st, live, &autos)) continue;
+        // Another member's build is in the record only once it was applied (the roster settled and it arrived).
+        if (!mine && !mp_name_eq(builds.owner_name[s], v->party.m[holder].name)) continue;
+        int state = mp_palette_check(arts[s], arts_n[s], live);
+        const char *who = mp_char_name(v->party.mode, s), *whose = mine ? "this player" : v->party.m[holder].name;
+        if (state == MP_PALETTE_OK) {
+            if (builds.back[s]) rt_log("mp: %s (chr %d) is this player's again: its palette has the %d arts of the own build", who, chr[s], arts_n[s]);
+            builds.back[s] = 0;
+            continue;
+        }
+        uint8_t set_up = 0;
+        plat_mem_read(st + ST_INCAP_OFF, &set_up, 1);
+        int seconds = (int)(mp_elapsed_ns(now, builds.battle_ns) / SEC_NS), had = palette_arts(live);
+        int rebuild = state == MP_PALETTE_EMPTY || (mine && builds.back[s]);
+        if (!rebuild) {
+            if (!(builds.said[s] & PAL_SAID_DIFFERS))
+                rt_log("mp: %s (chr %d) has %d arts on its palette and %d in the build of %s: left as it is", who, chr[s], had, arts_n[s], whose);
+            builds.said[s] |= PAL_SAID_DIFFERS;
+            continue;
+        }
+        if (builds.tries[s] >= 3) {
+            if (!(builds.said[s] & PAL_SAID_GAVE_UP))
+                rt_log("mp: %s (chr %d) still has %d of the %d arts of the build of %s after 3 rebuilds: left as it is", who, chr[s], had, arts_n[s], whose);
+            builds.said[s] |= PAL_SAID_GAVE_UP;
+            continue;
+        }
+        if (!palette_rebuild(c, st)) continue;
+        builds.tries[s]++;
+        int now_autos = 0, read = palette_read(st, live, &now_autos);
+        rt_log("mp: %s (chr %d) had %s palette %d s into this battle (%d arts, %d auto-attack steps; set up for the battle by the game: %s%s): "
+               "rebuilt from the build of %s, now %d of %d arts and %d auto-attack steps (rebuild %d)",
+               who, chr[s], state == MP_PALETTE_EMPTY ? "an empty" : "another build's", seconds, had, autos, set_up & 1 ? "yes" : "no",
+               s == lead ? (me->flags & MP_POSE_DRAWN ? ", weapon drawn" : ", weapon not drawn") : "", whose,
+               read ? palette_arts(live) : -1, arts_n[s], now_autos, builds.tries[s]);
+    }
+}
+
 void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
     int i = v->party.mode == (mp_mode_fr ? MP_MODE_FR : MP_MODE_BASE) ? mp_me_in(&v->party) : -1;
     int hero_lock = v->party.n > 0 && v->party.mode == MP_MODE_BASE && i >= 0 && v->party.owner[6] >= 0 &&
@@ -1061,7 +1243,10 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
     __atomic_store_n(&hero_locked_flag, hero_lock, __ATOMIC_RELAXED);
     builds.again |= party_roster_changed(&builds.last, &v->party);
     builds.last = v->party;
-    if (i < 0 && !swapped && !hero_swapped) return;
+    if (i < 0 && !swapped && !hero_swapped) {
+        builds.battle_ns = 0;
+        return;
+    }
     uint64_t data = mp_game_system(g, SYS_DATA);
     if (!data || (me->flags & MP_POSE_PAUSED) || mp_in_chain()) return;
     int in_battle = (me->flags & MP_POSE_BATTLE) != 0;
@@ -1070,6 +1255,10 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
     for (int s = 0; s < MP_BUILDS; s++) local_chr[s] = mp_slot_chr(g, s);
     uint8_t refresh_chr[MP_BUILDS] = {0};
     uint8_t rebuild_enh[MP_BUILDS] = {0};
+    uint8_t rebuild_pal[MP_BUILDS] = {0};   // a build with other Arts went into the record during a battle
+    uint8_t returned[MP_BUILDS] = {0};      // the character (its id) came back to this player with its own build
+    uint16_t arts[MP_BUILDS][MP_BUILD_ARTS];
+    int arts_n[MP_BUILDS];                  // the Arts of each slot's record after this tick, -1 without a record
     int want_hero_entity = -1;   // -1 no change, 0 remove, >6 spawn this Hero
 
     uint64_t now = plat_now_ns();
@@ -1094,14 +1283,19 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
     for (int s = 0; s < MP_BUILDS; s++) {
         int holder = i < 0 ? -1 : v->party.owner[s], bit = 1 << s;
         const char *holder_name = holder >= 0 && holder != i ? v->party.m[holder].name : "";
+        // While a party forms a character can pass through several hands within a second. A holder's build goes
+        // into the record only once that holder has stayed (mp_build_gate); the way back below never waits.
+        int settled = mp_build_gate(&builds.gate, &v->party, i, s, now);
         // If ownership moved away (to us, unowned, or Peer A -> Peer B), restore own[s] first.
         if ((swapped & bit) && (!*holder_name || !mp_name_eq(builds.owner_name[s], holder_name))) {
             uint8_t *old_rec = build_rec_ptr(data, own_chr[s]);
             if (old_rec) {
                 if (!in_battle && build_look_changed(old_rec, own[s]) && own_chr[s] == local_chr[s])
                     refresh_chr[s] = own_chr[s];
+                if (in_battle && !same_arts(old_rec, own[s])) rebuild_pal[s] = 1;
                 memcpy(old_rec, own[s], MP_BUILD_BYTES);
                 if (in_battle) rebuild_enh[s] = 1;
+                if (holder == i) returned[s] = own_chr[s];
             }
             swapped &= (uint8_t)~bit;
             own_chr[s] = 0;
@@ -1127,6 +1321,7 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
             }
         } else {
             uint8_t peer_chr = 0;
+            if (!settled) continue;   // the build stays with the client until the holder has
             if (!mp_client_build_take(s, holder_name, &peer_chr, builds.got) || mp_slot_of(peer_chr) != s) continue;
             uint8_t *rec = build_rec_ptr(data, peer_chr);
             if (!rec) continue;
@@ -1152,6 +1347,7 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
             int rec_chg = memcmp(rec, builds.got, MP_BUILD_BYTES) != 0;
             if (rec_chg) {
                 int look = build_look_changed(rec, builds.got);
+                if (in_battle && !same_arts(rec, builds.got)) rebuild_pal[s] = 1;
                 memcpy(rec, builds.got, MP_BUILD_BYTES);
                 if (!in_battle && look && local_chr[s] == peer_chr) refresh_chr[s] = peer_chr;
             }
@@ -1168,6 +1364,10 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
             want_hero_entity = target;
         }
     }
+    for (int s = 0; s < MP_BUILDS; s++) {
+        const uint8_t *rec = build_rec_ptr(data, local_chr[s]);
+        arts_n[s] = rec ? mp_build_arts(rec, arts[s]) : -1;
+    }
     plat_mutex_unlock(&build_lock);
     if (want_hero_entity >= 0) hero_entity_swap(c, g, data, want_hero_entity);
     for (int s = 0; s < MP_BUILDS; s++) {
@@ -1176,7 +1376,23 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
             uint64_t st = mp_statuses(c, mp_body_of(g, s));
             if (st) rt_call(c, MOD_MAIN_BASE + FN_REBUILD_ENH, 2, st, (uint64_t)1);
         }
+        // The palette is the game's own copy of the record's Arts (palettes_check): in a battle it is built again
+        // for a build with other Arts and for every character that comes back to this player. Outside a battle
+        // the game builds it from the record when it sets the character up for the next one.
+        const char *who = mp_char_name(v->party.mode, s);
+        uint64_t st = in_battle && (rebuild_pal[s] || returned[s]) ? palette_holder(c, g, s) : 0;
+        uint16_t live[MP_PALETTE_SLOTS] = {0};
+        int autos = 0, rebuilt = st && palette_rebuild(c, st) && palette_read(st, live, &autos);
+        if (returned[s]) {
+            builds.back[s] = 1;   // palettes_check looks again a second into the battle, and a second after this
+            builds.check_ns = now;
+            if (rebuilt) rt_log("mp: %s (chr %d) is this player's again: own build restored, palette rebuilt (%d arts)", who, returned[s], palette_arts(live));
+            else rt_log("mp: %s (chr %d) is this player's again: own build restored (%d arts), palette %s", who, returned[s], arts_n[s] < 0 ? 0 : arts_n[s],
+                        in_battle ? "not rebuilt (no status holder of its own now)" : "built from it when the next battle starts");
+        }
+        else if (rebuilt) rt_log("mp: %s (chr %d) has other Arts in its build now: palette rebuilt in this battle (%d arts)", who, local_chr[s], palette_arts(live));
     }
+    palettes_check(c, g, v, i, me, now, arts, arts_n, local_chr);
     if (send_due && !in_battle) {
         builds.last_out_ns = now;
         builds.again = 0;

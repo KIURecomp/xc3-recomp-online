@@ -259,6 +259,22 @@ site tick main b8c224 d1001108 f9403289 cb080129 d37ffd29 cb090908
 site tick main b8c32c d1001108 f94032c9 cb080129 d37ffd29 cb090908
 # A character's model swap removes its components and only then ends its motion states. End them first: the action state's exit reads the MotionComponent.
 site tick main bcf138 97d1ce97 @call:f08
+# The battle actor's motion update starts the auto-attack or Art state a motion's tags name, and both read the palette
+# entry's Arts record unchecked. The hook makes the state change unless that entry lies outside the table (mp_combat.c, mp_game_attack_state).
+site tick main 1c9010 94000071 @call:f18
+# The battle system asks its defeat check every tick. In a party the hook answers no while another member's character
+# stands in the fight: the check's rule for a controlled character that is down would end this game's battle alone (mp_combat.c, mp_game_defeat_check).
+site tick main 19d87c 94000053 @call:f28
+# The jump a game over starts reads the story battle's retry point twice (w8) and opens the Game Over menu when there
+# is one. In a party the hook makes it none, so every member's game goes back to its landmark (mp_combat.c, mp_game_retry_point).
+site tick main d28138 7940b008 7940b008 @call:e28
+site tick main d28320 7940b008 7940b008 @call:e28
+# The field manager requests a hit on every actor standing in a field when the field ticks. The hook lets the game of
+# the member who plays the field's caster decide a healing tick on a party character (mp_combat.c, mp_game_field_hit).
+site tick main 227630 97ff87f2 @call:dc8
+# The battle tutorial reads the controlled character's Healing Ring bit every tick. The hook also sets it while a
+# member's field heals the character (mp_combat.c, mp_game_field_bit).
+site tick main 19ee2c 9401128b @call:dc0
 # The hit result already holds full damage. Limit only the HP subtraction on a follower until the owner confirms defeat.
 site tick main 1d69cc 2a1903e1 2a1903e1 @call:ed0
 

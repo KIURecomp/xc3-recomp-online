@@ -247,3 +247,141 @@ int mp_party_pick(const MpParty *p, int i, unsigned avoid) {
         if (p->owner[c] == i && !(avoid >> c & 1)) return c;
     return -1;
 }
+
+unsigned mp_party_standing(const MpParty *p, int holder, const MpPose *pose) {
+    unsigned up = 0;
+    if (holder < 0 || holder >= p->n) return 0;
+    for (int j = 0; j < pose->mates_n; j++) {
+        const MpMate *m = &pose->mates[j];
+        if (m->slot < 0 || m->slot >= mp_chars(p->mode) || p->owner[m->slot] != holder) continue;
+        if (p->mode == MP_MODE_BASE && m->slot == 6) continue;
+        if (m->hp) up |= 1u << m->slot;
+    }
+    return up;
+}
+
+int mp_field_heal(int target_remote, int source_mine, int source_remote) {
+    if (target_remote) return source_mine ? MP_FIELD_SEND : MP_FIELD_DROP;
+    return source_remote ? MP_FIELD_DROP : MP_FIELD_KEEP;
+}
+
+// ---- who shows a party character that another member plays (mp.h, MpShow)
+
+int mp_show_near(int was_near, float dist2) {
+    float limit = was_near ? MP_SHOW_LEAVE_M : MP_SHOW_ENTER_M;
+    return dist2 <= limit * limit;
+}
+
+int mp_show_step(MpShow *s, int wanted, float gap, uint64_t now_ns) {
+    const uint64_t fade = MP_SHOW_FADE_MS * 1000000ull, dwell = MP_SHOW_DWELL_MS * 1000000ull;
+    uint64_t age = now_ns > s->since_ns ? now_ns - s->since_ns : 0, since = now_ns;
+    int next = s->state;
+    switch (s->state) {
+    case MP_SHOW_AI:
+        // A short gap is blended, which shows nothing, so it never waits. A fade does: without the wait a member
+        // whose pose comes and goes would make the character blink.
+        if (wanted && gap <= MP_SHOW_BLEND_M) next = MP_SHOW_PEER;
+        else if (wanted && (!s->released_ns || now_ns - s->released_ns >= dwell)) next = MP_SHOW_AI_OUT;
+        break;
+    case MP_SHOW_AI_OUT:
+        if (age >= fade) next = wanted ? MP_SHOW_PEER_IN : MP_SHOW_AI_IN;
+        break;
+    case MP_SHOW_PEER_IN:
+        if (!wanted) next = MP_SHOW_PEER_OUT, since = now_ns - (fade - (age < fade ? age : fade));   // from the opacity it has
+        else if (age >= fade) next = MP_SHOW_PEER;
+        break;
+    case MP_SHOW_PEER:
+        if (!wanted) next = gap <= MP_SHOW_WALK_M ? MP_SHOW_AI : MP_SHOW_PEER_OUT;
+        break;
+    case MP_SHOW_PEER_OUT:
+        if (age >= fade) next = wanted ? MP_SHOW_PEER_IN : MP_SHOW_AI_IN;
+        break;
+    case MP_SHOW_AI_IN:
+        if (age >= fade) next = MP_SHOW_AI;
+        break;
+    default:
+        next = MP_SHOW_AI;
+    }
+    if (next == s->state) return next;
+    if ((next == MP_SHOW_AI && s->state == MP_SHOW_PEER) || next == MP_SHOW_AI_IN) s->released_ns = now_ns | 1;
+    s->state = (uint8_t)next;
+    s->since_ns = since;
+    return next;
+}
+
+float mp_show_alpha(const MpShow *s, uint64_t now_ns) {
+    float t = now_ns > s->since_ns ? (float)(now_ns - s->since_ns) / (MP_SHOW_FADE_MS * 1e6f) : 0.0f;
+    if (t > 1.0f) t = 1.0f;
+    if (s->state == MP_SHOW_AI_OUT || s->state == MP_SHOW_PEER_OUT) return 1.0f - t;
+    if (s->state == MP_SHOW_PEER_IN || s->state == MP_SHOW_AI_IN) return t;
+    return 1.0f;
+}
+
+int mp_show_ai_only(int mode, int slot, int watching) { return watching || (mode == MP_MODE_BASE && slot == 6); }
+
+int mp_pose_watches(const MpPose *pose, int slot) {
+    if (pose->watching) return 1;
+    if (!pose->mates_n || slot < 0) return 0;   // no report (outside a party, or in a scene): only their word counts
+    for (int j = 0; j < pose->mates_n; j++)
+        if (pose->mates[j].slot == slot) return 0;
+    return 1;
+}
+
+int mp_show_waits(int scene, uint64_t waited_ms) { return !scene || waited_ms < MP_SHOW_SCENE_MS; }
+
+const char *mp_claim(MpClaims *claims, uint32_t body, const char *who) {
+    if (!body) return NULL;
+    for (int i = 0; i < claims->n; i++)
+        if (claims->body[i] == body) return mp_name_eq(claims->who[i], who) ? NULL : claims->who[i];
+    if (claims->n == MP_CLAIMS) return NULL;
+    claims->body[claims->n] = body;
+    strncpy(claims->who[claims->n], who, MP_NAME - 1);
+    claims->who[claims->n++][MP_NAME - 1] = 0;
+    return NULL;
+}
+
+// ---- character builds while a party forms (mp.h)
+
+int mp_build_gate(MpBuildGate *gate, const MpParty *p, int me, int slot, uint64_t now_ns) {
+    if (slot < 0 || slot >= MP_CHARS) return 0;
+    int holder = me >= 0 && me < p->n && slot < mp_chars(p->mode) ? p->owner[slot] : -1;
+    const char *name = holder >= 0 && holder < p->n && holder != me ? p->m[holder].name : "";
+    if (!mp_name_eq(gate->holder[slot], name)) {
+        strncpy(gate->holder[slot], name, MP_NAME - 1);
+        gate->holder[slot][MP_NAME - 1] = 0;
+        gate->since_ns[slot] = now_ns;
+    }
+    return *name && now_ns > gate->since_ns[slot] && now_ns - gate->since_ns[slot] >= MP_BUILD_SETTLE_MS * 1000000ull;
+}
+
+int mp_watch_settled(uint64_t *since_ns, int none, uint64_t now_ns) {
+    if (!none) {
+        *since_ns = 0;
+        return 0;
+    }
+    if (!*since_ns) *since_ns = now_ns | 1;
+    return now_ns > *since_ns && now_ns - *since_ns >= MP_BUILD_SETTLE_MS * 1000000ull;
+}
+
+int mp_build_arts(const uint8_t *rec, uint16_t arts[MP_BUILD_ARTS]) {
+    int cls = rec[8], n = 0;
+    if (cls < 1 || cls > 64) return 0;
+    const uint8_t *entry = rec + (size_t)(cls - 1) * 0xc0;
+    for (int k = 0; k < MP_BUILD_ARTS; k++) {
+        uint16_t id;
+        memcpy(&id, entry + (k ? 0x2c + 4 * (k - 1) : 0x28), sizeof id);
+        if (id && id != 0xffff) arts[n++] = id;
+    }
+    return n;
+}
+
+int mp_palette_check(const uint16_t *arts, int n, const uint16_t live[MP_PALETTE_SLOTS]) {
+    int set = 0, missing = 0;
+    for (int s = 0; s < MP_PALETTE_SLOTS; s++) set += live[s] != 0;
+    for (int k = 0; k < n; k++) {
+        int found = 0;
+        for (int s = 0; s < MP_PALETTE_SLOTS; s++) found |= live[s] == arts[k];
+        missing += !found;
+    }
+    return n && !set ? MP_PALETTE_EMPTY : missing ? MP_PALETTE_DIFFERS : MP_PALETTE_OK;
+}

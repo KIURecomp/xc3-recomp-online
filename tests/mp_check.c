@@ -328,6 +328,7 @@ static void wire(void) {
     pose.orders[0][0] = 7, pose.orders[1][MP_ORDERS - 1] = 3;
     pose.story = 1234, pose.presses = 7, pose.press_ring[6] = 0x400, pose.press_ring[0] = 0x8000;
     pose.event_id = 10005, pose.event_held = 4, pose.event_follower = 1;
+    pose.watching = 1;
     pose.tp[6] = 341, pose.chain_score = 130, pose.chain_scored = 3, pose.chain_checked = 2, pose.chain_ended = 1, pose.chain_used_mask = 0x15, pose.chain_alive_mask = 0x7f, pose.set = 0xfeed;
     strcpy(pose.picker, "Picker");
     snprintf(pose.event, sizeof pose.event, "ev01010100");
@@ -386,6 +387,9 @@ static void wire(void) {
           back.chain_checked == 2 && back.chain_ended && back.orders[1][MP_ORDERS - 1] == 3 && back.chain_pair[0] == 3 && back.chain_pair[1] == 4);
     MpPose confirmed = back;
     CHECK(back.event_id == 10005 && back.event_held == 4 && back.event_follower == 1);
+    MpPose playing = back;                                       // a member who watched takes a character: sent at once
+    playing.watching = 0;
+    CHECK(back.watching == 1 && mp_pose_needs_keyframe(&back, &playing));
     confirmed.event_held = 0;
     CHECK(mp_pose_needs_keyframe(&back, &confirmed));
     confirmed = back;
@@ -1953,8 +1957,227 @@ static void relay(void) {
     mp_relay_stop();
 }
 
+// A party battle goes on for a member who is down while another member's character stands (mp_party_standing).
+static void standing(void) {
+    MpParty p;
+    MpMember ann = member("Ann", 1 << NOAH | 1 << EUNIE | 1 << LANZ | 1 << HERO, NOAH);
+    mp_party_new(&p, MP_MODE_BASE, &ann);
+    memset(p.owner, -1, sizeof p.owner);
+    p.n = 3;
+    p.m[1] = member("Bea", 0, EUNIE), p.m[2] = member("Dee", 0, -1);
+    p.owner[NOAH] = 0, p.owner[EUNIE] = 1, p.owner[HERO] = 2;
+    MpPose bea = {.mates_n = 1, .mates = {{.slot = EUNIE, .hp = 228}}};
+    CHECK(mp_party_standing(&p, 1, &bea) == 1u << EUNIE);
+    bea.mates[0].hp = 0;                                         // down
+    CHECK(mp_party_standing(&p, 1, &bea) == 0);
+    bea.mates[0] = (MpMate){.slot = NOAH, .hp = 300};            // a character she does not hold
+    CHECK(mp_party_standing(&p, 1, &bea) == 0);
+    bea.mates[0] = (MpMate){.slot = MP_CHARS, .hp = 300};        // no such slot
+    CHECK(mp_party_standing(&p, 1, &bea) == 0 && mp_party_standing(&p, -1, &bea) == 0 && mp_party_standing(&p, 3, &bea) == 0);
+    MpPose dee = {.mates_n = 1, .mates = {{.slot = HERO, .hp = 500}}};
+    CHECK(mp_party_standing(&p, 2, &dee) == 0);                  // the base game's Hero fights by itself
+    MpPose ann_pose = {.mates_n = 2, .mates = {{.slot = NOAH, .hp = 0}, {.slot = LANZ, .hp = 1}}};
+    p.owner[LANZ] = 0;
+    CHECK(mp_party_standing(&p, 0, &ann_pose) == 1u << LANZ);
+}
+
+// The game of the member who plays a healing field's caster decides its ticks on the other members' characters and
+// sends them; no other game counts them (mp_field_heal): Bea's Eunie lays a Healing Ring, Ann's Noah stands in it.
+static void field_heal(void) {
+    CHECK(mp_field_heal(1, 1, 0) == MP_FIELD_SEND);   // Bea's game: the tick on her copy of Noah goes to Ann
+    CHECK(mp_field_heal(0, 0, 1) == MP_FIELD_DROP);   // Ann's game: her copy of the ring, if it has one, does not heal Noah again
+    CHECK(mp_field_heal(1, 0, 1) == MP_FIELD_DROP);   // Cal's game: neither character is his
+    CHECK(mp_field_heal(0, 1, 0) == MP_FIELD_KEEP);   // Bea's game: her own Eunie in her own ring, as in the single-player game
+    CHECK(mp_field_heal(0, 0, 0) == MP_FIELD_KEEP);   // a caster no member plays heals this game's character here
+    CHECK(mp_field_heal(1, 0, 0) == MP_FIELD_DROP);   // and another member's character on that member's game
+}
+
+// The hand-over of a party character's body between this game's AI and the member who plays it (MpShow). Ann's game
+// has Eunie, whom Bea plays.
+static void show(void) {
+    const uint64_t ms = 1000000ull, t0 = 5000 * ms;
+    // A member at the limit of sight: shown from 140 m, kept to 150 m.
+    CHECK(!mp_show_near(0, 141.0f * 141.0f) && mp_show_near(0, 140.0f * 140.0f));
+    CHECK(mp_show_near(1, 149.0f * 149.0f) && mp_show_near(1, 150.0f * 150.0f) && !mp_show_near(1, 151.0f * 151.0f));
+    int near = 0, changes = 0;
+    for (int i = 0; i < 200; i++) {                              // Bea walks back and forth across 145 m
+        int next = mp_show_near(near, (i & 1 ? 147.0f : 143.0f) * (i & 1 ? 147.0f : 143.0f));
+        changes += next != near, near = next;
+    }
+    CHECK(changes == 0);
+
+    // Bea comes near while Ann's Eunie stands 80 m from hers: the AI's body fades out where it is, then fades in at
+    // Bea's; it never slides between the two.
+    MpShow s = {0};
+    CHECK(mp_show_alpha(&s, t0) == 1.0f && !mp_show_follows(&s));
+    CHECK(mp_show_step(&s, 0, 80, t0) == MP_SHOW_AI);
+    CHECK(mp_show_step(&s, 1, 80, t0) == MP_SHOW_AI_OUT && mp_show_alpha(&s, t0) == 1.0f && !mp_show_follows(&s));
+    CHECK(mp_show_step(&s, 1, 80, t0 + 125 * ms) == MP_SHOW_AI_OUT && mp_show_alpha(&s, t0 + 125 * ms) == 0.5f);
+    CHECK(mp_show_step(&s, 1, 0, t0 + 250 * ms) == MP_SHOW_PEER_IN && mp_show_alpha(&s, t0 + 250 * ms) == 0.0f && mp_show_follows(&s));
+    CHECK(mp_show_step(&s, 1, 0, t0 + 375 * ms) == MP_SHOW_PEER_IN && mp_show_alpha(&s, t0 + 375 * ms) == 0.5f);
+    CHECK(mp_show_step(&s, 1, 0, t0 + 500 * ms) == MP_SHOW_PEER && mp_show_alpha(&s, t0 + 500 * ms) == 1.0f);
+    CHECK(mp_show_step(&s, 1, 100, t0 + 9000 * ms) == MP_SHOW_PEER);   // following: the gap to Ann means nothing
+
+    // Bea leaves sight 150 m away: the body fades out where she was last seen and in with Ann's party.
+    uint64_t t1 = t0 + 10000 * ms;
+    CHECK(mp_show_step(&s, 0, 150, t1) == MP_SHOW_PEER_OUT && mp_show_alpha(&s, t1) == 1.0f && !mp_show_follows(&s));
+    CHECK(mp_show_step(&s, 0, 150, t1 + 100 * ms) == MP_SHOW_PEER_OUT);
+    CHECK(mp_show_step(&s, 0, 150, t1 + 250 * ms) == MP_SHOW_AI_IN && mp_show_alpha(&s, t1 + 250 * ms) == 0.0f);
+    CHECK(mp_show_step(&s, 0, 2, t1 + 500 * ms) == MP_SHOW_AI && mp_show_alpha(&s, t1 + 500 * ms) == 1.0f);
+
+    // She is back at once, far from the body: the fade waits out the dwell, so the character cannot blink.
+    CHECK(mp_show_step(&s, 1, 80, t1 + 600 * ms) == MP_SHOW_AI);
+    CHECK(mp_show_step(&s, 1, 80, t1 + 1249 * ms) == MP_SHOW_AI);
+    CHECK(mp_show_step(&s, 1, 80, t1 + 1251 * ms) == MP_SHOW_AI_OUT);
+    // Gone again during the fade out: the body is still the AI's and fades back in where it stands.
+    CHECK(mp_show_step(&s, 0, 80, t1 + 1300 * ms) == MP_SHOW_AI_OUT);
+    CHECK(mp_show_step(&s, 0, 80, t1 + 1501 * ms) == MP_SHOW_AI_IN);
+    CHECK(mp_show_step(&s, 0, 80, t1 + 1751 * ms) == MP_SHOW_AI);
+
+    // Side by side (a scene or a battle ended): a gap within 6 m is blended, with no fade and no wait.
+    uint64_t t2 = t1 + 1800 * ms;
+    CHECK(mp_show_step(&s, 1, 6, t2) == MP_SHOW_PEER && mp_show_alpha(&s, t2) == 1.0f && mp_show_follows(&s));
+    // Her pose stops 12 m from Ann (she opened a scene): the AI takes the body where it stands and walks it back.
+    CHECK(mp_show_step(&s, 0, 12, t2 + 100 * ms) == MP_SHOW_AI && mp_show_alpha(&s, t2 + 100 * ms) == 1.0f);
+    CHECK(mp_show_step(&s, 1, 3, t2 + 116 * ms) == MP_SHOW_PEER);       // and back, blended: nothing to see
+
+    // She leaves while her character still fades in: it fades out from the opacity it has, not from full.
+    MpShow in = {.state = MP_SHOW_PEER_IN, .since_ns = t0};
+    CHECK(mp_show_step(&in, 0, 90, t0 + 100 * ms) == MP_SHOW_PEER_OUT);
+    float a = mp_show_alpha(&in, t0 + 100 * ms);
+    CHECK(a > 0.39f && a < 0.41f);
+    CHECK(mp_show_step(&in, 1, 0, t0 + 200 * ms) == MP_SHOW_PEER_IN && mp_show_alpha(&in, t0 + 200 * ms) == 0.0f);   // back: in at her place
+
+    // Whatever comes in, the opacity stays within 0..1 and one tick moves at most one state on.
+    MpShow any = {0};
+    for (uint64_t i = 0, t = t0; i < 4000; i++, t += 16 * ms) {
+        int before = any.state, wanted = (int)((i / 7 + i / 31) & 1), now = mp_show_step(&any, wanted, (float)(i % 200), t);
+        float alpha = mp_show_alpha(&any, t);
+        CHECK(now == any.state && now >= MP_SHOW_AI && now <= MP_SHOW_AI_IN && alpha >= 0.0f && alpha <= 1.0f);
+        CHECK(now == before || alpha == 0.0f || alpha == 1.0f || (before == MP_SHOW_PEER_IN && now == MP_SHOW_PEER_OUT));   // no jump in opacity
+    }
+
+    // Dee holds only the Hero and watches Cal's Lanz: her pose is at Lanz and reports the Hero. No body follows it,
+    // on any game, and no game draws her; the Hero is its game's AI's whoever holds it.
+    MpPose dee = {.chr = LANZ + 1, .mates_n = 1, .mates = {{.slot = HERO}}};
+    CHECK(mp_pose_watches(&dee, LANZ) && mp_show_ai_only(MP_MODE_BASE, HERO, 1) && mp_show_ai_only(MP_MODE_BASE, LANZ, 1));
+    MpPose cal = {.chr = LANZ + 1, .mates_n = 2, .mates = {{.slot = LANZ}, {.slot = SENA}}};
+    CHECK(!mp_pose_watches(&cal, LANZ) && !mp_show_ai_only(MP_MODE_BASE, LANZ, 0) && mp_show_ai_only(MP_MODE_BASE, HERO, 0));
+    CHECK(!mp_show_ai_only(MP_MODE_FR, 5, 0) && mp_show_ai_only(MP_MODE_FR, 5, 1));
+    MpPose eve = {.chr = NOAH + 1};                              // outside a party: reports nobody, controls Noah
+    CHECK(!mp_pose_watches(&eve, NOAH));
+    eve.watching = 1;                                            // a watcher with no character at all says so
+    CHECK(mp_pose_watches(&eve, NOAH));
+    // Bea is near but her pose has no place for Eunie: the body waits where it is through a pause, a lesson card
+    // or a battle start however long, and through a story scene of hers for 30 s.
+    CHECK(mp_show_waits(0, 0) && mp_show_waits(0, 3600000) && mp_show_waits(1, 29999) && !mp_show_waits(1, 30000));
+
+    // One mover a body and frame: Bea moves Eunie's body, Ann her own Noah; Dee, who watches Lanz, must not also
+    // move the body Cal moves.
+    MpClaims claims = {0};
+    CHECK(!mp_claim(&claims, 0x48, "Bea") && !mp_claim(&claims, 0x48, "bea") && !mp_claim(&claims, 0x41, "Ann"));
+    CHECK(!mp_claim(&claims, 0x4a, "Cal"));
+    const char *other = mp_claim(&claims, 0x4a, "Dee");
+    CHECK(other && !strcmp(other, "Cal") && claims.n == 3);
+    CHECK(!mp_claim(&claims, 0, "Dee"));                         // no body
+    claims.n = 0;                                                // the next frame
+    CHECK(!mp_claim(&claims, 0x4a, "Dee"));
+}
+
+// A party that forms in steps, as in the five-game run: Ann (Noah) and Bea (Eunie), then Dee, whose game is at Lanz,
+// then Cal, whose game is at Lanz too. Lanz passes through Ann's, Dee's and Cal's hands within a second or two.
+static void builds(void) {
+    const uint64_t ms = 1000000, settle = MP_BUILD_SETTLE_MS * ms;
+    int early = 1 << NOAH | 1 << EUNIE | 1 << LANZ | 1 << HERO;
+    MpMember ann = member("Ann", early, NOAH), bea = member("Bea", early, EUNIE), dee = member("Dee", early, LANZ), cal = member("Cal", early, LANZ);
+    MpParty p;
+    mp_party_new(&p, MP_MODE_BASE, &ann);
+    CHECK(mp_party_join(&p, &bea) == 1 && p.owner[LANZ] == 0 && p.owner[EUNIE] == 1);
+    // The share-out gives a third member the character their game is at: Dee plays Lanz until Cal comes.
+    CHECK(mp_party_join(&p, &dee) == 2 && p.owner[LANZ] == 2 && mp_party_pick(&p, 2, 0) == LANZ);
+    // Cal joins: Lanz is in Dee's hand, so Cal gets what is left and has no character to play for the moment.
+    CHECK(mp_party_join(&p, &cal) == 3 && p.owner[LANZ] == 2 && mp_party_pick(&p, 3, 0) == -1);
+
+    // Cal's game, from its first roster on. Noah's and Eunie's holders stay: their builds apply after the wait.
+    // Lanz is Dee's for 400 ms: Dee's build is never written over Cal's record.
+    MpBuildGate gate = {0};
+    uint64_t t = 5000 * ms, watch = 0;
+    CHECK(!mp_build_gate(&gate, &p, 3, LANZ, t) && !mp_build_gate(&gate, &p, 3, NOAH, t) && !mp_build_gate(&gate, &p, 3, EUNIE, t) &&
+          !mp_build_gate(&gate, &p, 3, HERO, t));
+    CHECK(!mp_watch_settled(&watch, mp_party_pick(&p, 3, 0) < 0, t));
+    t += 400 * ms;
+    CHECK(!mp_build_gate(&gate, &p, 3, LANZ, t) && !mp_watch_settled(&watch, 1, t));
+    // Dee gives Lanz to Cal and keeps the Hero (the run's two trades): Cal plays Lanz, Dee watches.
+    CHECK(mp_party_trade(&p, 2, LANZ, 3, HERO) && p.owner[LANZ] == 3 && p.owner[HERO] == 2);
+    CHECK(mp_party_pick(&p, 3, 0) == LANZ && mp_party_pick(&p, 2, 0) == -1);
+    CHECK(!mp_build_gate(&gate, &p, 3, LANZ, t) && !mp_watch_settled(&watch, mp_party_pick(&p, 3, 0) < 0, t) && !watch);
+    t += settle;
+    CHECK(!mp_build_gate(&gate, &p, 3, LANZ, t));                // Cal's own character: never another's build
+    CHECK(mp_build_gate(&gate, &p, 3, NOAH, t) && mp_build_gate(&gate, &p, 3, EUNIE, t));
+    CHECK(!mp_build_gate(&gate, &p, 3, HERO, t));                // the Hero went to Dee at the trade: its wait began there
+    CHECK(mp_build_gate(&gate, &p, 3, HERO, t + settle));
+    CHECK(!mp_build_gate(&gate, &p, 3, MIO, t) && !mp_build_gate(&gate, &p, -1, NOAH, t) && !mp_build_gate(&gate, &p, 3, -1, t) &&
+          !mp_build_gate(&gate, &p, 3, MP_CHARS, t));            // nobody's, outside the party, no such slot
+    CHECK(!mp_build_gate(&gate, &p, 3, NOAH, t + ms));           // ... and that look from outside reset Noah's wait
+
+    // Bea's game: Lanz is Ann's, then Dee's, then Cal's. Each holder waits its own time; a holder who stays is applied.
+    MpBuildGate bea_gate = {0};
+    MpParty q;
+    mp_party_new(&q, MP_MODE_BASE, &ann);
+    mp_party_join(&q, &bea);
+    t = 1000 * ms;
+    CHECK(!mp_build_gate(&bea_gate, &q, 1, NOAH, t));
+    CHECK(!mp_build_gate(&bea_gate, &q, 1, LANZ, t) && mp_build_gate(&bea_gate, &q, 1, LANZ, t + settle));
+    mp_party_join(&q, &dee);
+    t += settle + 100 * ms;
+    CHECK(!mp_build_gate(&bea_gate, &q, 1, LANZ, t) && !mp_build_gate(&bea_gate, &q, 1, LANZ, t + settle - ms));
+    mp_party_join(&q, &cal);
+    CHECK(mp_party_trade(&q, 2, LANZ, 3, HERO));
+    t += 500 * ms;
+    CHECK(!mp_build_gate(&bea_gate, &q, 1, LANZ, t) && !strcmp(bea_gate.holder[LANZ], "Cal"));
+    CHECK(mp_build_gate(&bea_gate, &q, 1, LANZ, t + settle) && mp_build_gate(&bea_gate, &q, 1, NOAH, t));
+
+    // Dee's game: no character after the trade, a watcher once that has lasted.
+    uint64_t dee_watch = 0;
+    CHECK(!mp_watch_settled(&dee_watch, 1, t) && !mp_watch_settled(&dee_watch, 1, t + settle - ms) && mp_watch_settled(&dee_watch, 1, t + settle + ms));
+    CHECK(!mp_watch_settled(&dee_watch, 0, t + settle + ms) && !dee_watch && !mp_watch_settled(&dee_watch, 1, t + settle + 2 * ms));
+
+    // The Arts of a record: Lanz as Heavy Guard (class 5) with three Arts and the Talent Art, as at the start of
+    // the story; the entries of the classes he does not use do not count.
+    static uint8_t rec[MP_BUILD_BYTES];
+    uint16_t arts[MP_BUILD_ARTS] = {0}, live[MP_PALETTE_SLOTS] = {0};
+    CHECK(mp_build_arts(rec, arts) == 0);                        // no class
+    rec[8] = 65;
+    CHECK(mp_build_arts(rec, arts) == 0);
+    rec[8] = 5;
+    uint8_t *entry = rec + 4 * 0xc0;
+    memcpy(entry + 0x28, (uint16_t[]){54}, 2);                   // Talent Art
+    memcpy(entry + 0x2c, (uint16_t[]){44}, 2);
+    memcpy(entry + 0x30, (uint16_t[]){45}, 2);
+    memcpy(entry + 0x34, (uint16_t[]){46}, 2);
+    memcpy(entry + 0x38, (uint16_t[]){0xffff}, 2);               // an empty slot
+    memcpy(rec + 0x2c, (uint16_t[]){7}, 2);                      // class 1's Art
+    CHECK(mp_build_arts(rec, arts) == 4 && arts[0] == 54 && arts[1] == 44 && arts[2] == 45 && arts[3] == 46);
+    // The palette the game builds from it: Arts in slots 0..2, the Talent Art in slot 15.
+    CHECK(mp_palette_check(arts, 4, live) == MP_PALETTE_EMPTY);  // never set up for the battle: Cal's Lanz in the run
+    live[0] = 44, live[1] = 45, live[2] = 46, live[15] = 54;
+    CHECK(mp_palette_check(arts, 4, live) == MP_PALETTE_OK);
+    live[3] = 99;                                                // an Art more than the record has is the game's business
+    CHECK(mp_palette_check(arts, 4, live) == MP_PALETTE_OK);
+    live[1] = 61;                                                // another member's build is still on it
+    CHECK(mp_palette_check(arts, 4, live) == MP_PALETTE_DIFFERS);
+    memset(live, 0, sizeof live);
+    CHECK(mp_palette_check(arts, 0, live) == MP_PALETTE_OK);     // a record without Arts asks for none
+    rec[8] = 64;                                                 // the last class entry stays inside the record
+    CHECK(mp_build_arts(rec, arts) == 0);
+}
+
 int main(void) {
     party();
+    builds();
+    standing();
+    field_heal();
+    show();
     wire();
     motion_wire();
     pending_motion_wire();

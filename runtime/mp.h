@@ -265,10 +265,97 @@ typedef struct {
     uint16_t press_ring[MP_STORY_RING];   // recent button presses (oldest..newest indexed by presses % MP_STORY_RING)
     uint8_t presses;                      // total button press count (wraps at 256)
     uint32_t set;   // the last story event they played, over a checksum of the flags its run of scenes changed; 0 during one
+    uint8_t watching;               // 1: they hold no playable character and watch `chr`, which its holder moves
     uint8_t timed;
     uint32_t relay_offset_ms;   // adding this to sample_ms places it on the relay's monotonic clock
     uint32_t state_ms;          // native battle state can precede the latest motion at the relay
 } MpPose;
+
+// The characters member `holder` plays that its pose reports standing (HP above 0), one bit per party slot. The base
+// game's Hero is left out: its holder cannot play it, each game's AI does.
+unsigned mp_party_standing(const MpParty *p, int holder, const MpPose *pose);
+
+// What a game does with one healing tick of a field (a Healing Ring) on a party character standing in it. The game
+// of the member who plays the field's caster certainly has the field, and has the other members' characters where
+// their players put them: it alone decides the ticks on them and sends each to the character's holder with the other
+// heals (MP_FIELD_SEND; the tick itself is not applied to the local copy). Every other game drops the ticks its own
+// copy of that field would give (MP_FIELD_DROP), on its own characters too, so nothing counts twice. A tick on a
+// character of this game from a caster of this game, or from one no member plays (each game's own AI), stays the
+// game's own (MP_FIELD_KEEP). `target_remote`: another member plays the character and fights here. `source_mine`:
+// this game's member plays the caster. `source_remote`: another member plays the caster and fights here.
+enum { MP_FIELD_KEEP, MP_FIELD_DROP, MP_FIELD_SEND };
+int mp_field_heal(int target_remote, int source_mine, int source_remote);
+// How long after a member's field last healed a character that character still counts as standing in the field.
+#define MP_FIELD_INSIDE_MS 2500
+
+// ---- who shows a party character that another member plays (mp_party.c, pure). Each game has the character's body
+// in its own party: its AI moves the body until the member who plays the character is near, then the member's pose
+// does. MpShow is the hand-over between the two, one per party slot, so the body never jumps: over a short gap the
+// body is blended onto the new place, over a long one it fades out where it stands and fades in where it belongs.
+enum {
+    MP_SHOW_AI,         // the game's own AI moves the body
+    MP_SHOW_AI_OUT,     // the member came near: the body stands still where the AI left it and fades out
+    MP_SHOW_PEER_IN,    // the body is at the member's place and fades in
+    MP_SHOW_PEER,       // the body follows the member's pose
+    MP_SHOW_PEER_OUT,   // the member is gone: the body stands still where it was last seen and fades out
+    MP_SHOW_AI_IN,      // the body is back with this game's party, the AI moves it, and it fades in
+};
+enum { MP_SHOW_FADE_MS = 250, MP_SHOW_DWELL_MS = 1000, MP_SHOW_BLEND_MS = 300 };
+#define MP_SHOW_ENTER_M 140.0f   // a member this near is shown ...
+#define MP_SHOW_LEAVE_M 150.0f   // ... until they are this far, so a member at the limit does not flicker
+#define MP_SHOW_BLEND_M   6.0f   // the AI's body is at most this far from the member's place: blended, no fade
+#define MP_SHOW_WALK_M   20.0f   // the body is at most this far from this player when its member goes: the AI walks it back
+typedef struct {
+    uint8_t state;
+    uint64_t since_ns;      // when the state began
+    uint64_t released_ns;   // when the body last went back to the AI; a fade to the member waits MP_SHOW_DWELL_MS after it
+} MpShow;
+int mp_show_near(int was_near, float dist2);   // 1 while a member dist2 (metres squared) away counts as near
+// One tick. `wanted`: the member is near and reports this character. `gap`: metres from the body to where the other
+// side would have it (in MP_SHOW_AI the member's place, in MP_SHOW_PEER this player). Returns the state now.
+int mp_show_step(MpShow *s, int wanted, float gap, uint64_t now_ns);
+float mp_show_alpha(const MpShow *s, uint64_t now_ns);   // the body's opacity, 0..1
+// A body that only this game's AI may move, whatever a member's pose says: the base game's Hero (its holder cannot
+// play it), and every character in the pose of a member who only watches.
+int mp_show_ai_only(int mode, int slot, int watching);
+// Whether a player only watches, from their pose: they say so (`watching`), or the character they are at (party
+// slot `slot`) is not among the characters they report holding. A watcher's place is the watched character's, so
+// their pose never places a body and is never drawn as a figure.
+int mp_pose_watches(const MpPose *pose, int slot);
+// While the member is near but their pose has no place for the character: 1 to keep the body standing where it was
+// last seen. Without end for a pause, a lesson card or a battle start; MP_SHOW_SCENE_MS for a story scene of theirs.
+enum { MP_SHOW_SCENE_MS = 30000 };
+int mp_show_waits(int scene, uint64_t waited_ms);
+static inline int mp_show_follows(const MpShow *s) { return s->state == MP_SHOW_PEER_IN || s->state == MP_SHOW_PEER; }
+
+// The bodies moved in one frame and who moves each, to prove that no body has two movers (mp_party.c, pure).
+enum { MP_CLAIMS = 48 };
+typedef struct { int n; uint32_t body[MP_CLAIMS]; char who[MP_CLAIMS][MP_NAME]; } MpClaims;
+// `who` moves `body` this frame: NULL when nobody else does, else the name of the one who already moves it.
+const char *mp_claim(MpClaims *claims, uint32_t body, const char *who);
+
+// ---- character builds while a party forms, and the Arts a build gives (mp_party.c, pure; used by mp_sync.c)
+// While members join and trade, a character can change hands several times within a second. A holder's build is
+// written over this game's record of the character, and a watcher's game hands the character it controls to its
+// holder, only once the holder (or the lack of a character) has stayed the same for MP_BUILD_SETTLE_MS.
+enum { MP_BUILD_SETTLE_MS = 1500 };
+typedef struct { char holder[MP_CHARS][MP_NAME]; uint64_t since_ns[MP_CHARS]; } MpBuildGate;
+// One tick for party slot `slot` on member `me`'s game (-1 outside the party): 1 when another member holds the
+// character and has held it for MP_BUILD_SETTLE_MS, so their build may be applied. 0 for a character this member
+// holds, one nobody holds, and a holder that just changed.
+int mp_build_gate(MpBuildGate *gate, const MpParty *p, int me, int slot, uint64_t now_ns);
+// One tick: `none` is 1 while the roster leaves this member no character to play. 1 once that has lasted
+// MP_BUILD_SETTLE_MS: the member is a watcher. *since_ns is the caller's, 0 at the start.
+int mp_watch_settled(uint64_t *since_ns, int none, uint64_t now_ns);
+// The Arts the game puts on a character's palette from its PcRecord (main+0x1fd8a0 reads them at the character's
+// battle start): of the class in use (u8 at +8, entry of 0xc0 bytes), the Talent Art (u16 at entry +0x28, palette
+// slot 15) and six Arts (u16 at entry +0x2c, 4 apart, palette slots 0..5). Writes the ids that are set (not 0 or
+// 0xffff) to `arts` and returns their number; 0 for a record without a class.
+enum { MP_PALETTE_SLOTS = 16, MP_BUILD_ARTS = 7 };
+int mp_build_arts(const uint8_t *rec, uint16_t arts[MP_BUILD_ARTS]);
+// A live palette (the art id of each of its MP_PALETTE_SLOTS slots) against the Arts of the build it was made from.
+enum { MP_PALETTE_OK, MP_PALETTE_EMPTY, MP_PALETTE_DIFFERS };
+int mp_palette_check(const uint16_t *arts, int n, const uint16_t live[MP_PALETTE_SLOTS]);
 
 static inline int mp_pose_form(int slot, const MpPose *pose) {
     if ((unsigned)slot >= 6) return 0;

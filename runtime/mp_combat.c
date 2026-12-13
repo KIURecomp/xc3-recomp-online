@@ -86,6 +86,10 @@ typedef struct {
 
 typedef struct {
     uint8_t in_party_multi, fighting_mates;
+    uint8_t held;                      // the party slots this game's member plays (mp_mates_read)
+    uint64_t field_inside[MP_CHARS];   // when a member's heal last reached this game's character (mp_heals_take)
+    uint8_t mates_up;                  // characters other members play in this game's battle and report standing
+    uint64_t mates_up_ns;              // when mp_mates_show last found one
     uint32_t slot_h[MP_CHARS][3];      // [0] human, [1] active body, [2] recent un-interlinked Ouroboros
     uint64_t slot_old_until[MP_CHARS];
     int16_t slot_actor_idx[MP_CHARS];
@@ -104,6 +108,15 @@ typedef struct {
     int remote_foe_act_n;
     FoeSmooth foe_sm[MP_FOES * 2];
     struct { uint64_t comp; uint32_t body; } led[MP_CHARS];
+    MpShow show[MP_CHARS];             // the hand-over of each slot's body between this game's AI and its member
+    uint32_t show_body[MP_CHARS];      // the body that hand-over holds or fades, 0 when the AI has it at full opacity
+    float hold_pos[MP_CHARS][3], hold_yaw[MP_CHARS];   // where a body stands still while it fades out
+    float blend_from[MP_CHARS][3], blend_off[MP_CHARS][3];   // a short hand-over: where the AI had the body, and what
+    uint8_t blend_pending[MP_CHARS];                         // is left of the way to the member's place
+    uint64_t blend_ns[MP_CHARS];
+    uint8_t mate_drawn[MP_CHARS];      // a followed body's weapon as its member's pose has it: 1 sheathed, 2 drawn, 0 not followed
+    uint64_t drawn_ns[MP_CHARS];       // when mirror_drawn last set it
+    uint64_t wait_ns[MP_CHARS];        // since when a followed body stands waiting for its member's pose (mp_show_waits)
     uint32_t healed[MP_CHARS], revive_hp[MP_CHARS], revive_fix_hp[MP_CHARS];
     uint8_t revive_seq[MP_CHARS], revive_buff[MP_CHARS], revive_fix_ticks[MP_CHARS], cleanse_seq[MP_CHARS], grant_seq;
     uint8_t in_status_mirror;
@@ -419,15 +432,72 @@ static void forget_mate(Cpu *c, uint64_t g, int slot) {
     memset(&combat.mate_snap[slot], 0, sizeof combat.mate_snap[slot]);
 }
 
+// Ends a slot's hand-over at once: the body is the AI's again, where it stands and at full opacity. For a story scene,
+// a pause or the end of the session, which use the party's bodies themselves and must not find one half faded.
+static void show_end(Cpu *c, uint64_t g, int slot) {
+    uint32_t body = combat.show_body[slot];
+    if (body && mp_alive(c, g, body)) mp_entity_fade(mp_entity(c, g, body), 1);
+    combat.show[slot] = (MpShow){0};
+    combat.show_body[slot] = 0;
+    combat.blend_pending[slot] = 0;
+    combat.blend_ns[slot] = 0;
+    combat.wait_ns[slot] = 0;
+}
+
 void mp_mates_release(Cpu *c, uint64_t g) {
     combat.fighting_mates = 0;
+    combat.mates_up = 0;
     for (int slot = 0; slot < MP_CHARS; slot++) {
         if (combat.mate_of[slot]) {
             release_mate(c, g, slot);
             combat.mate_of[slot] = 0;
-            combat.led[slot].comp = 0;
         }
+        combat.led[slot].comp = 0;
+        show_end(c, g, slot);
     }
+}
+
+int mp_mate_follows(int slot) { return slot >= 0 && slot < MP_CHARS && mp_show_follows(&combat.show[slot]); }
+
+// ---- one mover a body. Every code path that places a body names its mover first; a second mover in the same frame
+// is refused and logged once a slot, so a run's log proves that no character is pulled between two places.
+static MpClaims body_claims;
+static uint8_t claim_logged;
+
+void mp_body_claims_reset(void) { body_claims.n = 0; }
+
+static int slot_of_handle(uint32_t h);
+
+int mp_body_claim(uint32_t body, const char *who) {
+    const char *other = mp_claim(&body_claims, body, who);
+    if (!other) return 1;
+    int slot = slot_of_handle(body);
+    unsigned bit = 1u << (slot < 0 ? 7 : slot);
+    if (!(claim_logged & bit)) {
+        claim_logged |= (uint8_t)bit;
+        rt_log("mp: character slot %d driven by %s and %s", slot, other, who);
+    }
+    return 0;
+}
+
+// Where this player has just walked, newest first and 1.5 m apart: ground a character can stand on. A body that comes
+// back to this game's party from far away (show_return) is put on it, behind the player.
+static struct { uint32_t map; int n; float at[8][3]; } trail;
+
+static void trail_step(const MpPose *me) {
+    if (trail.map != me->map || (trail.n && mp_dist2(trail.at[0], me->pos) > 30.0f * 30.0f)) trail.n = 0;
+    trail.map = me->map;
+    if (trail.n && mp_dist2(trail.at[0], me->pos) < 1.5f * 1.5f) return;
+    memmove(trail.at + 1, trail.at, sizeof trail.at - sizeof trail.at[0]);
+    memcpy(trail.at[0], me->pos, sizeof trail.at[0]);
+    if (trail.n < 8) trail.n++;
+}
+
+// Puts the body of a slot back with this game's party, for its AI to take: on the trail behind the player, each slot
+// on a point of its own. The AI then walks it to its place in the formation.
+static void show_return(Cpu *c, uint64_t g, int slot, uint32_t body, const MpPose *me, float alpha) {
+    const float *spot = trail.n > 1 ? trail.at[1 + slot % (trail.n - 1)] : me->pos;
+    mp_entity_place(c, g, body, spot, me->yaw, alpha, 1);
 }
 
 static void mute_enemy_ai(Cpu *c, uint64_t g, Enemy *enemy, int mute) {
@@ -788,6 +858,91 @@ void mp_game_hit_after(Cpu *c, uint64_t actor, uint64_t hit, uint64_t result) {
     plat_mutex_unlock(&action_lock);
 }
 
+// Replaces the field manager's call of the hit request (main+0x2095f8; patches-upd.txt, main+0x227630) in the update
+// it runs for every battle actor (main+0x22733c, from the actor's update main+0x1b9d44). That update sets one bit per
+// kind of field the actor stands in (actor +0x6d8; bit 13 is the Healing Ring's) and, on a field's tick, requests a
+// hit on the actor: for kinds 13 and 20 a heal (request +0x2d bit 0, the hit's heal flag) with the field's caster
+// (request +0) as its source, the actor (request +8) as its target and the amount the field carries (request +0x1c,
+// which main+0x2095f8 scales by the caster's and the target's healing bonuses). A field is laid by its caster's Art,
+// so the game of the member who plays the caster always has it; another game has it only when the Art replayed there
+// (inject_action), and in one test run a member's game had no Healing Ring at all while the other three ticked it.
+// So the caster's game is the one that decides (mp_field_heal, mp.h): for a character another member plays it adds
+// the field's amount to the heals it sends that member (combat.healed, mp_support_read; mp_heals_take applies it
+// there) and does not run the hit on its copy, whose health is the holder's anyway. Every other game drops the
+// ticks of its own copy of the field. Before this the hit ran on the caster's copy and was to be counted after it
+// (capture_hit), and lesson 13 ("Fully recover your HP") never ended in a party whose Eunie another member played:
+// no heal reached Noah's holder.
+void mp_game_field_hit(Cpu *c) {
+    uint64_t manager = c->x[0], request = c->x[1], source = 0, target = 0;
+    uint8_t flags = 0;
+    uint32_t amount = 0;
+    int rule = MP_FIELD_KEEP, slot = -1, sent = 0;
+    if (mp_on && request && plat_mem_read(request, &source, 8) && plat_mem_read(request + 8, &target, 8) && target &&
+        plat_mem_read(request + 0x2d, &flags, 1) && (flags & 1) && plat_mem_read(request + 0x1c, &amount, 4)) {
+        uint32_t source_handle = 0, target_handle = 0;
+        plat_mem_read(target + 0xd0, &target_handle, 4);
+        if (source) plat_mem_read(source + 0xd0, &source_handle, 4);
+        plat_mutex_lock(&action_lock);
+        if ((callback_world || sCombatWorld) && combat.in_party_multi && !in_chain_now() && (slot = slot_of_handle(target_handle)) >= 0) {
+            int by = source_handle ? slot_of_handle(source_handle) : -1;
+            rule = mp_field_heal(remote_fighter(slot), by >= 0 && (combat.held >> by & 1), remote_fighter(by));
+            if (rule == MP_FIELD_SEND && amount && amount < 0x80000000u) {
+                combat.healed[slot] += amount;
+                sent = 1;
+            }
+        }
+        plat_mutex_unlock(&action_lock);
+    }
+    if (rule != MP_FIELD_KEEP) {
+        static uint32_t sends, drops;
+        static uint64_t logged;
+        uint32_t count = __atomic_add_fetch(rule == MP_FIELD_SEND ? &sends : &drops, 1, __ATOMIC_RELAXED);
+        uint64_t now = plat_now_ns(), last = __atomic_load_n(&logged, __ATOMIC_RELAXED);
+        if ((count == 1 || mp_elapsed_ns(now, last) >= 10 * SEC_NS) && __atomic_compare_exchange_n(&logged, &last, now, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            rt_log("mp: healing field: tick of %u on slot %d %s (so far %u ticks sent to other members' characters, %u of other games' fields dropped here)",
+                   amount, slot, rule == MP_FIELD_SEND ? "is sent to its holder: the field is this member's" : "is dropped here: the caster's game sends it",
+                   __atomic_load_n(&sends, __ATOMIC_RELAXED), __atomic_load_n(&drops, __ATOMIC_RELAXED));
+        if (sent && sCombatWorld) mp_client_support(combat.map, mp_support_read);
+        return;
+    }
+    if (slot >= 0 && !(combat.held >> slot & 1)) {
+        // A character this member does not play, healed by this game itself: no member's pose holds it in this fight.
+        static uint64_t logged;
+        uint64_t now = plat_now_ns();
+        if (mp_elapsed_ns(now, logged) >= 10 * SEC_NS) {
+            rt_log("mp: healing field: tick of %u on slot %d runs here: no member's pose holds that character in this fight", amount, slot);
+            logged = now;
+        }
+    }
+    rt_call(c, MOD_MAIN_BASE + 0x2095f8, 2, manager, request);
+}
+
+// Replaces the battle tutorial's read of the controlled character's Healing Ring bit (main+0x1e3858 with bit 13;
+// patches-upd.txt, main+0x19ee2c) in its tick (main+0x19ed30), which copies it to the lesson flag "inside the healing
+// circle" (lesson 13's first objective holds while it is set for half a second). The bit comes from this game's
+// copy of the field (mp_game_field_hit), which a game may lack. The character also counts as inside while a
+// member's field heals it: the caster's game found it standing there (mp_heals_take, field_inside).
+void mp_game_field_bit(Cpu *c) {
+    uint64_t actor = c->x[0], bit = c->x[1];
+    uint64_t inside = rt_call(c, MOD_MAIN_BASE + 0x1e3858, 2, actor, bit) & 1;
+    uint32_t handle = 0;
+    if (mp_on && !inside && bit == 13 && actor && plat_mem_read(actor + 0xd0, &handle, 4)) {
+        plat_mutex_lock(&action_lock);
+        int slot = combat.in_party_multi ? slot_of_handle(handle) : -1;
+        uint64_t at = slot >= 0 ? combat.field_inside[slot] : 0;
+        plat_mutex_unlock(&action_lock);
+        if (at && mp_elapsed_ns(plat_now_ns(), at) < MP_FIELD_INSIDE_MS * UINT64_C(1000000)) {
+            static uint64_t logged;
+            if (mp_elapsed_ns(plat_now_ns(), logged) >= 10 * SEC_NS) {
+                rt_log("mp: healing field: slot %d counts as inside a member's healing field (its heals arrive; this game has no such field around it)", slot);
+                logged = plat_now_ns();
+            }
+            inside = 1;
+        }
+    }
+    c->x[0] = inside;
+}
+
 static uint8_t action_target(uint32_t handle, int enemy) {
     if (!handle) return MP_NO_TARGET;
     for (int index = 0; index < combat.foe_handles_n; index++) {
@@ -846,6 +1001,7 @@ static void capture_action(Cpu *c) {
             confirm_action(remote, (const uint8_t *)(uintptr_t)actor, 0);
             return;
         }
+        if (combat.mate_of[slot]) return;   // another member's character: whatever this game started with it is not sent
         if (combat.my_act[slot].kind == 2 && *(uint8_t *)(uintptr_t)(actor + 0x3b7) == 2) return;
         read_action(&combat.my_act[slot], actor, 0, 1);
         mp_client_commit_action(combat.map, slot, 0, &combat.my_act[slot], mp_link_form(slot));
@@ -883,6 +1039,62 @@ static void observe_action(RemoteAction *remote, MpBattleAction action) {
     remote->action = action;
 }
 
+// Whether the battle states can enter a palette entry (0x30 bytes: art id u16 at +0x22, art kind u8 at +0x24). They
+// look its record up as the game's main+0x193a98 does, without a bounds check: record index = first[kind] + id -
+// base[kind], with the two u16 pairs at +0x95d20 and +0x95d24 of the Arts table object (the global at
+// main+0x1b4c818) and records of 0x84 bytes from its +8 up to the second array at +0x6ad54. An empty slot (id 0, kind
+// 2, as the game's dummy entry at main+0x1b8ca10) or any other kind above 1 reads those pairs past their end and
+// lands outside the table. The game's own request (main+0x1bddf4) only refuses id 0, and nothing checks an entry
+// when a played motion starts the state.
+static int palette_entry_ok(uint64_t entry, uint16_t *art_out, uint8_t *kind_out) {
+    uint16_t art = 0, first = 0, base = 0;
+    uint8_t kind = 0xff;
+    int read = entry && plat_mem_read(entry + 0x22, &art, 2) && plat_mem_read(entry + 0x24, &kind, 1);
+    if (art_out) *art_out = art;
+    if (kind_out) *kind_out = kind;
+    if (!read || !art || kind > 1) return 0;
+    uint64_t table = world_rd64(world_rd64(MOD_MAIN_BASE + ARTS_TABLE));
+    if (!table || !plat_mem_read(table + 0x95d20 + kind * 2u, &first, 2) || !plat_mem_read(table + 0x95d24 + kind * 2u, &base, 2)) return 0;
+    int32_t index = (int32_t)first + art - base;
+    return index >= 0 && index < ARTS_RECORDS;
+}
+
+// Replaces the call of the battle actor's state change (main+0x1c91d4; patches-upd.txt, main+0x1c9010) in its
+// motion update (main+0x1c8b44), which starts the state the tags of the motion now playing name: 3 the auto-attack
+// (main+0x1c9ccc, palette step at actor+0x128), 4 an Art (main+0x1c9f3c, palette slot at actor+0x138). Both states
+// read the palette entry's Arts record at once. A motion reaches here without the request that would have refused
+// it: a peer's attack motion replicated on a body whose local palette has no such art, or one still playing when a
+// peer's build replaced the palette. With an entry the table does not hold the actor keeps the state it has; the
+// motion plays on and the next motion's tags decide again.
+void mp_game_attack_state(Cpu *c) {
+    uint64_t actor = c->x[0], status = actor ? world_rd64(actor + 0x38) : 0;
+    uint8_t state = (uint8_t)c->x[2];
+    if (status && (state == 3 || state == 4)) {
+        int32_t slot = -1;
+        plat_mem_read(actor + (state == 3 ? 0x128 : 0x138), &slot, 4);
+        int limit = state == 3 ? 3 : 16;
+        uint16_t art = 0;
+        uint8_t kind = 0xff;
+        // main+0x195114: the three auto-attack steps start the palette, the Arts follow at +0x90.
+        uint64_t entry = slot >= 0 && slot < limit ? status + 0xa8 + (state == 4 ? 0x90 : 0) + (uint64_t)slot * 0x30 : 0;
+        if (!palette_entry_ok(entry, &art, &kind)) {
+            static uint64_t logged_actor, logged_ns;
+            static uint32_t logged_what;
+            uint32_t what = (uint32_t)state << 24 | (uint32_t)(slot & 0xff) << 16 | art;
+            uint64_t now = plat_now_ns();
+            if (actor != logged_actor || what != logged_what || mp_elapsed_ns(now, logged_ns) >= 5 * SEC_NS) {
+                uint32_t handle = 0;
+                plat_mem_read(actor + 0xd0, &handle, 4);
+                rt_log("battle: actor %#x stays out of the %s state: palette slot %d holds art %u of kind %u, which the Arts table does not have",
+                       handle, state == 3 ? "auto-attack" : "Art", slot, art, kind);
+                logged_actor = actor, logged_what = what, logged_ns = now;
+            }
+            return;
+        }
+    }
+    rt_call(c, MOD_MAIN_BASE + 0x1c91d4, 4, c->x[0], c->x[1], c->x[2], c->x[3]);
+}
+
 // Fills a BattleActor's request fields with an Art and its fusion, an auto-attack or an enemy's Enrage Roar.
 static void inject_action(uint64_t actor, uint8_t kind, uint8_t aslot, uint8_t fus, uint32_t tgt, int is_enemy) {
     if (!tgt) plat_mem_read(actor + 0xd4, &tgt, 4);
@@ -904,12 +1116,9 @@ static void inject_action(uint64_t actor, uint8_t kind, uint8_t aslot, uint8_t f
         uint64_t status = world_rd64(actor + 0x38);
         aslot %= 3;   // the auto-attack has three steps; a peer's byte goes no further into the game's table
         uint64_t entry = status ? status + 0xa8 + aslot * 0x30 : 0; // main+0x1951d4
-        // The auto-attack state (main+0x1c9ccc) looks the step's art up in the Arts table without a bounds check, and
-        // the game's own request (main+0x1bddf4) refuses a step with no art. A peer's step this character has no art
-        // for (an empty slot has id 0, the "none" slot type 2) is dropped: entering it reads outside the table.
-        uint16_t art = 0;
-        uint8_t type = 0xff;
-        if (!entry || !plat_mem_read(entry + 0x22, &art, 2) || !plat_mem_read(entry + 0x24, &type, 1) || !art || type > 1) return;
+        // A peer's step this character has no art for is dropped here, before the request: the auto-attack state
+        // (main+0x1c9ccc) would read outside the Arts table (palette_entry_ok; mp_game_attack_state guards the state).
+        if (!palette_entry_ok(entry, NULL, NULL)) return;
         uint8_t aid8 = 0;
         uint16_t aid = (entry && plat_mem_read(entry + 0x2c, &aid8, 1) && aid8) ? aid8 : (uint16_t)(0xb + aslot);
         uint32_t idx32 = aslot;
@@ -966,6 +1175,9 @@ static int replay_actor(uint64_t actor) {
         if (combat.remote_act[s].handle == h && h == combat.slot_h[s][1]) replay_action(actor, &combat.remote_act[s], 0);
         return 1;
     }
+    // A body that follows its member's pose while that member is not in this game's battle: its player decides what
+    // it does, and they do nothing here. This game's AI gets no decision for it, so it neither attacks nor uses Arts.
+    if (s >= 0 && combat.mate_of[s] && combat.led[s].comp) return 1;
     RemoteAction *foe = remote_foe_act_for(h, 0);
     if (foe) replay_action(actor, foe, 1);
     return foe != NULL;
@@ -1320,6 +1532,9 @@ static int match_foes(const MpPose *local, const MpPose *peer, int8_t matches[MP
 void mp_mates_read(Cpu *c, uint64_t g, const MpParty *party, MpPose *me) {
     int i = mp_me_in(party);
     int fights = (me->flags & MP_POSE_BATTLE) != 0;
+    uint8_t held = 0;
+    for (int s = 0; i >= 0 && s < mp_chars(party->mode); s++) held |= (uint8_t)((party->owner[s] == i) << s);
+    combat.held = held;
     for (int s = 0; i >= 0 && s < mp_chars(party->mode); s++) {
         uint32_t h = party->owner[s] == i ? mp_member_of(g, s) : 0;
         uint32_t body = h ? mp_body_of(g, s) : 0;
@@ -1347,6 +1562,7 @@ void mp_mates_read(Cpu *c, uint64_t g, const MpParty *party, MpPose *me) {
 
 void mp_heals_take(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
     int i = mp_me_in(&v->party);
+    uint64_t now_ns = plat_now_ns();
     int fights = (me->flags & MP_POSE_BATTLE) != 0;
     for (int t = 0; t < MP_SEEN; t++) {
         if (!combat.support_seen[t].name[0]) continue;
@@ -1417,10 +1633,12 @@ void mp_heals_take(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
                 combat.revive_fix_hp[s] = p->revive_hp[s];
                 combat.revive_fix_ticks[s] = 15;
             }
-            if (known && d && d < 0x80000000u && stats && hp > 0 && hp < max && !(st && status_has_row(st, 28))) {
-                hp = d < max - hp ? hp + d : max;
-                memcpy((void *)(uintptr_t)(stats + HP), &hp, 4);
-            }
+            // A heal that arrives while the character fights is also the sign that it stands in the member's
+            // healing field, the one heal a game sends tick after tick (mp_game_field_hit, mp_game_field_bit).
+            if (known && d && d < 0x80000000u && fights) combat.field_inside[s] = now_ns | 1;
+            // mp_hp_set raises the party's health and the battle actor's copy of it, which the battle and the lessons read.
+            if (known && d && d < 0x80000000u && stats && hp > 0 && hp < max && !(st && status_has_row(st, 28)))
+                mp_mate_hp_set(c, g, h, d < max - hp ? hp + d : max);
             if (new_cln && fights && st) {
                 rt_call(c, MOD_MAIN_BASE + FN_AIL_CLEAR, 3, st, (uint64_t)6, (uint64_t)1);
             }
@@ -1457,15 +1675,54 @@ static void place_mate_motion(Cpu *c, uint64_t g, uint32_t body, const MpPeer *p
     MpSmooth *sm = &combat.mate_sm[mate->slot];
     if (!move) {
         sm->target_ns = 0;
+        combat.blend_pending[mate->slot] = 0;   // a chain attack stages the bodies itself: nothing to blend from
+        combat.blend_ns[mate->slot] = 0;
         return;
     }
     mp_smooth_step(sm, mate->pos, mate->yaw, mate->mot_hash, peer->pose.baseline, peer->pose.sample_ms, peer->sample_ns, peer->ns, now_ns);
-    mp_entity_place(c, g, body, sm->pos, sm->yaw, alpha, 1);
+    // A short hand-over from the AI (MP_SHOW_AI to MP_SHOW_PEER): the body starts where the AI had it and the
+    // difference to the member's place shrinks to nothing over MP_SHOW_BLEND_MS, so it glides there.
+    int slot = mate->slot;
+    float at[3] = {sm->pos[0], sm->pos[1], sm->pos[2]};
+    if (combat.blend_pending[slot]) {
+        for (int k = 0; k < 3; k++) combat.blend_off[slot][k] = combat.blend_from[slot][k] - sm->pos[k];
+        combat.blend_pending[slot] = 0;
+        combat.blend_ns[slot] = now_ns | 1;
+    }
+    if (combat.blend_ns[slot]) {
+        float left = 1.0f - (float)mp_elapsed_ns(now_ns, combat.blend_ns[slot]) / (MP_SHOW_BLEND_MS * 1e6f);
+        if (left <= 0.0f) combat.blend_ns[slot] = 0;
+        else for (int k = 0; k < 3; k++) at[k] += combat.blend_off[slot][k] * left;
+    }
+    mp_entity_place(c, g, body, at, sm->yaw, alpha, 1);
 }
 
 static int newer_motion(const MpSmooth *sm, const MpPeer *peer) {
     return sm->target_ns && (peer->pose.baseline != sm->baseline || (int32_t)(peer->pose.sample_ms - sm->sample_ms) > 0);
 }
+
+// A followed body has its weapon drawn or sheathed as its member's pose says, in a battle and out of one, whatever
+// this game's battle start or AI made of it: the side's flag (side +0x18, bit 4, what mp_anim_read sends) is compared
+// every tick and set with the game's own setter when it differs, at most four times a second.
+static void mirror_drawn(Cpu *c, uint64_t g, int slot, uint32_t body, int drawn) {
+    uint64_t side = mp_side_of(c, g, body), now_ns = plat_now_ns();
+    uint32_t flags = 0;
+    combat.mate_drawn[slot] = (uint8_t)(1 + (drawn != 0));
+    if (!side || !plat_mem_read(side + 0x18, &flags, 4) || ((flags & 0x10) != 0) == (drawn != 0)) return;
+    if (combat.drawn_ns[slot] && mp_elapsed_ns(now_ns, combat.drawn_ns[slot]) < SEC_NS / 4) return;
+    uint64_t beh = mp_component(c, mp_entity(c, g, body), TRANSFORM_TYPE);
+    if (!beh) return;
+    if (!combat.drawn_ns[slot] || mp_elapsed_ns(now_ns, combat.drawn_ns[slot]) > 5 * SEC_NS)
+        rt_log("mp: %s's weapon is %s here as its player has it (this game had it %s)", mp_char_name(mp_mode_fr ? MP_MODE_FR : MP_MODE_BASE, slot),
+               drawn ? "drawn" : "sheathed", drawn ? "sheathed" : "drawn");
+    combat.drawn_ns[slot] = now_ns | 1;
+    rt_call(c, MOD_MAIN_BASE + FN_DRAWN_SET, 2, beh, (uint64_t)(drawn != 0));
+    rt_call(c, MOD_MAIN_BASE + FN_WEAPON_ATTACH, 2, beh, (uint64_t)1);
+}
+
+// The weapon state of the character in `slot` as the member who plays it reports it: 1 drawn, 0 sheathed, -1 when
+// no member's pose moves that body here. A watcher's own pose sends this for the watched character.
+int mp_mate_drawn(int slot) { return slot >= 0 && slot < MP_CHARS && combat.mate_drawn[slot] ? combat.mate_drawn[slot] - 1 : -1; }
 
 static void animate_mate(Cpu *c, uint64_t g, uint32_t body, const MpMate *mate, int play, int fights) {
     int slot = mate->slot;
@@ -1529,27 +1786,98 @@ void mp_mates_motion_apply(Cpu *c, uint64_t g, const MpView *view, const MpPose 
     }
 }
 
+// Why no member's pose holds slot `s` of this game's party any more. While the member who plays a character is on
+// this map and near (mp_show_near), the body stays at their place: in the field, in a battle only one of the two
+// games is in, through their pause or lesson card (mp_mates_show, the waiting bodies). These are all the reasons
+// left for the body to go back to this game's AI; mp_mates_release adds this game's own scenes and pauses.
+static const char *gone_why(const MpView *v, const MpPose *me, int s) {
+    int i = mp_me_in(&v->party), o = i >= 0 ? v->party.owner[s] : -1;
+    if (i < 0) return "this player is in no party";
+    if (o < 0) return "no member holds it";
+    if (o == i) return "this player holds it now";
+    for (int k = 0; k < v->peers_n; k++) {
+        const MpPose *p = &v->peers[k].pose;
+        if (!mp_name_eq(v->peers[k].name, v->party.m[o].name)) continue;
+        if (p->map != me->map) return "its player is on another map";
+        if (!mp_in_range(me->pos, p->pos)) return "its player is out of range";
+        if (p->event[0]) return "its player is in a story scene for over 30 s";
+        if (mp_pose_watches(p, mp_slot_of(p->chr))) return "its player only watches now";
+        return "the game replaced its body";
+    }
+    return "its player is not on this map or offline";
+}
+
 void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
     uint8_t now[MP_CHARS] = {0};
-    uint8_t fighting_mates = 0;
+    uint8_t fighting_mates = 0, mates_up = 0;
     char next_holder[MP_CHARS][MP_NAME] = {0};
     int i = mp_me_in(&v->party);
-    int spectating = i >= 0 && (watch || mp_party_pick(&v->party, i, 0) < 0);
-    int fights = (me->flags & MP_POSE_BATTLE) != 0, chain = mp_in_chain(), my_slot = mp_slot_of(me->chr);
     uint64_t now_ns = plat_now_ns();
+    // A roster that leaves this player no character makes them a watcher only once it has lasted (mp_watch_settled):
+    // while a party forms, the character this player controls is not handed to a holder who has it for a moment.
+    static uint64_t no_character_ns;
+    int none = mp_watch_settled(&no_character_ns, i >= 0 && mp_party_pick(&v->party, i, 0) < 0, now_ns);
+    int spectating = i >= 0 && (watch || none);
+    int fights = (me->flags & MP_POSE_BATTLE) != 0, chain = mp_in_chain(), my_slot = mp_slot_of(me->chr);
+    uint8_t stepped[MP_CHARS] = {0};
+    memset(combat.mate_drawn, 0, sizeof combat.mate_drawn);
+    trail_step(me);
     for (int k = 0; k < v->peers_n; k++) {
         const MpPose *p = &v->peers[k].pose;
         const char *peer_name = v->peers[k].name;
         int holder = mp_party_find(&v->party, peer_name);
-        if (holder < 0 || p->event[0] || p->map != me->map || !mp_in_range(me->pos, p->pos)) continue;
+        if (holder < 0 || p->map != me->map || !mp_in_range(me->pos, p->pos)) continue;
         int8_t matches[MP_FOES];
-        if (fights && ((p->flags & (MP_POSE_BATTLE | MP_POSE_PAUSED)) != MP_POSE_BATTLE || !match_foes(me, p, matches))) continue;
-        for (int j = 0; j < p->mates_n; j++) {
+        // `joint`: both games are in the same battle, so the member's game decides what their characters do in it.
+        // In a battle only one of the two is in, the member's characters are still shown at the member's place
+        // (their place, clip and health), but they take no part in this game's battle rules.
+        int scene = p->event[0] != 0;
+        int joint = fights && !scene && (p->flags & (MP_POSE_BATTLE | MP_POSE_PAUSED)) == MP_POSE_BATTLE && match_foes(me, p, matches);
+        int watches = mp_pose_watches(p, mp_slot_of(p->chr));
+        if (joint) mates_up |= (uint8_t)mp_party_standing(&v->party, holder, p);
+        for (int j = 0; j < (scene ? 0 : p->mates_n); j++) {
             const MpMate *m = &p->mates[j];
             if (v->party.owner[m->slot] != holder || (!spectating && m->slot == my_slot)) continue;
             uint32_t h = mp_member_of(g, m->slot);
             if (!h) continue;
             uint32_t body = mp_body_of(g, m->slot);
+            // The Hero and a watcher's characters stay this game's AI's: the pose gives their health, statuses and
+            // battle actions as before, and never a place, a clip or a fade.
+            int ai_only = mp_show_ai_only(v->party.mode, m->slot, watches);
+            int shown = MP_SHOW_PEER;
+            float alpha = 1.0f;
+            if (ai_only) {
+                if (combat.show[m->slot].state != MP_SHOW_AI || combat.show_body[m->slot]) show_end(c, g, m->slot);
+            }
+            else {
+            // The hand-over (MpShow): the member's pose takes the body only once the member is near enough, and
+            // only through a blend or a fade. Until then, and while the body fades out for the way back, the slot
+            // is not this member's here (`now` stays 0) and the loop below finishes its fade.
+            MpShow *show = &combat.show[m->slot];
+            if (stepped[m->slot]) continue;
+            if (!mp_show_near(show->state == MP_SHOW_AI_OUT || mp_show_follows(show), mp_dist2(me->pos, p->pos))) continue;
+            if (combat.show_body[m->slot] && combat.show_body[m->slot] != body) show_end(c, g, m->slot);
+            float ai_pos[3] = {0}, ai_yaw = 0;
+            int before = show->state;
+            int placed = before == MP_SHOW_AI && mp_read_pos_yaw(c, g, body, ai_pos, &ai_yaw);
+            float gap = placed ? sqrtf(mp_dist2(ai_pos, m->pos)) : 0.0f;
+            shown = mp_show_step(show, 1, gap, now_ns);
+            stepped[m->slot] = 1;
+            combat.wait_ns[m->slot] = 0;
+            if (shown != MP_SHOW_AI_OUT && !mp_show_follows(show)) continue;
+            if (!mp_body_claim(body, peer_name)) continue;
+            if (before == MP_SHOW_AI) {
+                const char *who = mp_char_name(v->party.mode, m->slot);
+                memcpy(combat.hold_pos[m->slot], ai_pos, sizeof ai_pos);
+                combat.hold_yaw[m->slot] = ai_yaw;
+                memcpy(combat.blend_from[m->slot], ai_pos, sizeof ai_pos);
+                combat.blend_pending[m->slot] = shown == MP_SHOW_PEER && placed;
+                if (shown == MP_SHOW_PEER) rt_log("mp: %s follows %s from here (%.1f m away, blended)", who, peer_name, gap);
+                else rt_log("mp: %s fades out here and in at %s, %.0f m away", who, peer_name, gap);
+            }
+            combat.show_body[m->slot] = body;
+            alpha = mp_show_alpha(show, now_ns);
+            }
             int hidden = v->party.mode == MP_MODE_BASE && !mp_link_pose_matches(m->slot, p);
             int same_holder = combat.mate_of[m->slot] && combat.mate_handle[m->slot] == h && combat.mate_body[m->slot] == body && mp_name_eq(combat.mate_holder[m->slot], peer_name);
             if (!same_holder) {
@@ -1557,19 +1885,28 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
                 memset(&combat.mate_sm[m->slot], 0, sizeof combat.mate_sm[m->slot]);
                 memset(combat.mate_grant_grace[m->slot], 0, sizeof combat.mate_grant_grace[m->slot]);
             }
-            mute_collision(c, g, m->slot, !hidden && !(fights && (p->flags & MP_POSE_BATTLE)) ? body : 0);
+            mute_collision(c, g, m->slot, !ai_only && !hidden && !(joint && (p->flags & MP_POSE_BATTLE)) ? body : 0);
             if (!hidden) {
                 int peer_paused = (p->flags & MP_POSE_PAUSED) != 0;
                 uint64_t comp = mp_component(c, mp_entity(c, g, body), TRANSFORM_TYPE);
                 // Always zero local AI stick-push via push_hook (both field and battle) so local follower/battle AI
                 // never fights our velocity-smoothed remote pose.
-                combat.led[m->slot].comp = comp;
+                combat.led[m->slot].comp = ai_only ? 0 : comp;
                 combat.led[m->slot].body = body;
                 int staged = chain || mp_pose_in_chain(p);
-                place_mate_motion(c, g, body, &v->peers[k], m, now_ns, !staged, 1);
+                if (ai_only) combat.mate_sm[m->slot].target_ns = 0;
+                else if (shown == MP_SHOW_AI_OUT) {
+                    // Still the AI's body: it stands where the AI left it (the push is off above) and fades out. The
+                    // member's pose places it from MP_SHOW_PEER_IN on; the smoothing starts there, at that place.
+                    combat.mate_sm[m->slot].target_ns = 0;
+                    if (!staged) mp_entity_place(c, g, body, combat.hold_pos[m->slot], combat.hold_yaw[m->slot], alpha, 1);
+                }
+                else place_mate_motion(c, g, body, &v->peers[k], m, now_ns, !staged, alpha);
+                if (staged && !ai_only) mp_entity_fade(mp_entity(c, g, body), alpha);
+                if (!ai_only && !staged && mp_show_follows(&combat.show[m->slot])) mirror_drawn(c, g, m->slot, body, m->mot_flags & 1);
                 // Field encounters wait on the native party AI even while another player drives this body.
-                animate_mate(c, g, body, m, !peer_paused && !staged, fights || (p->flags & MP_POSE_BATTLE));
-                if (fights && !staged) {
+                animate_mate(c, g, body, m, !ai_only && shown != MP_SHOW_AI_OUT && !peer_paused && !staged, joint || (p->flags & MP_POSE_BATTLE));
+                if (joint && !staged) {
                     RemoteAction *remote = &combat.remote_act[m->slot];
                     int8_t form = v->party.mode == MP_MODE_BASE ? (int8_t)mp_pose_form(m->slot, p) : -1;
                     if (remote->form != form) *remote = (RemoteAction){0};
@@ -1580,7 +1917,7 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
                     observe_action(remote, m->action);
                 }
                 // Detect local Buff/HoT grants (including Resonant Flag & field rings), then mirror holder statuses.
-                if (fights && !chain) {
+                if (joint && !chain) {
                     uint64_t actor = mp_battle_actor(c, body);
                     uint64_t st = actor ? world_rd64(actor + 0x38) : 0;
                     if (st) {
@@ -1622,22 +1959,131 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
                 combat.led[m->slot].comp = 0;
                 combat.mate_sm[m->slot].target_ns = 0;
                 mp_anim_release(c, g, body, &combat.mate_animation[m->slot]);
+                mp_entity_fade(mp_entity(c, g, body), 1);   // the game hides this body itself; no fade of ours stays on it
             }
-            mp_hp_set(c, g, h, m->hp);
+            mp_mate_hp_set(c, g, h, m->hp);
             combat.mate_handle[m->slot] = h;
             combat.mate_body[m->slot] = body;
             now[m->slot] = 1;
-            if (fights) fighting_mates |= (uint8_t)(1u << m->slot);
+            if (joint) fighting_mates |= (uint8_t)(1u << m->slot);
             snprintf(next_holder[m->slot], MP_NAME, "%s", peer_name);
         }
+        // The waiting bodies: the member is near, but this pose has no place for a character that follows them (a
+        // pause, a lesson card or a story scene of theirs sends none). The body stands where it was last seen, at
+        // full opacity, with this game's AI kept off it (led), until the pose has it again. Only a story scene
+        // ends the wait, after MP_SHOW_SCENE_MS: the body then goes back to this game's AI (the loop below).
+        for (int s = 0; s < mp_chars(v->party.mode); s++) {
+            MpShow *show = &combat.show[s];
+            uint32_t body = combat.show_body[s];
+            if (stepped[s] || now[s] || v->party.owner[s] != holder || !mp_show_follows(show)) continue;
+            if (!body || body != mp_body_of(g, s) || !mp_show_near(1, mp_dist2(me->pos, p->pos))) continue;
+            if (!combat.wait_ns[s]) combat.wait_ns[s] = now_ns | 1;
+            if (!mp_show_waits(scene, mp_elapsed_ns(now_ns, combat.wait_ns[s]) / 1000000) || !mp_body_claim(body, peer_name)) continue;
+            mp_show_step(show, 1, 0, now_ns);
+            stepped[s] = now[s] = 1;
+            combat.mate_sm[s].target_ns = 0;
+            mp_anim_release(c, g, body, &combat.mate_animation[s]);
+            mp_entity_fade(mp_entity(c, g, body), mp_show_alpha(show, now_ns));
+            snprintf(next_holder[s], MP_NAME, "%s", peer_name);
+        }
     }
+    // The slots no member's pose holds this tick: the AI's, or on their way back to it.
     for (int s = 0; s < MP_CHARS; s++) {
-        if (!now[s]) combat.led[s].comp = 0;
-        if (combat.mate_of[s] && !now[s]) forget_mate(c, g, s);
+        if (now[s]) continue;
+        MpShow *show = &combat.show[s];
+        uint32_t body = combat.show_body[s];
+        int before = show->state;
+        if (combat.mate_of[s]) forget_mate(c, g, s);
+        if (body && (body != mp_body_of(g, s) || !mp_alive(c, g, body))) {   // the game replaced the body meanwhile
+            show_end(c, g, s);
+            body = 0;
+        }
+        if (!body) {
+            // A slot that waits for its fade (MP_SHOW_AI, stepped above) keeps that state; any other has no body to
+            // finish a hand-over on.
+            if (before != MP_SHOW_AI) show_end(c, g, s);
+            combat.led[s].comp = 0;
+            continue;
+        }
+        float at[3] = {0}, yaw = 0;
+        int placed = mp_read_pos_yaw(c, g, body, at, &yaw);
+        float gap = placed ? sqrtf(mp_dist2(at, me->pos)) : 0.0f;
+        int shown = stepped[s] ? before : mp_show_step(show, 0, gap, now_ns);
+        float alpha = mp_show_alpha(show, now_ns);
+        const char *who = mp_char_name(v->party.mode, s);
+        if (shown == MP_SHOW_PEER_OUT && (placed || before == MP_SHOW_PEER_OUT) && mp_body_claim(body, "its fade")) {
+            // Stands still where its member was last seen (led keeps the AI's push off) and fades out.
+            if (before != MP_SHOW_PEER_OUT) {
+                memcpy(combat.hold_pos[s], at, sizeof at);
+                combat.hold_yaw[s] = yaw;
+                rt_log("mp: %s's member is gone (%s): fades out %.0f m away and in with this party", who, gone_why(v, me, s), gap);
+            }
+            mp_entity_place(c, g, body, combat.hold_pos[s], combat.hold_yaw[s], alpha, 1);
+            continue;
+        }
+        combat.led[s].comp = 0;
+        combat.blend_pending[s] = 0;
+        combat.blend_ns[s] = 0;
+        if (shown == MP_SHOW_AI_IN && before == MP_SHOW_PEER_OUT) show_return(c, g, s, body, me, alpha);
+        else if (shown == MP_SHOW_AI_IN || shown == MP_SHOW_AI_OUT) mp_entity_fade(mp_entity(c, g, body), alpha);
+        else if (shown == MP_SHOW_AI) {
+            if (before == MP_SHOW_PEER) rt_log("mp: %s's member is gone (%s): the local character walks back from %.1f m", who, gone_why(v, me, s), gap);
+            mp_entity_fade(mp_entity(c, g, body), 1);
+            combat.show_body[s] = 0;
+        }
+        else show_end(c, g, s);   // a hand-over that could not go on (no place read, a second mover): the AI's again
     }
     memcpy(combat.mate_of, now, sizeof now);
     combat.fighting_mates = fighting_mates;
+    combat.mates_up = mates_up;
+    if (mates_up) combat.mates_up_ns = now_ns;
     memcpy(combat.mate_holder, next_holder, sizeof next_holder);
+}
+
+// Whether another member still has a character standing in this game's battle. mp_mates_show finds them every world
+// tick; a count older than a second (the world stopped ticking, the party is gone) no longer holds.
+static int party_fights_on(void) {
+    return mp_on && combat.in_party_multi && combat.mates_up && mp_elapsed_ns(plat_now_ns(), combat.mates_up_ns) < SEC_NS;
+}
+
+// Replaces the call of the battle system's defeat check (main+0x19d9c8; patches-upd.txt, main+0x19d87c) in its update
+// (main+0x19d81c). The check returns 1 while a defeat is due and the update then counts its timer (system +0x58) down
+// to the game over (main+0xd65ae8 with kind 1). It is due at once when nobody of the party stands (main+0x1f3260),
+// and also while the controlled character is down and battle feature 13 is locked (main+0x19a4d4; it is at story
+// point 1013, and is taken to be switching characters): after 1 s without another fighter, 1.5 s without a healer,
+// 10 s (system +0x5c) otherwise. With that second rule a member whose character fell had a game over of its own, 10 s later, in the
+// middle of the party's fight. While another member's character stands in this fight a due defeat is answered with
+// no (the update then keeps its timer off), so the member stays in the battle, down, until a healer's player revives
+// the character, the party wins or the last of them falls: every game then sees the whole party down (the holders'
+// health is mirrored, mp_mates_show) and has its game over.
+void mp_game_defeat_check(Cpu *c) {
+    if (!(rt_call(c, MOD_MAIN_BASE + 0x19d9c8, 2, c->x[0], c->x[1]) & 1) || !party_fights_on()) return;
+    static uint64_t logged;
+    uint64_t now = plat_now_ns();
+    if (mp_elapsed_ns(now, logged) >= 30 * SEC_NS) {
+        rt_log("mp: no game over for the character that is down: the party fights on (members' characters standing: slots %#x)", combat.mates_up);
+        logged = now;
+    }
+    c->x[0] = 0;
+}
+
+// Runs after the two reads of the story battle's retry point (a MapJump row, u16 at +0xd8 of the game-over jump's
+// owner; patches-upd.txt, main+0xd28138 and main+0xd28320, value in w8) in the jump a game over starts
+// (main+0xd280ec). With a retry point the jump opens the Game Over menu (main+0xd283bc) and waits for the player:
+// Retry jumps to that row and plays the battle's opening again (main+0xd28bc8), anything else goes to the last
+// landmark. Members who answered differently, or at different times, had the story's battle started over in one game
+// while the others stood at the landmark or still looked at the menu. In a party the retry point reads as none: every
+// member's game goes back to its landmark, as after any other lost battle, and the battle starts again when the party
+// walks back to it.
+void mp_game_retry_point(Cpu *c) {
+    if (!mp_on || !combat.in_party_multi || !(c->x[8] & 0xffff)) return;
+    static uint64_t logged;
+    uint64_t now = plat_now_ns();
+    if (mp_elapsed_ns(now, logged) >= 5 * SEC_NS) {
+        rt_log("mp: the party lost a story battle (retry point %u): back to the landmark with the party, without the Game Over menu", (unsigned)(c->x[8] & 0xffff));
+        logged = now;
+    }
+    c->x[8] = 0;
 }
 
 void mp_support_read(MpPose *me) {
@@ -3617,6 +4063,19 @@ static void queue_defeat(PendingDefeat pending) {
         if (queued->map == event->map && queued->id == event->id && queued->nth == event->nth && mp_apart(queued->home, event->home) < 1) return;
     }
     if (combat.pending_n < MP_FOES * 2) combat.pending[combat.pending_n++] = pending;
+}
+
+// Defeats every enemy of this game's own battle, as a party member's defeat would. For a game whose player cannot
+// fight (mp_sync.c spectator_fight). Returns how many it defeated.
+int mp_combat_defeat_all(Cpu *c, uint64_t g) {
+    Enemy enemies[ENEMY_MAX];
+    int count = mp_enemies(g, enemies, ENEMY_MAX), done = 0;
+    for (int i = 0; i < count; i++) {
+        uint32_t remaining = 0;
+        if (!mp_actor_in_player_battle(mp_battle_actor(c, enemies[i].handle))) continue;
+        if (apply_defeat(c, g, enemies[i].handle, &remaining) && !remaining) done++;
+    }
+    return done;
 }
 
 void mp_enemy_defeated(Cpu *c, uint64_t g, const MpEncounter *event) {

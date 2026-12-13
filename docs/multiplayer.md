@@ -35,6 +35,27 @@ Leaving returns your roster to you. Disconnecting releases your characters to th
 Each campaign has six directly playable characters. In the base game the holder of the seventh slot chooses the
 AI-controlled Hero. If all your characters are unavailable, you spectate and can change whom you watch from **Online**.
 
+## Who you see
+
+Every game has the whole party. A character that another member plays is shown where that member has it while they
+are on your map and within 140 metres (150 metres once shown, so a member at the limit does not flicker): in the
+field, in a battle only one of you has entered, and standing still through their pause or lesson card. Your game's AI
+plays your copy of the character with your party only when the member is farther away, on another map, offline, or
+in a story scene of their own for more than 30 seconds. The base game's Hero always stays with each game's own AI.
+
+The change between the two never moves a character across the map. When the member comes near, your AI's character
+stands still and fades out, and the member's fades in where they really are. When the member goes, the character
+fades out where they were last seen and fades in behind you. Each fade takes a quarter of a second. Side by side
+(within 6 metres on the way in, 20 metres on the way out) there is no fade: the character glides over, or your AI
+walks it back.
+
+A member with no playable character watches another member's character and moves nobody. A player outside your party
+is one translucent figure of the character they control: it is in no party slot, battle or HUD of your game, has no
+collision and cannot be targeted. A player who only watches is not shown outside their party.
+
+Each frame names one mover for every body. Should two ever claim one, the game refuses the second and writes
+`mp: character slot N driven by A and B` to the log, once a slot.
+
 Characters use their holder's level, class, Arts, skills, gems, accessories and outfit. Each game restores its own
 records for progression and saving. Your copy of a borrowed character earns local rewards. Story changes and Hero
 unlocks follow your save.
@@ -44,6 +65,14 @@ unlocks follow your save.
 - Party members within 35 metres join a battle. The encounter owner runs the enemies, applies damage and reactions,
   and reports defeats. Each player controls their characters' attacks. Players outside the party can watch
   translucent enemies. Retrying a Named Grave respawns it for party members on the same map.
+- A member whose characters are all down stays in the battle while another member's character stands there, and
+  stays with their own fallen character: they do not switch to watching someone else. A
+  healer's player revives them as in the single-player game, and they get up when the party wins. The battle is lost
+  when the last member's character falls: every member returns to their landmark. A lost story battle does not offer
+  the Game Over menu's Retry in a party: the battle starts again when the party walks back to it.
+- A healing field (Eunie's Healing Ring) heals the characters that stand in it on the game of the player who laid
+  it; their own players receive each tick's heal, without the caster's healing bonuses. A lesson that asks a
+  player to stand in the field counts them as inside while those heals arrive.
 - The encounter owner rolls enemy drops. Collecting an orb removes it for everyone and gives every party member
   the collector's item and quantity, including bonuses. World items, gold and Ether Cylinders are also shared.
 - The player who starts an Interlink controls both forms until release. Their partner's player switches to another
@@ -84,7 +113,8 @@ The message definitions are in [runtime/mp.h](../runtime/mp.h).
 
 Each client estimates its offset to the relay clock from the shortest of eight recent round trips. Position, facing
 and clip phase use the same presentation time. Stable delivery adds no intentional buffer. Jitter can add up to
-33 ms, and extrapolation also stops at 33 ms. A teleport or change of owner clears movement history.
+33 ms, and extrapolation also stops at 33 ms. A teleport or change of owner clears movement history;
+a change of owner is shown as a short glide or a fade (see "Who you see").
 Small phase errors adjust playback speed. Large field corrections seek the track. XC3 evaluates bones and blending
 locally. In battle each accepted action carries its target and sequence number, including repeated Arts and
 cancellations. XC3 plays the hit markers. Chain Attacks and scripted scenes take control of their actors and camera.

@@ -55,6 +55,10 @@ typedef struct {
     int8_t chr;
     MpAnimation animation;
     uint8_t seen;
+    uint8_t member;      // of this player's party (one whose character this game has no body for): shown solid
+    uint8_t reported;    // its log line is written
+    uint64_t since_ns;   // when it appeared: it fades in
+    uint64_t gone_ns;    // when its player was last out of sight: it fades out, then goes
     MpSmooth sm;
 } Avatar;
 
@@ -62,6 +66,7 @@ typedef struct {
     uint32_t region_map, region_ms;
     uint16_t region[2];
     int has_cached;
+    uint8_t watching;   // this player holds no playable character and watches one: sent with every pose
 } PoseState;
 
 typedef struct {
@@ -157,6 +162,11 @@ void mp_game_init(void) {
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xed0, mp_follower_damage);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xef8, grave_accepted);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xf08, pc_swap_ends_states);
+    rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xf18, mp_game_attack_state);
+    rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xf28, mp_game_defeat_check);
+    rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xe28, mp_game_retry_point);
+    rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xdc8, mp_game_field_hit);
+    rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xdc0, mp_game_field_bit);
     int32_t aoc[32];
     int n = fs_aoc_list(aoc, 0, 32);
     uint32_t mask = 0;
@@ -616,6 +626,34 @@ uint32_t mp_hp_set(Cpu *c, uint64_t g, uint32_t handle, uint32_t hp) {
     uint64_t mirror = status ? rt_call(c, world_rd64(world_rd64(status) + 0x70), 1, status) : 0;
     if (mirror && mirror != stats) rt_call(c, MOD_MAIN_BASE + 0x2e5698, 2, mirror, (uint64_t)current);
     return current;
+}
+
+// Gives a party character exactly the health its holder reports, in both places the game keeps it: the party's
+// stats (the side, mp_stats) and the battle actor's own copy (status holder +0x14f0 or +0x15d0, its virtual +0x70),
+// which the battle, the HP bars, the fields and the lessons read. mp_hp_set alone left them apart: it changes
+// nothing once the side already has the value, so a copy the battle changed by itself stayed wrong (a lesson that
+// sets a character's health at its start, a hit that ran here), and the side's own step (main+0x2e56ac) does not go
+// below the scripted floor at stats +0x18, so a character that fell on its holder's game kept some health here and
+// could not be revived or left alone by a healing field. The holder's game has applied every rule already.
+uint32_t mp_mate_hp_set(Cpu *c, uint64_t g, uint32_t handle, uint32_t hp) {
+    uint32_t current = mp_hp_set(c, g, handle, hp), max = 0, copy = 0;
+    uint64_t stats = mp_stats(c, g, handle);
+    if (!stats || !plat_mem_read(stats + HP_MAX, &max, 4)) return current;
+    if (hp > max) hp = max;
+    if (current != hp) memcpy((void *)(uintptr_t)(stats + HP), &hp, 4);
+    uint64_t actor = mp_battle_actor(c, handle);
+    uint64_t status = actor ? world_rd64(actor + 0x38) : 0;
+    uint64_t mirror = status ? rt_call(c, world_rd64(world_rd64(status) + 0x70), 1, status) : 0;
+    if (mirror && mirror != stats && plat_mem_read(mirror + HP, &copy, 4) && copy != hp) {
+        static uint64_t logged;
+        uint64_t now = plat_now_ns();
+        if (mp_elapsed_ns(now, logged) >= 10 * SEC_NS) {
+            rt_log("mp: health: the battle's copy of character %#x had %u, its holder says %u (the party's stats had %u): set", handle, copy, hp, current);
+            logged = now;
+        }
+        rt_call(c, MOD_MAIN_BASE + 0x2e5698, 2, mirror, (uint64_t)hp);
+    }
+    return hp;
 }
 
 uint64_t mp_statuses(Cpu *c, uint32_t handle) {
@@ -1226,6 +1264,7 @@ static int pose_read(Cpu *c, uint64_t g, MpPose *p, int staged) {
     }
     memcpy(p->region, ps.region, sizeof ps.region);
     p->chr = (int8_t)chr;
+    p->watching = ps.watching;
     if (clock >= 0) {
         p->clock = (uint16_t)clock;
         p->flags |= MP_POSE_CLOCK;
@@ -1246,7 +1285,10 @@ static int pose_read(Cpu *c, uint64_t g, MpPose *p, int staged) {
     return 1;
 }
 
-// ---- stand-ins for non-party players on this map
+// ---- stand-ins for non-party players on this map. A player outside this player's party is one actor of its own: a
+// translucent copy of the character they control, which is in no party, battle or HUD of this game, has no collision
+// and cannot be targeted. No body of this game's party is ever used for them.
+enum { AVATAR_FADE_MS = 2 * MP_SHOW_FADE_MS };
 
 static void avatar_remove(Cpu *c, uint64_t g, Avatar *a) {
     if (mp_alive(c, g, a->handle)) rt_call(c, MOD_MAIN_BASE + FN_REMOVE, 2, g + 0x208, (uint64_t)a->handle);
@@ -1288,15 +1330,53 @@ static void avatar_drivers_off(Cpu *c, uint64_t g, uint32_t handle) {
         if (drivers[i]) *(uint8_t *)(uintptr_t)(drivers[i] + 8) = 0;
 }
 
-static void avatar_motion(Cpu *c, uint64_t g, Avatar *a, const MpPeer *peer) {
-    const MpPose *p = &peer->pose;
-    avatar_drivers_off(c, g, a->handle);
-    mp_smooth_step(&a->sm, p->pos, p->yaw, p->mot_hash, p->baseline, p->sample_ms, peer->sample_ns, peer->ns, plat_now_ns());
-    mp_entity_place(c, g, a->handle, a->sm.pos, a->sm.yaw, 1, 1);
-    mp_anim_apply(c, g, a->handle, p->mot_hash, p->mot_time_q, p->move_speed_q, -1, &a->sm, &a->animation);
+// Keeps the stand-in out of the world's collision. Its factory (main+0xbdd040, called for the class FN_SPAWN builds)
+// adds a node, a model, a fade component, a behaviour and the base battler, and no collision component was seen on
+// one; should a model row bring one, it is switched off here like a held party body's (mp_combat.c, mute_collision),
+// so nothing can ever bump into another player. Returns 1 when there was one to switch off.
+static int avatar_collision_off(Cpu *c, uint64_t g, uint32_t handle) {
+    uint64_t physics = mp_component(c, mp_entity(c, g, handle), PHYS_TYPE);
+    uint8_t enabled = 0;
+    if (!physics) return 0;
+    if (plat_mem_read(physics + 0x30, &enabled, 1) && (enabled & 1))
+        rt_call(c, world_rd64(world_rd64(physics) + 0x18), 2, physics, (uint64_t)0);
+    return 1;
 }
 
-static uint32_t avatar_place(Cpu *c, uint64_t g, const MpPeer *peer) {
+// The stand-in's opacity: half for a player outside the party (GHOST, as the enemies they fight), over a fade in
+// from its first frame and a fade out once its player is out of sight.
+static float avatar_alpha(const Avatar *a, uint64_t now_ns) {
+    float full = a->member ? 1.0f : GHOST, t = (float)mp_elapsed_ns(now_ns, a->since_ns) / (AVATAR_FADE_MS * 1e6f);
+    if (a->gone_ns) t = 1.0f - (float)mp_elapsed_ns(now_ns, a->gone_ns) / (AVATAR_FADE_MS * 1e6f);
+    return full * (t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t);
+}
+
+static void avatar_motion(Cpu *c, uint64_t g, Avatar *a, const MpPeer *peer) {
+    const MpPose *p = &peer->pose;
+    uint64_t now_ns = plat_now_ns();
+    avatar_drivers_off(c, g, a->handle);
+    int collided = avatar_collision_off(c, g, a->handle);
+    mp_smooth_step(&a->sm, p->pos, p->yaw, p->mot_hash, p->baseline, p->sample_ms, peer->sample_ns, peer->ns, now_ns);
+    mp_entity_place(c, g, a->handle, a->sm.pos, a->sm.yaw, avatar_alpha(a, now_ns), 1);
+    mp_anim_apply(c, g, a->handle, p->mot_hash, p->mot_time_q, p->move_speed_q, -1, &a->sm, &a->animation);
+    // Once it has faded in, when the game has added all its components: what this actor is, for the run's log.
+    if (!a->reported && mp_elapsed_ns(now_ns, a->since_ns) >= AVATAR_FADE_MS * 1000000ull) {
+        a->reported = 1;
+        rt_log("mp: %s is shown as an actor of their own (entity %#x, %s, %s, in no party slot)", a->name, a->handle,
+               !mp_entity_part(mp_entity(c, g, a->handle), FADE_VTABLE) ? "NOT translucent: no fade component"
+               : a->member ? "solid: a member of this party" : "translucent",
+               collided ? "its collision switched off" : "no collision component");
+    }
+}
+
+// Whether the player still counts as in sight: MP_SHOW_ENTER_M to appear, MP_SHOW_LEAVE_M to go (mp_show_near), so
+// a player at the limit does not make the actor appear and go every frame.
+static int avatar_near(const char *name, const float me[3], const float at[3]) {
+    const Avatar *a = avatar_for(name);
+    return mp_show_near(a && a->handle && mp_name_eq(a->name, name) && !a->gone_ns, mp_dist2(me, at));
+}
+
+static uint32_t avatar_place(Cpu *c, uint64_t g, const MpPeer *peer, int member) {
     const char *name = peer->name;
     const MpPose *p = &peer->pose;
     Avatar *a = avatar_for(name);
@@ -1304,14 +1384,24 @@ static uint32_t avatar_place(Cpu *c, uint64_t g, const MpPeer *peer) {
     if (a->handle && (a->chr != p->chr || !mp_alive(c, g, a->handle))) avatar_remove(c, g, a);
     snprintf(a->name, sizeof a->name, "%s", name);
     a->seen = 1;
+    a->member = (uint8_t)member;
     if (!a->handle) {
         a->handle = spawn_avatar(c, g, p);
         a->chr = p->chr;
         a->animation = (MpAnimation){.drawn = -1};
         a->sm.target_ns = 0;
+        a->since_ns = plat_now_ns();
+        a->reported = 0;
         if (a->handle) rt_log("mp: %s stands in as character %d (entity %#x)", name, p->chr, a->handle);
     }
-    if (a->handle) avatar_motion(c, g, a, peer);
+    else if (a->gone_ns) {
+        // Back in sight during its fade out: fades in again from the opacity it has.
+        uint64_t now_ns = plat_now_ns(), fade = AVATAR_FADE_MS * 1000000ull, gone = mp_elapsed_ns(now_ns, a->gone_ns);
+        a->since_ns = now_ns - (gone < fade ? fade - gone : 0);
+    }
+    a->gone_ns = 0;
+    // An actor of this game's party is never a stand-in; mp_body_claim also proves it for the log.
+    if (a->handle && mp_body_claim(a->handle, name)) avatar_motion(c, g, a, peer);
     return a->handle;
 }
 
@@ -1411,19 +1501,25 @@ static int own_characters(Cpu *c, uint64_t g, const MpParty *party, const MpPose
     plat_mutex_lock(&ui_lock);
     int watch_req = ui.watch_asked;
     ui.watch_asked = 0;
+    static uint64_t no_character_ns;   // since when the roster has left this player no character (mp_watch_settled)
     if (i < 0) {
         ui.spectating = 0;
         ui.has_reassign = 0;
+        no_character_ns = 0;
     }
     plat_mutex_unlock(&ui_lock);
     if (i < 0 || cur < 0 || mp_in_chain() || world_event()) return 0;
 
     int n = mp_chars(party->mode), battle = (me->flags & MP_POSE_BATTLE) != 0;
     unsigned avoid = party->mode == MP_MODE_BASE ? 1u << 6 : 0;   // base Hero slot 6 is AI-only
+    unsigned down = 0;
     for (int s = 0; s < n; s++) {
         uint32_t mh = mp_member_of(g, s);
-        if (!mh || (battle && is_down(c, g, mh))) avoid |= 1u << s;
+        if (!mh) avoid |= 1u << s;
+        else if (battle && is_down(c, g, mh)) down |= 1u << s;
     }
+    unsigned absent = avoid;   // without the characters that are only down
+    avoid |= down;
     for (int pair = 0; party->mode == MP_MODE_BASE && pair < 3; pair++) {
         int lf = mp_fused(pair, &at);
         if (lf >= 0 && party->owner[lf] >= 0 && party->owner[lf] != i) avoid |= 3u << (2 * pair);
@@ -1436,12 +1532,20 @@ static int own_characters(Cpu *c, uint64_t g, const MpParty *party, const MpPose
     MpParty p = *party;
     p.m[i].current = (int8_t)cur;
     int want = mp_party_pick(&p, i, avoid);
-    int spectating = want < 0;
+    // A player whose characters are all down is not a spectator: they stay with their own fallen character, as with
+    // the single-player game's leader, until someone revives it or the battle ends. Only a player with no character
+    // in the party at all watches someone else's.
+    int fallen = want < 0 ? mp_party_pick(&p, i, absent) : -1;
+    if (fallen >= 0) want = fallen;
+    // While a party forms, the share-out can leave a joining player without a character for a moment, until a
+    // trade or the next settling gives them one. They become a watcher only once that has lasted
+    // MP_BUILD_SETTLE_MS: a watcher's game hands the character it controls to the member who holds it.
+    int spectating = mp_watch_settled(&no_character_ns, want < 0, now);
     plat_mutex_lock(&ui_lock);
     ui.spectating = spectating;
     plat_mutex_unlock(&ui_lock);
 
-    if (party->owner[cur] == i && !displaced && !cur_down && !(avoid >> cur & 1)) return 0;
+    if (party->owner[cur] == i && !displaced && ((!cur_down && !(avoid >> cur & 1)) || fallen >= 0)) return 0;
 
     int next = spectating && (watch_req || (mp_test_enabled("XC3_MP_WATCH") &&
                                             (!own_st.asked_at || mp_elapsed_ns(now, own_st.asked_at) > 5 * SWITCH_WAIT)));
@@ -1736,11 +1840,20 @@ static void peers_update(Cpu *c, uint64_t self, MpPose *me) {
     }
     mp_links_share(c, self, v, me);
     int spectating = own_characters(c, self, &v->party, me);
+    // This frame's movers (mp_body_claim). The character this player controls is moved by this player alone; a
+    // member who only watches moves nobody, the watched character's holder does.
+    mp_body_claims_reset();
+    ps.watching = (uint8_t)mp_game_spectating();   // kept through a chain attack, when own_characters does not look
+    me->watching = ps.watching;
+    if (!spectating) mp_body_claim(mp_leader_handle(self), mp_client_name());
     mp_party_handles_refresh(c, self, v);
     mp_heals_take(c, self, v, me);
     mp_mates_read(c, self, &v->party, me);
     if (world_event()) mp_mates_release(c, self);
     else mp_mates_show(c, self, v, me, spectating);
+    // A watcher's pose is the watched character's: its weapon is as its player has it, not as this game's copy.
+    if (ps.watching && mp_mate_drawn(mp_slot_of(me->chr)) >= 0)
+        me->flags = (uint8_t)((me->flags & ~MP_POSE_DRAWN) | (mp_mate_drawn(mp_slot_of(me->chr)) ? MP_POSE_DRAWN : 0));
     mp_party_handles_refresh(c, self, v);
     mp_chain_share(c, self, v, me, &take_on, &take_buttons);
     __atomic_store_n(&mp_party_fight, mp_me_in(&v->party) >= 0 && (me->flags & MP_POSE_BATTLE) != 0, __ATOMIC_RELAXED);
@@ -1771,10 +1884,20 @@ static void peers_update(Cpu *c, uint64_t self, MpPose *me) {
         int s = mp_slot_of(p->chr);
         uint32_t handle;
         if (in >= 0 && s >= 0 && mp_member_of(self, s)) {
-            handle = mp_body_of(self, s);
+            // The member's character is a body of this game's party, and theirs only while it follows their pose
+            // (mp_mates_show): until then this game's AI has it somewhere else, and it carries no name.
+            handle = mp_mate_follows(s) ? mp_body_of(self, s) : 0;
         }
-        else if (!world_event() && !p->event[0]) {
-            handle = avatar_place(c, self, &v->peers[i]);
+        else if (mp_pose_watches(p, s)) {
+            // A player who only watches controls no character: the one they watch is its holder's, shown once. A
+            // figure made before their pose said so fades out and goes (the loop at the end).
+            Avatar *a = avatar_for(v->peers[i].name);
+            if (a && a->handle && !a->gone_ns && mp_name_eq(a->name, v->peers[i].name))
+                rt_log("mp: %s only watches: their figure (entity %#x) goes", a->name, a->handle);
+            handle = 0;
+        }
+        else if (!world_event() && !p->event[0] && avatar_near(v->peers[i].name, me->pos, p->pos)) {
+            handle = avatar_place(c, self, &v->peers[i], in >= 0);
         }
         else handle = 0;
         if (p->foes_n && !p->event[0] && !(p->flags & MP_POSE_PAUSED)) {
@@ -1792,9 +1915,17 @@ static void peers_update(Cpu *c, uint64_t self, MpPose *me) {
             if (np.slot[i].peer[0] && !np.slot[i].seen) np_slot_release(c, &np.slot[i], 1);
     }
     mp_foes_show(c, self, fights, ally, fights_n, me);
+    // A stand-in whose player is out of sight stands where it was and fades out, then goes.
+    uint64_t now_ns = plat_now_ns();
     for (int i = 0; i < MP_SEEN; i++) {
-        if (avatars[i].name[0] && !avatars[i].seen) avatar_remove(c, self, &avatars[i]);
-        avatars[i].seen = 0;
+        Avatar *a = &avatars[i];
+        if (a->name[0] && !a->seen) {
+            if (!a->gone_ns) a->gone_ns = now_ns | 1;
+            float alpha = avatar_alpha(a, now_ns);
+            if (alpha <= 0.0f || !a->handle || !mp_alive(c, self, a->handle)) avatar_remove(c, self, a);
+            else mp_entity_fade(mp_entity(c, self, a->handle), alpha);
+        }
+        a->seen = 0;
     }
 }
 
@@ -1814,6 +1945,7 @@ static int sample_motion(Cpu *c, uint64_t g, uint32_t handle, MpPose *pose) {
     int drawn = 0;
     mp_combat_take_defeats(c, g);
     mp_anim_read(c, g, handle, &pose->mot_hash, &pose->mot_time_q, &pose->move_speed_q, &drawn);
+    if (ps.watching && mp_mate_drawn(mp_slot_of(pose->chr)) >= 0) drawn = mp_mate_drawn(mp_slot_of(pose->chr));   // as in peers_update
     pose->flags = (pose->flags & ~MP_POSE_DRAWN) | (drawn ? MP_POSE_DRAWN : 0);
     for (int index = 0; index < pose->mates_n; index++) {
         MpMate *mate = &pose->mates[index];
@@ -1861,7 +1993,7 @@ void mp_game_motion_ready(Cpu *c) {
         const MpPose *p = &peer->pose;
         if (p->map != motion.map || p->event[0] || !mp_in_range(motion.pos, p->pos)) continue;
         Avatar *a = avatar_for(peer->name);
-        if (a && a->handle && a->chr == p->chr && (a->sm.baseline != p->baseline || (int32_t)(p->sample_ms - a->sm.sample_ms) > 0) && mp_alive(&call, g, a->handle)) {
+        if (a && a->handle && !a->gone_ns && !mp_pose_watches(p, mp_slot_of(p->chr)) && a->chr == p->chr && (a->sm.baseline != p->baseline || (int32_t)(p->sample_ms - a->sm.sample_ms) > 0) && mp_alive(&call, g, a->handle)) {
             avatar_motion(&call, g, a, peer);
         }
     }
@@ -1942,6 +2074,40 @@ void mp_game_tick(Cpu *c, uint64_t self) {
     was_loaded = 1;
     int staged = world_staged(self, st) && !mp_in_chain();
     int paused = !staged && world_paused(st) && !mp_in_battle_now(self);
+    {   // Say why the world counts as staged or paused whenever that changes: a game that stays so shows nothing else.
+        static uint32_t told = ~0u;
+        uint8_t fixed = 0;
+        uint32_t word = 0;
+        uint64_t tutorial = mp_game_system(self, SYS_TUTORIAL);
+        WorldEventPlayer players[WORLD_EVENT_PLAYERS];
+        int count = world_event_players(self, players, WORLD_EVENT_PLAYERS), playing = 0;
+        // Name each event player when it appears and when it leaves standby or starts: the staged line below says
+        // only that one counts. A player on standby is an event loaded ahead of its trigger.
+        static char told_players[WORLD_EVENT_PLAYERS][80];
+        for (int index = 0; index < WORLD_EVENT_PLAYERS; index++) {
+            char line[80] = "";
+            const WorldEventPlayer *p = &players[index];
+            if (index < count) {
+                playing |= !p->standby;
+                snprintf(line, sizeof line, "%.40s (kind %u%s): %s", p->name[0] ? p->name : "unnamed", p->kind, p->primary ? ", primary" : "",
+                         p->standby ? "on standby, the field stays free" : p->started ? "started" : "loading or about to start");
+            }
+            if (!strcmp(line, told_players[index])) continue;
+            if (line[0]) rt_log("mp: event player %d: %s", index, line);
+            else rt_log("mp: event player %d is gone", index);
+            memcpy(told_players[index], line, sizeof line);
+        }
+        plat_mem_read(self + 0x1fc, &fixed, 1);
+        if (st) memcpy(&word, st + 0xe8, 4);
+        uint32_t why = (uint32_t)staged | (uint32_t)paused << 1 | (uint32_t)(st && (st[0xe9] & 1)) << 2 | (uint32_t)(world_event() != 0) << 3 |
+                       (uint32_t)((fixed & 4) != 0) << 4 | (uint32_t)playing << 5 |
+                       (uint32_t)(tutorial && world_rd64(tutorial + 0x38)) << 6 | (uint32_t)(world_paused(st) != 0) << 7;
+        if (why != told) {
+            told = why;
+            rt_log("mp: world staged %d paused %d: state bit %d, event %u, fixed camera %d, event player %d, lesson %d, state word %08x",
+                   staged, paused, why >> 2 & 1, world_event(), why >> 4 & 1, why >> 5 & 1, why >> 6 & 1, word);
+        }
+    }
     if (paused && !was_paused) {
         mp_story_cancel_join();
         mp_mates_release(c, self);

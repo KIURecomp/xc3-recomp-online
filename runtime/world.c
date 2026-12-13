@@ -136,13 +136,76 @@ uint32_t world_event(void) {
     return rep && plat_mem_read(rep + 0x1e0, &id, 4) ? id : 0;
 }
 
+// The event one of the event system's players is on: a player that runs a chain of events holds one player per event
+// and the key of the current one (main+0x3ea5fc).
+static uint64_t event_current(uint64_t player) {
+    uint64_t root = player;
+    for (int up = 0; up < 8; up++) {
+        uint64_t parent = world_rd64(root + 0x2e8);
+        if (!parent) break;
+        root = parent;
+    }
+    uint64_t count = world_rd64(root + 0x3f0), key = world_rd64(root + 0x3f8);
+    for (uint64_t index = 0; index < count && index < 32; index++) {
+        uint64_t child = world_rd64(root + 0x2f0 + index * 8);
+        if (child && world_rd64(child + 0x10) == key) return child;
+    }
+    return root;
+}
+
+// The queued event a player plays (main+0x3bc4e0 finds it the same way): the player's own pointer when the event has
+// clips, else the live entry of the queue (SYS_EVENTS + 0xb48, entries from +0x58 to +0x60) with the player's key.
+static uint64_t event_item(uint64_t events, uint64_t player) {
+    uint8_t own = 0, dead = 0;
+    if (plat_mem_read(player + 0xd0, &own, 1) && own) return world_rd64(player + 0xc8);
+    uint64_t key = world_rd64(player + 0x10), at = world_rd64(events + 0xb48 + 0x58), end = world_rd64(events + 0xb48 + 0x60);
+    for (int index = 0; at && at < end && index < 64; index++, at += 8) {
+        uint64_t item = world_rd64(at), data = item ? world_rd64(item + 0x10) : 0;
+        if (data && world_rd64(data + 0x220) == key && plat_mem_read(item + 0x1a, &dead, 1) && !dead) return item;
+    }
+    return 0;
+}
+
+// The event system's players (main+0x3a4568: SYS_EVENTS + 0xbc0 holds up to 32 holders from +0x10, counted at +0x110,
+// and their players from +0x118, counted at +0x218). main+0x331240 queues an event and gives it a holder and a
+// player at once; the holder's loop (main+0x33533c) loads the event, then waits in main+0x336f38 for as long as the
+// queued event's standby byte (+0x18, set by main+0x34e414) is set, and only then takes the camera and the
+// characters and sets its started byte (+0x145, main+0x335770). An event on standby is loaded ahead of its trigger,
+// which can be minutes away: the field is still the player's. main+0x3eda44 clears the byte to start the event, and
+// main+0x33b14c removes the holder and the player (main+0x33acc4) once the loop has finished.
+int world_event_players(uint64_t self, WorldEventPlayer *out, int max) {
+    uint64_t events = mp_game_system(self, SYS_EVENTS), list = events ? events + 0xbc0 : 0;
+    uint64_t count = list ? world_rd64(list + 0x218) : 0, holders = list ? world_rd64(list + 0x110) : 0;
+    int n = 0;
+    for (uint64_t index = 0; index < count && index < 32 && n < max; index++) {
+        uint64_t top = world_rd64(list + 0x118 + index * 8), player = top ? event_current(top) : 0;
+        if (!player) continue;
+        WorldEventPlayer *p = &out[n++];
+        memset(p, 0, sizeof *p);
+        uint64_t item = event_item(events, player);
+        if (!plat_mem_read(player + 0x18, p->name, sizeof p->name - 1)) p->name[0] = 0;
+        for (char *ch = p->name; *ch; ch++)
+            if (*ch < 0x20 || *ch > 0x7e) *ch = '?';
+        plat_mem_read(player + 0x198, &p->kind, 4);
+        plat_mem_read(top + 0x241, &p->primary, 1);
+        if (item) plat_mem_read(item + 0x18, &p->standby, 1);
+        for (uint64_t h = 0; h < holders && h < 32; h++) {
+            uint64_t holder = world_rd64(list + 0x10 + h * 8);
+            if (holder && world_rd64(holder + 0x100) == top) plat_mem_read(holder + 0x145, &p->started, 1);
+        }
+    }
+    return n;
+}
+
 int world_staged(uint64_t self, const uint8_t *state) {
     // The opening clears its play report before it releases field controls (main+0xd4c974).
     uint8_t fixed = 0;
     if ((state && (state[0xe9] & 1)) || world_event() || (plat_mem_read(self + 0x1fc, &fixed, 1) && (fixed & 4))) return 1;
-    // Event players also run without a report or a fixed camera. main+0x33ad58 removes a finished player.
-    uint64_t events = mp_game_system(self, SYS_EVENTS);
-    if (events && world_rd64(events + 0xbc0 + 0x218)) return 1;
+    // Event players also run without a report or a fixed camera. One on standby stages nothing yet.
+    WorldEventPlayer players[WORLD_EVENT_PLAYERS];
+    int count = world_event_players(self, players, WORLD_EVENT_PLAYERS);
+    for (int index = 0; index < count; index++)
+        if (!players[index].standby) return 1;
     // An interactive lesson can restrict controls while XC3 and its shared battle are still running.
     uint64_t tutorial = world_paused(state) ? mp_game_system(self, SYS_TUTORIAL) : 0;
     return tutorial && world_rd64(tutorial + 0x38);

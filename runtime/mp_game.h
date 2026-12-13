@@ -10,7 +10,7 @@
 #include "mp.h"
 #include "mp_motion.h"
 
-#define TAG_RANGE        150.0f   // metres: farther players get no stand-in, name tag or combat sync
+#define TAG_RANGE        MP_SHOW_LEAVE_M   // metres: farther players get no stand-in, name tag or combat sync
 #define FOE_RANGE         50.0f   // metres: spawn missing party enemies within this range
 #define JOIN_FIGHT_RANGE  35.0f   // metres: out-of-combat party members only join ally fights within leash range
 #define LURE_RANGE   150.0f   // metres: enemies XC3_MP_LURE pulls in
@@ -51,6 +51,7 @@
 #define FN_HEAD_POSITION 0x18b8e0ull    // world, entity handle, vec3 out; resolves the animated J_head joint
 #define FN_WORLD_PROJ    0x2433a8ull    // project world vec3 -> 1280x720 canvas vec3 (out, world, pos)
 #define FN_REBUILD_ENH   0x1f7938ull    // BattleStatusHolder::rebuildEnhances(st, force)
+#define FN_PALETTE_BUILD 0x1fd8a0ull    // a character's status holder (st): clears its palette and fills it from the PcRecord; vtable +0x570
 #define FN_FIND_CRAFTED  0x2ec8d0ull    // ItemBox::findCrafted(box, handle_u48) -> CraftData*
 #define FN_CLASS_DUAL    0x2f52ccull    // 1 when class_id uses PcRecord+0x09 secondary class slot
 #define FN_LEAD          0xd64438ull    // switch controlled character on field (world, handle)
@@ -164,6 +165,8 @@
 #define SYS_WEATHER      0x1b517f8ull   // main+0xe8a1d4, row +0xf58, easing +0x150, roll timer +0x178
 #define LINKS            0x1b4c878ull   // interlinks array (3 pairs, stride 0xf0)
 #define ACTORS           0x1b4c848ull   // active battle actors table
+#define ARTS_TABLE       0x1b4c818ull   // Arts table object: records of 0x84 bytes from +8, id ranges at +0x95d20
+#define ARTS_RECORDS     ((0x6ad54 - 8) / 0x84)   // records that fit before the table's second array
 #define BATTLE           0x1b4c820ull   // battle object (gauge +0x4d4, in_chain +0x554)
 #define CHAIN            0x1b4aa60ull   // chain attack object (phase +0x127, orders +0x9e, order_cur +0xdf, cursor +0x361)
 
@@ -265,6 +268,7 @@ uint64_t mp_side_of(Cpu *c, uint64_t g, uint32_t handle);
 uint64_t mp_stats(Cpu *c, uint64_t g, uint32_t handle);
 uint32_t mp_hp_get(Cpu *c, uint64_t g, uint32_t handle);
 uint32_t mp_hp_set(Cpu *c, uint64_t g, uint32_t handle, uint32_t hp);
+uint32_t mp_mate_hp_set(Cpu *c, uint64_t g, uint32_t handle, uint32_t hp);
 uint64_t mp_statuses(Cpu *c, uint32_t handle);
 void mp_entity_place(Cpu *c, uint64_t g, uint32_t handle, const float pos[3], float yaw, float alpha, int move);   // negative alpha preserves the native fade
 int mp_enemies(uint64_t g, Enemy *out, int max);
@@ -284,10 +288,16 @@ void mp_combat_suspend(Cpu *c, uint64_t g);
 void mp_combat_reset(Cpu *c, uint64_t g);
 void mp_mates_release(Cpu *c, uint64_t g);
 void mp_enemy_defeated(Cpu *c, uint64_t g, const MpEncounter *event);
+int mp_combat_defeat_all(Cpu *c, uint64_t g);
 void mp_rematch_started(void);
 void mp_combat_take_defeats(Cpu *c, uint64_t g);
 void mp_follower_damage(Cpu *c);
 void mp_game_action_committed(Cpu *c);
+void mp_game_attack_state(Cpu *c);
+void mp_game_defeat_check(Cpu *c);
+void mp_game_retry_point(Cpu *c);
+void mp_game_field_hit(Cpu *c);
+void mp_game_field_bit(Cpu *c);
 void mp_combat_actions_open(int open);
 void mp_foes_clear(void);
 int mp_foes_read(Cpu *c, uint64_t g, const float at[3], MpFoe *out);
@@ -300,6 +310,10 @@ void mp_support_read(MpPose *me);
 void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch);
 void mp_mates_motion_apply(Cpu *c, uint64_t g, const MpView *view, const MpPose *me);
 int mp_mate_is_remote(int slot);
+int mp_mate_drawn(int slot);                   // the weapon of a body its member's pose moves: 1 drawn, 0 sheathed, -1 none
+int mp_mate_follows(int slot);                 // the slot's body is at its member's place now (MpShow), not the AI's
+void mp_body_claims_reset(void);               // a new frame: nobody moves a body yet
+int mp_body_claim(uint32_t body, const char *who);   // 0: another mover has it this frame (logged once)
 void mp_links_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me);
 void mp_link_release_check(Cpu* c);
 void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_on, uint64_t *take_buttons);

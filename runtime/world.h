@@ -12,7 +12,16 @@ int world_paused(const uint8_t *st);                   // world is loaded, but p
 int world_fr(const uint8_t *st);                       // 1 in Future Redeemed, 0 in Base game
 int world_shown(void);                                 // the field was drawn since the first load
 uint32_t world_event(void);                            // the story event playing, 0 none
-int world_staged(uint64_t self, const uint8_t *state);
+// One of the event system's players. kind is the event file's own (4: a movie). standby: loaded and waiting for its
+// trigger. started: its loop has taken the camera and the characters. primary: the one event the system treats as playing.
+typedef struct {
+    char name[64];
+    uint32_t kind;
+    uint8_t standby, started, primary;
+} WorldEventPlayer;
+#define WORLD_EVENT_PLAYERS 8
+int world_event_players(uint64_t self, WorldEventPlayer *out, int max);    // fills out, returns how many
+int world_staged(uint64_t self, const uint8_t *state);  // a scene or a lesson holds the field; not an event on standby
 int world_camera_xz(uint64_t self, float right[2], float fwd[2]);    // 1: unit XZ right and forward camera vectors
 
 // Run by the world tick, once a frame on the main thread; self: the tick's object.
