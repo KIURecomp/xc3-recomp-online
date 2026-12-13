@@ -120,7 +120,10 @@ own money.
 
 - Party members within 35 metres join a battle. The encounter owner runs the enemies, applies damage and reactions,
   and reports defeats. Each player controls their characters' attacks. Players outside the party can watch
-  translucent enemies. Retrying a Named Grave respawns it for party members on the same map.
+  translucent enemies. They watch from more than 35 metres away: nearer, the enemy is their own game's, with its own
+  AI, so that a solo player and a party can each fight their own copy of a story enemy at the same spot (in runs
+  cont53 and cont54 the party's Consul K followed the solo player's fight and the party's story battle could not
+  begin). Retrying a Named Grave respawns it for party members on the same map.
 - Every enemy of a member's battle joins the battle of each member within 35 metres of it, also one that links in,
   is called in or aggroes after the battle began, and also when the member's game follows another game for it. One
   game runs each enemy: the game that had it in battle first, and a later one follows it. A game whose member plays a

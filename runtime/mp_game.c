@@ -2101,11 +2101,16 @@ static void peers_update(Cpu *c, uint64_t self, MpPose *me) {
     // member who only watches moves nobody, the watched character's holder does. own_characters does not look during
     // a chain attack and says 0 there, so the watch kept through it decides too: in runs cont46, cont48 and cont49
     // Dee's game, watching Noah, claimed him at the start of each chain attack while Ann's moved him ("character slot
-    // 0 driven by Dee and Ann").
+    // 0 driven by Dee and Ann"). A character another member holds is theirs to move even while this game still
+    // controls it: when the game hands control to the leader slot (it does as a battle starts after a scene), the
+    // switch own_characters asks for takes a frame or more, and in run cont53 Bea's and Cal's games claimed Noah in
+    // that frame while Ann's pose moved him ("character slot 0 driven by Bea and Ann").
     mp_body_claims_reset();
     ps.watching = (uint8_t)mp_game_spectating();   // kept through a chain attack, when own_characters does not look
     me->watching = ps.watching;
-    if (!spectating && !ps.watching) mp_body_claim(mp_leader_handle(self), mp_client_name());
+    int me_in = mp_me_in(&v->party), lead_slot = mp_slot_of(me->chr);
+    int lead_held_by_other = me_in >= 0 && lead_slot >= 0 && v->party.owner[lead_slot] >= 0 && v->party.owner[lead_slot] != me_in;
+    if (!spectating && !ps.watching && !lead_held_by_other) mp_body_claim(mp_leader_handle(self), mp_client_name());
     mp_party_handles_refresh(c, self, v);
     mp_heals_take(c, self, v, me);
     mp_mates_read(c, self, &v->party, me);

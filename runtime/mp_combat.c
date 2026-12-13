@@ -4040,6 +4040,16 @@ static void apply_foe_motion(Cpu *c, uint64_t g, const MpPeer *peer, const MpPos
     }
 }
 
+// Is this enemy one mp_foes_show placed on the last tick (a member's or a watched one)?
+static int held_foe(uint32_t handle) {
+    for (uint32_t i = 0; handle && i < combat.held_n; i++)
+        if (combat.held_foes[i].handle == handle) return 1;
+    return 0;
+}
+
+// Metres: an enemy of a battle outside the party is watched from beyond this distance (mp_foes_show).
+#define WATCH_FROM (JOIN_FIGHT_RANGE + 10.0f)
+
 void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *ally, int n, const MpPose *me) {
     Enemy e[ENEMY_MAX], now[ENEMY_MAX];
     uint32_t now_n = 0, wn = 0;
@@ -4136,6 +4146,19 @@ void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *al
                     mp_hp_set(c, g, matched.handle, f->hp);
                 } else {
                     continue;
+                }
+                // A battle of a player outside this game's party is watched only from afar. Within JOIN_FIGHT_RANGE of
+                // this player the enemy is this game's own, AI and all, for its player may fight it: in runs cont53
+                // and cont54 the solo player fought Consul K by the party, every party game muted and moved its own
+                // Consul K to her fight, and the story battle due after ev02200100 did not begin on the party's games
+                // (lesson 11 step 3 waits for it) for 32 minutes in cont53 and 50 seconds in cont54, until her fight
+                // let go of him. An enemy watched now is let go at JOIN_FIGHT_RANGE and taken again only beyond
+                // WATCH_FROM, so it does not go back and forth (the release below puts it at home) for a player who
+                // stands at that distance.
+                if (!is_ally) {
+                    float at[3], lim = held_foe(matched.handle) ? JOIN_FIGHT_RANGE : WATCH_FROM;
+                    if (mp_dist2(me->pos, f->pos) <= lim * lim ||
+                        (mp_read_pos_yaw(c, g, matched.handle, at, NULL) && mp_dist2(me->pos, at) <= lim * lim)) continue;
                 }
                 int dup = 0;
                 for (uint32_t k = 0; k < now_n; k++) dup |= now[k].handle == matched.handle;
