@@ -58,7 +58,12 @@ Each frame names one mover for every body. Should two ever claim one, the game r
 
 Characters use their holder's level, class, Arts, skills, gems, accessories and outfit. Each game restores its own
 records for progression and saving. Your copy of a borrowed character earns local rewards. Story changes and Hero
-unlocks follow your save.
+unlocks follow your save. Only the holder changes a character's build: what you change in the menus on a character
+another member holds is dropped when the menu closes, and the holder's build is shown again.
+
+Money and the inventory belong to each save. Pickups in the field are given to every member (see below); what you
+buy, sell or craft is yours alone. A purchase a quest asks for is made by each member in their own game, with their
+own money.
 
 ## Encounters and story
 
@@ -85,8 +90,15 @@ unlocks follow your save.
   holder's action counts for party members on the same lesson and enemy. Each game keeps these actions while it
   is in the party, so a member who reaches that lesson step later, alone with its own copy of the enemy, has it
   completed too. A player who joins the party after the holder's lesson has none of them.
-- Nearby players at the same story point can join a scene. For an NPC conversation, use the local Talk prompt.
-  The starter's dialogue choices and skip input are shared. When the starter skips and is out of the scene while
+- Menu lessons run on each game. The equip lesson ("Have Noah equip your new Bronze Temple Guard") shows Noah on
+  every game; where his holder already wears the accessory, choosing it counts as the lesson's equip. A menu
+  lesson step that takes twelve presses of A over 30 seconds without moving is ended for a party member, so the
+  menu opens again. When your menu closes, the game takes up the party's story where a member went on without you.
+- Nearby players at the same story point can join a scene. An NPC conversation is each player's own: use the
+  local Talk prompt. A member's talk or shop visit moves nobody, and your own takes only your input. A scene that
+  a quest step starts is joined only by a game whose quest still leads to that step: a member who finished the
+  step in an earlier session stays where they are.
+  In a joined scene the starter's dialogue choices and skip input are shared. When the starter skips and is out of the scene while
   a member's game still plays it (that game started it later), the member's game presses the skip button itself,
   as repeated presses: the game does not take a button held since the scene's first frames for a press. If the
   scene still plays after 20 seconds of that, its controls return to the member, who skips or answers it

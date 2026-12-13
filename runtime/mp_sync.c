@@ -13,6 +13,7 @@
 #include "world.h"
 
 #define BUILD_OUT_NS    250000000ull    // rate-limit outbound build scans to ~4 Hz unless roster changed
+#define BUILD_HELD_NS   500000000ull    // no build tick for this long: a menu or a scene held the game
 #define JOIN_TIMEOUT_NS 5000000000ull   // max wait for a peer's event to start in our story before reverting
 #define CATCH_UP_NS 3000000000ull       // between attempts to catch up with a party member who went on
 #define JOIN_ASK_NS 500000000ull        // after this long the follower's quest step is finished for it
@@ -38,6 +39,7 @@ typedef struct {
     uint8_t has_pre;
     float join_pos[3], join_prev_pos[3], join_prev_yaw;
     uint32_t join_map, join_body, last_id, set;
+    uint32_t join_event;           // the member's event this game was brought to them for
     uint64_t wait_at, join_at, entered_at, previous_exit;
     struct { uint32_t id; uint64_t ns; } finished[MP_STORY_RING];
     uint8_t finishes;
@@ -58,6 +60,8 @@ typedef struct {
     uint8_t back[MP_BUILDS];      // the slot came back to this player: its palette is still to be found right
     uint8_t tries[MP_BUILDS];     // palette rebuilds of the slot in this battle
     uint8_t said[MP_BUILDS];      // findings about the slot's palette this battle's log already has (PAL_SAID_*)
+    uint64_t empty_ns[MP_BUILDS]; // mp_palette_empty's memory of the slot in this battle
+    uint64_t ran_ns;              // when mp_builds_share last ran through
 } BuildsState;
 
 static StoryState story;
@@ -250,6 +254,85 @@ static void lesson_release(Cpu *c, uint64_t g, const MpPose *me) {
     rt_log("mp: lesson %u ends at step %u: it counts Noah's actions, and %s is not in this fight", id, step, view.party.m[holder].name);
 }
 
+// ---- menu lessons in a party
+//
+// A menu lesson (main+0xe55fc0) is in the tutorial manager's menu block (manager+0xa0: its lesson at +8) and waits
+// for operations the menu screens report (main+0x649918 adds 1 to lesson+0x194 through main+0xe663b0). While it
+// runs, the screens take A only on the lesson's entry and the menu does not close: a step that cannot be done keeps
+// the player in the menu for good.
+static uint64_t menu_lesson(uint64_t g, uint16_t *id, uint16_t *step, uint32_t *done) {
+    uint64_t manager = mp_game_system(g, SYS_TUTORIAL), lesson = active_lesson(g, id, step);
+    if (!lesson || world_rd64(manager + 0xa8) != lesson || !plat_mem_read(lesson + 0x194, done, sizeof *done)) return 0;
+    return lesson;
+}
+
+#define LESSON_EQUIP_OPERATION 5   // lessons 17 and 179: menu, Characters, Accessories, the slot, the accessory
+
+// The accessory screen's equip (main+0x5874dc) refused the accessory the player chose from the list; the site is the
+// refusal branch of the list's handler (main+0x8630cc), with the screen in x19 and the reason at x29-8. Reason 0 is
+// "this accessory is already in this slot of this character": the game then does nothing at all, no sound and no
+// message, and does not report the lesson's operation. In a party that is what the equip lesson meets on a game that
+// does not hold the character the screen shows (Noah, in "Have Noah equip your new Bronze Temple Guard"): his record
+// there is his holder's build (mp_builds_share), and a holder who did the lesson before already wears the accessory
+// the member has just bought, under the same item handle. The lesson's aim holds, so the operation is counted as the
+// screen would have counted it, and the lesson goes on to its own end.
+void mp_lesson_equip_refused(Cpu *c) {
+    if (!mp_on) return;
+    uint64_t screen = c->x[19];
+    uint32_t reason = 1, chr = 0, done = 0;
+    uint16_t id = 0, step = 0;
+    if (!screen || !plat_mem_read(c->x[29] - 8, &reason, 4) || reason) return;
+    uint64_t world = world_rd64(screen + 0x3490);            // the screen's lesson link starts with the world
+    uint64_t lesson = world ? menu_lesson(world - 0x208, &id, &step, &done) : 0;
+    if (!lesson || done != LESSON_EQUIP_OPERATION - 1) return;
+    MpStatus status;
+    mp_client_status(&status);
+    int mine = mp_me_in(&status.party);
+    if (mine < 0 || status.party.n < 2) return;
+    plat_mem_read(screen + 0x3428, &chr, 4);                 // the character the screen shows
+    int slot = mp_slot_of((int)chr), holder = slot >= 0 ? status.party.owner[slot] : -1;
+    done = LESSON_EQUIP_OPERATION;
+    memcpy((void *)(uintptr_t)(lesson + 0x194), &done, sizeof done);
+    rt_log("mp: lesson %u step %u: character %u already wears the chosen accessory in that slot (the build of %s): counted as the lesson's equip",
+           id, step, chr, holder >= 0 && holder != mine ? status.party.m[holder].name : "this player");
+}
+
+#define MENU_STUCK_NS (30ull * SEC_NS)
+#define MENU_STUCK_PRESSES 12
+
+// The net under mp_lesson_equip_refused, for a menu lesson step this game cannot do for a reason not known yet (the
+// lesson's subject is with another member, or done in an earlier session): a party member who has pressed A
+// MENU_STUCK_PRESSES times over MENU_STUCK_NS while the lesson's step and its count of operations stayed the same is
+// not reading, they are locked in. The lesson is ended as lesson_release ends a battle lesson, by the byte its own
+// last step sets (lesson+0x79): the manager marks it done and frees the menu. A player alone keeps the lesson.
+static void menu_lesson_release(uint64_t g, int staged) {
+    static uint64_t since;
+    static uint32_t key, key_done;
+    static int presses, was_down;
+    uint16_t id = 0, step = 0;
+    uint32_t done = 0;
+    uint64_t now = plat_now_ns(), lesson = staged ? menu_lesson(g, &id, &step, &done) : 0;
+    int down = (input_held() >> B_A & 1) != 0, pressed = down && !was_down;
+    was_down = down;
+    if (!lesson || key != ((uint32_t)id << 16 | step) || key_done != done) {
+        key = lesson ? (uint32_t)id << 16 | step : 0;
+        key_done = done;
+        since = now;
+        presses = 0;
+        return;
+    }
+    presses += pressed;
+    if (presses < MENU_STUCK_PRESSES || mp_elapsed_ns(now, since) < MENU_STUCK_NS) return;
+    MpStatus status;
+    mp_client_status(&status);
+    since = now;
+    presses = 0;
+    if (mp_me_in(&status.party) < 0 || status.party.n < 2) return;
+    *(uint8_t *)(uintptr_t)(lesson + 0x79) = 1;
+    rt_log("mp: menu lesson %u ends at step %u after operation %u: %d presses of A in %u s changed nothing, so this game cannot do the step",
+           id, step, done, MENU_STUCK_PRESSES, (unsigned)(MENU_STUCK_NS / SEC_NS));
+}
+
 // A member with no playable character watches the party and cannot fight. A fight its own game starts with no party
 // member in it (its story is behind theirs, so its game stages a battle they are long past) would never end, and the
 // catch-up with the party only works in the field. Such a fight ends as a party member's win would.
@@ -279,6 +362,7 @@ static void spectator_fight(Cpu *c, uint64_t g, const MpPose *me) {
 
 void mp_tutorials_tick(Cpu *c, uint64_t g, const MpPose *me, int staged) {
     lesson_receive(c, g, me, staged);
+    menu_lesson_release(g, staged);
     if (!staged) {
         lesson_release(c, g, me);
         spectator_fight(c, g, me);
@@ -343,6 +427,64 @@ static int quest_type_forced(uint32_t type) {   // Battle, Event, Reach, Conditi
     return type == 0 || type == 2 || type == 4 || type == 11;
 }
 
+// The active main-story quest whose purposes lead to the one whose CallEventA is `wanted` (NULL: the next one that
+// has an event) with no other event on the way: its entry in the quest manager, 0 for none. `path` gets the
+// purposes from the quest's current one to that one, `steps` their number.
+// The active quests: an unordered_map at +0x58, first node at +0x70; node +0 next, +0x10 quest id, and the
+// entry inline at +0x18: +0 quest id (u32), +8 current purpose (u32), +0x10 four task objects.
+static uint64_t quest_reach(uint64_t qm, uint64_t data, const char *wanted, uint32_t path[QUEST_STEPS_MAX], int *count) {
+    uint64_t entry = 0, strings = 0;
+    int steps = 0;
+    for (uint64_t node = world_rd64(qm + 0x70), guard = 0; node && !entry && guard < 1024; node = world_rd64(node), guard++) {
+        uint64_t e = node + 0x18, quest = quest_row(data, TAB_QST_LIST, quest_u(e, 4), NULL);
+        if (!quest || quest_u(quest + 6, 1) != 0) continue;            // QST_List +6 QuestCategory: 0 = main story
+        uint32_t p = quest_u(e + 8, 4);
+        for (steps = 0; steps < QUEST_STEPS_MAX; steps++) {
+            uint64_t row = quest_row(data, TAB_QST_PURPOSE, p, &strings);
+            if (!row) break;
+            path[steps] = p;
+            uint32_t name = quest_u(row + 0xa, 4);                      // CallEventA: offset into the string block
+            const char *call = name ? (const char *)(uintptr_t)(strings + quest_u(strings + 0x28, 4) + name) : "";
+            if (*call) {
+                if (!wanted || quest_same_event(call, wanted)) entry = e;
+                break;                                                  // another event comes first: not ours to skip
+            }
+            p = quest_u(row + 8, 2);                                    // NextPurposeA; 0x7530 and 0x7531 end the quest
+            if (!p || p >= 0x7530) break;
+        }
+        if (entry) steps++;
+    }
+    *count = steps;
+    return entry;
+}
+
+// Whether any purpose of any quest starts `event` (QST_Purpose CallEventA): such an event plays in a game only when
+// that game's own quest reaches the purpose.
+static int quest_calls(uint64_t data, const char *event) {
+    uint64_t strings = 0, obj = world_rd64(data + 0x23a000 + 0x1480 + 8ull * TAB_QST_PURPOSE), t = obj ? world_rd64(obj + 0x18) : 0;
+    uint32_t rows = quest_u(t ? t + 0xc : 0, 4), first = quest_u(t ? t + 0x10 : 0, 4);
+    for (uint32_t k = 0; k < rows && k < 0x4000; k++) {
+        uint64_t row = quest_row(data, TAB_QST_PURPOSE, first + k, &strings);
+        uint32_t name = row ? quest_u(row + 0xa, 4) : 0;
+        if (name && quest_same_event(event, (const char *)(uintptr_t)(strings + quest_u(strings + 0x28, 4) + name))) return 1;
+    }
+    return 0;
+}
+
+// Whether this game still has the scene `event` ahead of it, where a party member plays it now at this game's story
+// point: 1 when the game's main-story quest leads to the purpose that starts it (quest_step_complete can then start
+// it here) and when no quest starts it at all (the game starts such a scene where the member stands); 0 when a quest
+// purpose starts it and this game's quest does not lead there, because this game finished that purpose in an earlier
+// session or is several scenes short of it. A story point spans many purposes, so two games at one point can be on
+// either side of a scene. 1 too while the quest data cannot be read: an event the pose has no name for yet.
+static int quest_event_ahead(uint64_t g, const char *event) {
+    uint64_t qm = mp_game_system(g, SYS_QUEST), data = mp_game_system(g, SYS_DATA);
+    uint32_t path[QUEST_STEPS_MAX];
+    int steps = 0;
+    if (!qm || !data || !*event || *event == '#') return 1;
+    return quest_reach(qm, data, event, path, &steps) || !quest_calls(data, event);
+}
+
 static int quest_stop(const char *why, const char *event, int done) {
     static const char *last;
     if (why != last) rt_log("mp: quest step for %s: %s (%d purposes completed)", event, why, done);
@@ -367,30 +509,9 @@ static int quest_step_complete(Cpu *c, uint64_t g, const char *event) {
     if (world_rd64(qm + 0x2d0) || world_rd64(qm + 0x1f8) || quest_u(qm + 0x374, 1) || (quest_u(qm + 0x488, 4) & 2))
         return quest_stop("the quest manager is busy", event, 0);
 
-    // The active quests: an unordered_map at +0x58, first node at +0x70; node +0 next, +0x10 quest id, and the
-    // entry inline at +0x18: +0 quest id (u32), +8 current purpose (u32), +0x10 four task objects.
-    uint64_t entry = 0, strings = 0;
     uint32_t path[QUEST_STEPS_MAX];
     int steps = 0;
-    for (uint64_t node = world_rd64(qm + 0x70), guard = 0; node && !entry && guard < 1024; node = world_rd64(node), guard++) {
-        uint64_t e = node + 0x18, quest = quest_row(data, TAB_QST_LIST, quest_u(e, 4), NULL);
-        if (!quest || quest_u(quest + 6, 1) != 0) continue;            // QST_List +6 QuestCategory: 0 = main story
-        uint32_t p = quest_u(e + 8, 4);
-        for (steps = 0; steps < QUEST_STEPS_MAX; steps++) {
-            uint64_t row = quest_row(data, TAB_QST_PURPOSE, p, &strings);
-            if (!row) break;
-            path[steps] = p;
-            uint32_t name = quest_u(row + 0xa, 4);                      // CallEventA: offset into the string block
-            const char *call = name ? (const char *)(uintptr_t)(strings + quest_u(strings + 0x28, 4) + name) : "";
-            if (*call) {
-                if (!wanted || quest_same_event(call, wanted)) entry = e;
-                break;                                                  // another event comes first: not ours to skip
-            }
-            p = quest_u(row + 8, 2);                                    // NextPurposeA; 0x7530 and 0x7531 end the quest
-            if (!p || p >= 0x7530) break;
-        }
-        if (entry) steps++;
-    }
+    uint64_t entry = quest_reach(qm, data, wanted, path, &steps);
     if (!entry) return quest_stop("no main-story purpose within reach calls it", event, 0);
 
     // Before touching anything: every purpose on the way must be finishable through branch A by task types that
@@ -467,6 +588,21 @@ static int quest_step_complete(Cpu *c, uint64_t g, const char *event) {
     }
     rt_log("mp: completed %d main-story purposes so this game's quest starts %s", done, event);
     return done;
+}
+
+// Whether an event is a talk: a conversation the player starts at a person with the Talk prompt, which can be had
+// again and can hold a shop or a choice of its own. 1 for a talk, 0 for a scene, -1 while the pose has no name yet for
+// an event of the list that holds both kinds. The game's event lists (evt.bdat) tell them apart by name: the talk
+// list (EVT_listTlk, ids from 20001) has "tlk" and "ask" events, and in the quest list (EVT_listQst, ids from
+// 16001) a talk ends in "t" (sq000102t, the shopkeeper's) where the event a quest step starts ends in "f"
+// (sq000106f). No quest purpose names a talk as its CallEventA and no talk sets a story point: a talk is not a
+// step of the story that a game could be moved to, and each player's talk is that player's own.
+static int story_talk(const char *event, uint32_t id) {
+    const char *s = strrchr(event, '/');
+    if (s) event = s + 1;
+    size_t n = strcspn(event, ".");
+    if (!n || *event == '#') return id >= 20000 ? 1 : id >= 16000 ? -1 : 0;
+    return !strncmp(event, "tlk", 3) || !strncmp(event, "ask", 3) || event[n - 1] == 't';
 }
 
 void mp_story_cancel_join(void) {
@@ -562,6 +698,15 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         story.skip_at = 0;
         memset(story.ring, 0, sizeof story.ring);
     }
+    // This game's own talk is the local player's alone: it follows nobody in it, takes nobody's presses or skip, and
+    // waits for nobody after it. So is an event this game starts while it was brought to a member for another one:
+    // that follow is over (it used to stay, and with it the mark that this game takes its input from the member).
+    int talk = playing ? story_talk(me->event, ev_id) : story.last_id ? story_talk(story.last, story.last_id) : 0;
+    if (playing && *story.with && (talk > 0 || (new_event && story.join_active && story.join_event != ev_id))) {
+        story.with[0] = 0;
+        story.with_joined = story.join_active = 0;
+        story.replay_buttons = story.skipping = 0;
+    }
     if (playing && me->event[0]) {
         snprintf(story.last, sizeof story.last, "%s", me->event);
         story.wait_at = 0;
@@ -574,7 +719,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
 
     // Simultaneous local triggers elect the earliest party member still driving their own scene. A member who starts
     // the scene later plays it alone: their presses are for lines this game is past.
-    int together = playing && !*story.with && mp_elapsed_ns(now_ns, story.entered_at) < JOIN_TIMEOUT_NS;
+    int together = playing && !talk && !*story.with && mp_elapsed_ns(now_ns, story.entered_at) < JOIN_TIMEOUT_NS;
     for (int member = 0; together && member < mine; member++) {
         const MpPose *peer = mp_find_party_peer(v, me->map, me->pos, member);
         if (peer && peer->event_id == ev_id && !peer->event_follower) {
@@ -588,8 +733,9 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             if (story.seen[t].level && story.seen[t].level == story.level_point) story.seen[t].level = now;
         story.level_point = now;
     }
-    // A starter can finish several movies while a follower is still loading the first one.
-    for (int k = 0; playing && mine >= 0 && !story.skip_over && k < MP_STORY_RING; k++) {
+    // A starter can finish several movies while a follower is still loading the first one. Not for a talk: X is a
+    // button of the shop a talk can open, and a member who leaves their shop with it held has skipped nothing.
+    for (int k = 0; playing && !talk && mine >= 0 && !story.skip_over && k < MP_STORY_RING; k++) {
         const MpStorySkip *skip = &v->skipped[k];
         if (skip->event != ev_id || skip->map != me->map || skip->started <= story.previous_exit ||
             mp_elapsed_ns(now_ns, skip->ns) >= 3 * EVENT_WAIT_NS) continue;
@@ -624,11 +770,17 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             story.seen[idx].event = 0;
             story.seen[idx].level = 0;
         }
+        // A member's talk moves and holds nobody: whoever wants it uses the Talk prompt of their own game. Only a
+        // scene of the story is joined, and only one this game still has ahead of it (quest_event_ahead).
+        int peer_talk = p->event_id ? story_talk(event, p->event_id) : 0;
         int starts = can_join && !*story.with && mate && !p->event_follower && p->event_id && p->event_id != story.last_id &&
-                     (idx < 0 || story.seen[idx].event != p->event_id);
+                     !peer_talk && (idx < 0 || story.seen[idx].event != p->event_id);
         if (starts && p->story != story.point) {
             rt_log("mp: %s plays the story event %s from point %u of the story; this game is at %u and does not",
                    name, event, p->story, story.point);
+        } else if (starts && !quest_event_ahead(g, event)) {
+            rt_log("mp: %s plays the story event %s, which a quest step starts; this game's quest does not lead to that step now "
+                   "(it finished the step before, or is not near it yet), so this player stays where they are", name, event);
         } else if (starts) {
             story.join_map = me->map;
             story.join_body = mp_body_of(g, my_slot);
@@ -639,6 +791,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             story.join_at = now_ns;
             story.join_active = story.join_restore = 1;
             story.join_asked = 0;
+            story.join_event = p->event_id;
             mp_entity_place(c, g, story.join_body, p->pos, p->yaw, 1, 1);
             story.replay_buttons = 0;
             story.with_joined = 0;
@@ -709,10 +862,10 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             else if (p->set != story.set) rt_log("mp: story event %u changed other flags here than for %s", story.set >> 16, name);
             story.followed[0] = 0;
         }
-        wait |= mate && field && story.last_id && p->event_id == story.last_id && p->story == story.last_point;
+        wait |= mate && field && !talk && story.last_id && p->event_id == story.last_id && p->story == story.last_point;
         if (idx >= 0) {
             snprintf(story.seen[idx].name, MP_NAME, "%s", name);
-            story.seen[idx].event = mate && (playing || can_join) ? p->event_id : 0;
+            story.seen[idx].event = mate && (playing || can_join) && peer_talk >= 0 ? p->event_id : 0;   // unnamed: look again
         }
     }
     // The starter skipped the scene and is out of it; this game still plays it (it started the scene later, or its
@@ -1164,7 +1317,7 @@ static void sync_scope_locked(void) {
 // the character is set up for a battle (main+0x1f77bc, which also sets bit 0 of the holder's byte at +0x14e5) and in
 // the holder's update (main+0x1ffba0). A build written into the record changes nothing on a palette that was built
 // before, and a character the game never set up for the battle has an empty one whatever its record holds.
-enum { PAL_SAID_EMPTY = 1, PAL_SAID_DIFFERS = 2, PAL_SAID_GAVE_UP = 4 };
+enum { PAL_SAID_EMPTY = 1, PAL_SAID_DIFFERS = 2, PAL_SAID_GAVE_UP = 4, PAL_SAID_LEFT = 8 };
 
 static int palette_read(uint64_t st, uint16_t live[MP_PALETTE_SLOTS], int *autos) {
     *autos = 0;
@@ -1183,6 +1336,16 @@ static int palette_arts(const uint16_t live[MP_PALETTE_SLOTS]) {
     int n = 0;
     for (int k = 0; k < MP_PALETTE_SLOTS; k++) n += live[k] != 0;
     return n;
+}
+
+// How many of the build's Arts the palette holds. The palette can hold more Arts than the build has: the game adds
+// some of its own (mp_palette_check), so palette_arts is not a count out of the build's.
+static int palette_has(const uint16_t live[MP_PALETTE_SLOTS], const uint16_t *arts, int n) {
+    int found = 0;
+    for (int k = 0; k < n; k++)
+        for (int s = 0; s < MP_PALETTE_SLOTS; s++)
+            if (live[s] == arts[k]) { found++; break; }
+    return found;
 }
 
 // The status holder of the character in `slot`, 0 while it is fused: the Ouroboros has a holder and Arts of its own.
@@ -1206,7 +1369,10 @@ static int same_arts(const uint8_t *a, const uint8_t *b) {
 
 // Once a second in a battle, from its second second on: the palette of every party character against the Arts of
 // its record (this player's own build for a character this player holds, the holder's for another member's). An
-// empty palette is built again, at most three times a battle; so is one that differs on a character that just came
+// empty palette is left to the game while the game has not set the character up for the battle and its weapon is
+// not out (mp_palette_empty): a second into a battle that an enemy began, nobody has drawn yet and every palette of
+// a fresh status holder is empty, and the game fills each when its character joins the fight. One that stays empty
+// after that is built again, at most three times a battle; so is one that differs on a character that just came
 // back to this player (`back`). Any other difference is only logged: the game leaves Arts off a palette for reasons
 // of its own. `arts`/`arts_n` are the records' Arts, read under build_lock by the caller.
 static void palettes_check(Cpu *c, uint64_t g, const MpView *v, int i, const MpPose *me, uint64_t now,
@@ -1215,6 +1381,7 @@ static void palettes_check(Cpu *c, uint64_t g, const MpView *v, int i, const MpP
         builds.battle_ns = 0;
         memset(builds.tries, 0, sizeof builds.tries);
         memset(builds.said, 0, sizeof builds.said);
+        memset(builds.empty_ns, 0, sizeof builds.empty_ns);
         return;
     }
     if (!builds.battle_ns) builds.battle_ns = now | 1;
@@ -1231,15 +1398,30 @@ static void palettes_check(Cpu *c, uint64_t g, const MpView *v, int i, const MpP
         if (!mine && !mp_name_eq(builds.owner_name[s], v->party.m[holder].name)) continue;
         int state = mp_palette_check(arts[s], arts_n[s], live);
         const char *who = mp_char_name(v->party.mode, s), *whose = mine ? "this player" : v->party.m[holder].name;
+        int seconds = (int)(mp_elapsed_ns(now, builds.battle_ns) / SEC_NS), had = palette_arts(live);
         if (state == MP_PALETTE_OK) {
             if (builds.back[s]) rt_log("mp: %s (chr %d) is this player's again: its palette has the %d arts of the own build", who, chr[s], arts_n[s]);
+            if (builds.said[s] & PAL_SAID_LEFT)
+                rt_log("mp: %s (chr %d): the game built the palette itself by %d s into this battle (%d arts of the build of %s)", who, chr[s], seconds, arts_n[s], whose);
+            builds.said[s] &= (uint8_t)~PAL_SAID_LEFT;
             builds.back[s] = 0;
+            builds.empty_ns[s] = 0;
             continue;
         }
         uint8_t set_up = 0;
         plat_mem_read(st + ST_INCAP_OFF, &set_up, 1);
-        int seconds = (int)(mp_elapsed_ns(now, builds.battle_ns) / SEC_NS), had = palette_arts(live);
-        int rebuild = state == MP_PALETTE_EMPTY || (mine && builds.back[s]);
+        int drawn = s == lead ? (me->flags & MP_POSE_DRAWN) != 0 : mp_mate_drawn(s);
+        int rebuild = mine && builds.back[s];
+        if (state == MP_PALETTE_EMPTY && !rebuild) {
+            int due = mp_palette_empty(set_up & 1, drawn, &builds.empty_ns[s], now);
+            if (due == MP_EMPTY_LEAVE && !(builds.said[s] & PAL_SAID_LEFT)) {
+                rt_log("mp: %s (chr %d) has an empty palette %d s into this battle, before the game set it up for the battle and with no weapon out: left to the game",
+                       who, chr[s], seconds);
+                builds.said[s] |= PAL_SAID_LEFT;
+            }
+            if (due != MP_EMPTY_BUILD) continue;
+            rebuild = 1;
+        }
         if (!rebuild) {
             if (!(builds.said[s] & PAL_SAID_DIFFERS))
                 rt_log("mp: %s (chr %d) has %d arts on its palette and %d in the build of %s: left as it is", who, chr[s], had, arts_n[s], whose);
@@ -1255,11 +1437,12 @@ static void palettes_check(Cpu *c, uint64_t g, const MpView *v, int i, const MpP
         if (!palette_rebuild(c, st)) continue;
         builds.tries[s]++;
         int now_autos = 0, read = palette_read(st, live, &now_autos);
-        rt_log("mp: %s (chr %d) had %s palette %d s into this battle (%d arts, %d auto-attack steps; set up for the battle by the game: %s%s): "
-               "rebuilt from the build of %s, now %d of %d arts and %d auto-attack steps (rebuild %d)",
+        builds.said[s] &= (uint8_t)~PAL_SAID_LEFT;
+        rt_log("mp: %s (chr %d) had %s palette %d s into this battle (%d arts, %d auto-attack steps; set up for the battle by the game: %s, weapon %s): "
+               "rebuilt from the build of %s, now %d of its %d arts among %d on the palette, and %d auto-attack steps (rebuild %d)",
                who, chr[s], state == MP_PALETTE_EMPTY ? "an empty" : "another build's", seconds, had, autos, set_up & 1 ? "yes" : "no",
-               s == lead ? (me->flags & MP_POSE_DRAWN ? ", weapon drawn" : ", weapon not drawn") : "", whose,
-               read ? palette_arts(live) : -1, arts_n[s], now_autos, builds.tries[s]);
+               drawn == 1 ? "out" : drawn ? "state unknown" : "not out", whose,
+               read ? palette_has(live, arts[s], arts_n[s]) : -1, arts_n[s], read ? palette_arts(live) : -1, now_autos, builds.tries[s]);
     }
 }
 
@@ -1275,7 +1458,15 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
         return;
     }
     uint64_t data = mp_game_system(g, SYS_DATA);
+    // The menus edit the records directly, also the record of a character another member holds, which carries that
+    // member's build here. Such an edit is not this player's to make: when the menu closes, every holder's build is
+    // taken from the client again and written over it (mp_client_build_rearm), so no game shows a member's character
+    // with gear its holder did not choose. This player's edits to their own characters go out as their build.
+    // mp_game_tick does not come here while a menu or a scene holds the game: a gap between two runs is one of those.
     if (!data || (me->flags & MP_POSE_PAUSED) || mp_in_chain()) return;
+    uint64_t ran = plat_now_ns();
+    if (i >= 0 && builds.ran_ns && mp_elapsed_ns(ran, builds.ran_ns) >= BUILD_HELD_NS) mp_client_build_rearm();
+    builds.ran_ns = ran;
     int in_battle = (me->flags & MP_POSE_BATTLE) != 0;
 
     int local_chr[MP_BUILDS];

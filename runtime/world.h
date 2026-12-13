@@ -12,7 +12,8 @@ int world_paused(const uint8_t *st);                   // world is loaded, but p
 int world_fr(const uint8_t *st);                       // 1 in Future Redeemed, 0 in Base game
 int world_shown(void);                                 // the field was drawn since the first load
 uint32_t world_event(void);                            // the story event playing, 0 none
-// One of the event system's players. kind is the event file's own (4: a movie). standby: loaded and waiting for its
+// One of the event system's players. kind is the event file's own (2: a movie "ev", 3: a field scene "fev" or "...f",
+// 4: a talk "tlk" or "...t"). standby: loaded and waiting for its
 // trigger. started: its loop has taken the camera and the characters. primary: the one event the system treats as playing.
 typedef struct {
     char name[64];

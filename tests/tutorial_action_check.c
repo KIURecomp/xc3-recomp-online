@@ -4,7 +4,7 @@
 #include "mp_sync.c"
 
 int mp_on = 1, mp_mode_fr;
-static uint8_t world[0x380], directory[0x500], map[0xc0], battle[0x100], manager[0x100], lesson[0xc0], actor[0x200];
+static uint8_t world[0x380], directory[0x500], map[0xc0], battle[0x100], manager[0x100], lesson[0x200], actor[0x200];
 static uint64_t battle_ptr = (uintptr_t)battle, vtable[4], report_vtable;
 static MpParty party;
 static Enemy foe = {.handle = 99, .type = 456, .home = {1, 2, 3}};
@@ -23,6 +23,11 @@ uint64_t world_rd64(uint64_t p) {
     return value;
 }
 const char *mp_client_name(void) { return "Noah"; }
+static uint64_t clock_ns = 1, held;
+static const char *logged;   // the last log line's format
+uint64_t plat_now_ns(void) { return clock_ns; }
+uint64_t input_held(void) { return held; }
+void rt_log(const char *format, ...) { logged = format; }
 void mp_client_status(MpStatus *s) { s->party = party; }
 uint64_t mp_game_system(uint64_t g, uint64_t slot) { assert(g == (uintptr_t)world && slot == SYS_TUTORIAL); return (uintptr_t)manager; }
 int mp_in_battle_now(uint64_t g) { return 1; }
@@ -63,6 +68,87 @@ uint64_t rt_call(Cpu *c, uint64_t fn, int count, ...) {
     va_end(args);
     deliveries++;
     return 0;
+}
+
+// The equip lesson in a party (run cont25: three members in lesson 17 step 38 for ten minutes). The accessory screen
+// refuses the accessory with reason 0 when the shown character already wears it in that slot, which is how a member's
+// game has the character of a holder who did the lesson before. The refusal counts as the lesson's fifth operation,
+// once, for a party member only. Any other menu step that takes presses and never moves ends the lesson.
+static void Check_Menu_Lessons(void) {
+    static uint8_t screen[0x3600];
+    uint32_t frame[4] = {0}, *reason = &frame[1], done = 4;
+    Cpu c = {0};
+    c.x[19] = (uintptr_t)screen;
+    c.x[29] = (uintptr_t)&frame[3];                      // the handler keeps the reason at x29-8
+    set_pointer(screen + 0x3490, world + 0x208);
+    memcpy(screen + 0x3428, (uint32_t[]){1}, 4);         // the screen shows Noah
+    set_pointer(manager + 0x38, lesson);
+    set_pointer(manager + 0xa8, lesson);                 // the lesson is the manager's menu lesson
+    manager[0x40] = 17; lesson[0x58] = 38; lesson[0x79] = 0;
+    memcpy(lesson + 0x194, &done, 4);
+    party.n = 2;
+    strcpy(party.m[0].name, "Ann");
+    strcpy(party.m[1].name, "Noah");                     // this game's player, the second member
+    party.owner[0] = 0;                                  // Ann holds Noah
+    Cpu before = c;
+#define DONE() (memcpy(&done, lesson + 0x194, 4), done)
+    *reason = 4;                                         // another refusal: the game shows its message, nothing counted
+    mp_lesson_equip_refused(&c);
+    assert(DONE() == 4);
+    *reason = 0;
+    party.n = 1;                                         // alone: the game is left as it is
+    mp_lesson_equip_refused(&c);
+    assert(DONE() == 4);
+    party.n = 2;
+    set_pointer(manager + 0xa8, NULL);                   // no menu lesson runs
+    mp_lesson_equip_refused(&c);
+    assert(DONE() == 4);
+    set_pointer(manager + 0xa8, lesson);
+    done = 3;                                            // the lesson is not at the equip yet
+    memcpy(lesson + 0x194, &done, 4);
+    mp_lesson_equip_refused(&c);
+    assert(DONE() == 3);
+    done = 4;
+    memcpy(lesson + 0x194, &done, 4);
+    logged = NULL;
+    mp_lesson_equip_refused(&c);
+    assert(DONE() == 5 && logged && !memcmp(&c, &before, sizeof c));
+    mp_lesson_equip_refused(&c);                         // a second press on the entry counts nothing more
+    assert(DONE() == 5 && !lesson[0x79]);
+
+    // The net: twelve presses of A over 30 seconds on a step that does not move.
+    uint64_t g = (uintptr_t)world, tick = 100000000;
+    lesson[0x58] = 24;
+    for (int run = 0; run < 4; run++) {
+        // 0: a party member who presses; 1: one who reads (no presses); 2: the step moves in between; 3: alone.
+        party.n = run == 3 ? 1 : 2;
+        lesson[0x79] = 0;
+        lesson[0x58]++;
+        held = 0;
+        menu_lesson_release(g, 1);
+        logged = NULL;
+        for (int k = 0; k < 400; k++, clock_ns += tick) {
+            held = run != 1 && k % 10 == 0 ? 1u << B_A : 0;
+            if (run == 2 && k == 200) lesson[0x58]++;
+            menu_lesson_release(g, 1);
+            if (run == 0 && k < 290) assert(!lesson[0x79]);   // not before 30 s, however many presses
+        }
+        assert(lesson[0x79] == (run == 0) && !logged == (run != 0));
+    }
+    // Out of the menu the count starts over, and a battle lesson is never ended here.
+    party.n = 2;
+    lesson[0x79] = 0;
+    for (int k = 0; k < 400; k++, clock_ns += tick) {
+        held = k % 2 ? 1u << B_A : 0;
+        menu_lesson_release(g, k % 100 != 0);            // the menu closes for a tick every 10 s
+    }
+    set_pointer(manager + 0xa8, NULL);
+    for (int k = 0; k < 400; k++, clock_ns += tick) {
+        held = k % 2 ? 1u << B_A : 0;
+        menu_lesson_release(g, 1);
+    }
+    assert(!lesson[0x79]);
+#undef DONE
 }
 
 int main(void) {
@@ -169,5 +255,6 @@ int main(void) {
     assert(accepted_art_step((uintptr_t)lesson, 0) == 0);
     set_pointer(using_art + 0x88, lesson + 0x98);
     assert(accepted_art_step((uintptr_t)lesson, 0) == 2);
+    Check_Menu_Lessons();
     puts("tutorial action hook checks passed");
 }

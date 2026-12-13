@@ -336,4 +336,5 @@ void mp_items_tick(Cpu *c, uint64_t g, uint32_t map);
 void mp_tutorials_tick(Cpu *c, uint64_t g, const MpPose *me, int staged);
 int mp_tutorial_handoff(uint32_t map);
 void mp_tutorial_action(Cpu *c);
+void mp_lesson_equip_refused(Cpu *c);        // the accessory screen refused an equip (patch site main+0x8631f8)
 void mp_story_cancel_join(void);

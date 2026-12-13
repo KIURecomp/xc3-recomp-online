@@ -21,6 +21,7 @@
 //   0xf28, 0xe28  mp_combat.c: the battle's defeat check and the story battle's retry point, in a party
 //   0xdc8, 0xdc0  mp_combat.c: a field's healing tick on a battle actor, decided on the caster's game, and the
 //                 battle tutorial's "inside the healing circle" bit
+//   0xdb8  mp_sync.c: the accessory screen refused an equip (the equip lesson in a party)
 //   0xf00..0xf50  host hook addresses: world_tick (+0xf00), orbs (+0xf10), modfiles (+0xf20),
 //                 save begin/end (+0xf30/+0xf38), push (+0xf48), hit (+0xf50)
 //   0xfe0, 0xff0  ov_zstd.c: host zstd hooks (HOST_USING_DDICT, HOST_MULTIFRAME)

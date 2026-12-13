@@ -275,6 +275,10 @@ site tick main 227630 97ff87f2 @call:dc8
 # The battle tutorial reads the controlled character's Healing Ring bit every tick. The hook also sets it while a
 # member's field heals the character (mp_combat.c, mp_game_field_bit).
 site tick main 19ee2c 9401128b @call:dc0
+# The accessory screen's list handler (main+0x8630cc) reads the reason at this site when the equip (main+0x5874dc)
+# refused the chosen accessory. Reason 0, "already in this slot of this character", does nothing and reports nothing
+# to a menu lesson; in a party the hook counts it as the equip lesson's operation (mp_sync.c, mp_lesson_equip_refused).
+site tick main 8631f8 b85f83a8 b85f83a8 @call:db8
 # The hit result already holds full damage. Limit only the HP subtraction on a follower until the owner confirms defeat.
 site tick main 1d69cc 2a1903e1 2a1903e1 @call:ed0
 

@@ -2170,6 +2170,20 @@ static void builds(void) {
     CHECK(mp_palette_check(arts, 0, live) == MP_PALETTE_OK);     // a record without Arts asks for none
     rec[8] = 64;                                                 // the last class entry stays inside the record
     CHECK(mp_build_arts(rec, arts) == 0);
+    // An empty palette a second into a battle an enemy began (Ann's game, all four characters): nobody has a weapon
+    // out and the game has set nobody up yet, so it is left to the game, for as long as that lasts.
+    uint64_t empty = 0, grace = MP_PALETTE_GRACE_MS * ms;
+    CHECK(mp_palette_empty(0, 0, &empty, t) == MP_EMPTY_LEAVE && mp_palette_empty(0, -1, &empty, t + 60000 * ms) == MP_EMPTY_LEAVE && !empty);
+    // The game set the character up and the palette is still empty at the next look: built from the record.
+    CHECK(mp_palette_empty(1, 0, &empty, t) == MP_EMPTY_WATCH && mp_palette_empty(1, 0, &empty, t + grace - ms) == MP_EMPTY_WATCH);
+    CHECK(mp_palette_empty(1, 0, &empty, t + grace + ms) == MP_EMPTY_BUILD);
+    // Cal's Lanz in Dee's game: the member's pose has the weapon out, the game never set the character up.
+    empty = 0;
+    CHECK(mp_palette_empty(0, 1, &empty, t) == MP_EMPTY_WATCH && mp_palette_empty(0, 1, &empty, t + 1000 * ms) == MP_EMPTY_BUILD);
+    // The weapon goes away again before the second look: the wait starts over.
+    empty = 0;
+    CHECK(mp_palette_empty(0, 1, &empty, t) == MP_EMPTY_WATCH && mp_palette_empty(0, 0, &empty, t + 1000 * ms) == MP_EMPTY_LEAVE);
+    CHECK(mp_palette_empty(0, 1, &empty, t + 2000 * ms) == MP_EMPTY_WATCH);
 }
 
 int main(void) {

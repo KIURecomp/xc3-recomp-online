@@ -7,7 +7,11 @@ static uint64_t clock_ns = 1, held, guest_held;
 static uint32_t event_id, point = 1001, theater_type = 97;
 static uint8_t theater_registered, theater_playing;
 static float local_x;
-static uint8_t page[0x1000], game_data[FLAGS_END];
+// game_data reaches the game's table pointers (SYS_DATA + 0x23a000 + 0x1480, one per table id).
+static uint8_t page[0x1000], game_data[0x23a000 + 0x1480 + 8 * 0x100];
+static const char *local_event;   // the name the game gives the event it plays; NULL: none, the pose says "#id"
+static uint64_t event_system[(0xb48 + 0x68) / 8], event_queue[1] = {1};
+static uint8_t *quest_manager;    // a quest manager for Check_Quest_Steps, NULL for a game without one
 static const char *logged;   // the last log line's format
 static uint32_t local_set;
 static MpView view;
@@ -26,10 +30,15 @@ uint32_t world_event(void) { return event_id; }
 uint64_t world_rd64(uint64_t at) {
     if (at == MOD_MAIN_BASE + 0x1b64a90) return (uintptr_t)&theater_registered;
     if (at == MOD_MAIN_BASE + 0x1b64a98) return (uintptr_t)&theater_type;
-    assert(0);
-    return 0;
+    assert(local_event || quest_manager);   // only these tests give the game memory to read
+    uint64_t value;
+    memcpy(&value, (const void *)(uintptr_t)at, sizeof value);
+    return value;
 }
-uint64_t mp_game_system(uint64_t g, uint64_t slot) { return slot == SYS_DATA ? (uintptr_t)game_data : slot == 0x1b517e8; }
+uint64_t mp_game_system(uint64_t g, uint64_t slot) {
+    if (slot == SYS_QUEST) return (uintptr_t)quest_manager;
+    return slot == SYS_DATA ? (uintptr_t)game_data : slot == 0x1b517e8;
+}
 uint32_t mp_body_of(uint64_t g, int slot) { return 1; }
 static int spectating;
 int mp_game_spectating(void) { return spectating; }
@@ -44,8 +53,12 @@ int plat_mem_read(uint64_t at, void *dst, size_t size) {
 uint64_t rt_call(Cpu *c, uint64_t function, int count, ...) {
     if (function == MOD_MAIN_BASE + FN_STORY) return point;
     if (function == MOD_MAIN_BASE + 0xd22464) return theater_playing;
+    if (function == MOD_MAIN_BASE + FN_EVENT_NAME) return (uintptr_t)local_event;
     assert(function == MOD_MAIN_BASE + FN_EVENTS);
-    return 0;
+    if (!local_event) return 0;
+    event_system[(0xb48 + 0x58) / 8] = (uintptr_t)&event_queue[0];   // one queued event, the one that plays
+    event_system[(0xb48 + 0x60) / 8] = (uintptr_t)&event_queue[1];
+    return (uintptr_t)event_system;
 }
 
 static void Tick(uint32_t id, unsigned flags) {
@@ -297,6 +310,179 @@ static void Check_Skip_Ends(int recorded) {
     Tick(0, 0);
 }
 
+// A talk (run cont24: sq000102t, the shopkeeper's, with the shop inside it) is each player's own. A member's talk
+// moves nobody to it; this game's own talk takes no member's presses, held buttons or skip, also when the member
+// began the same talk first, and when it is over this game does not wait for a member who is still in theirs.
+static void Check_Talks(void) {
+    memset(&story, 0, sizeof story);
+    memset(view.skipped, 0, sizeof view.skipped);
+    MpPose *peer = &view.peers[0].pose, before = *peer;
+    uint16_t skip = 1u << B_X, accept = 1u << B_A;
+    static const struct { uint32_t id; const char *name; } talks[] = {{16015, "sq000102t"}, {20019, "tlk111001"}, {21240, "ask000004"}};
+    held = 0, local_x = 0;
+    Tick(0, 0);
+    for (int k = 0; k < 3; k++) {
+        peer->story = point;
+        peer->pos[0] = 4.0f;
+        peer->event_id = talks[k].id;
+        strcpy(peer->event, talks[k].name);
+        peer->event_held = peer->press_ring[0] = skip;
+        peer->presses = 1;
+        int placed = placements;
+        logged = NULL;
+        for (int tick = 0; tick < 3; tick++, clock_ns += 300000000) {
+            Tick(0, 0);
+            assert(placements == placed && !taken && !story.with[0] && !story.join_active && !logged);
+        }
+        // The local player uses the Talk prompt too: the member, first in the party and first in the talk, is not
+        // followed, and the local player's A reaches the game where the member holds X.
+        local_event = talks[k].name;
+        held = accept;
+        for (int tick = 0; tick < 3; tick++) {
+            Tick(talks[k].id, 0);
+            assert(!taken && guest_held == accept && !story.with[0]);
+        }
+        // The member leaves their talk with X held: the record of it skips nothing here.
+        peer->event_id = 0;
+        peer->event[0] = 0;
+        view.skipped[0] = (MpStorySkip){.name = "Starter", .event = talks[k].id, .map = 1, .started = clock_ns - 1, .ns = clock_ns};
+        Tick(talks[k].id, 0);
+        assert(!taken && guest_held == accept && !story.with[0] && !story.skipping);
+        memset(view.skipped, 0, sizeof view.skipped);
+        // The member is in the talk again when this game's ends: no wait.
+        peer->event_id = talks[k].id;
+        strcpy(peer->event, talks[k].name);
+        local_event = NULL;
+        held = 0;
+        Tick(0, 0);
+        assert(!taken && !mp_game_story_wait() && placements == placed);
+        peer->event_id = 0;
+        peer->event[0] = 0;
+        Tick(0, 0);
+    }
+    // A talk the pose has no name for yet (the quest list holds talks and scenes) is not joined until it has one.
+    peer->event_id = 16019;
+    strcpy(peer->event, "#16019");
+    int placed = placements;
+    Tick(0, 0);
+    assert(placements == placed && !story.with[0]);
+    strcpy(peer->event, "sq000106f");
+    Tick(0, 0);
+    assert(placements == placed + 1 && mp_name_eq(story.with, "Starter"));
+    // Brought to the member for that scene, the local player starts a talk instead, or another event: the follow is
+    // over at once, and this game does not report itself as taking the member's input.
+    for (int other = 0; other < 2; other++) {
+        local_event = other ? NULL : "sq000105t";
+        Tick(other ? 10410 : 16018, 0);
+        assert(!taken && !story.with[0]);
+        local_event = NULL;
+        Tick(0, 0);
+        peer->event_id = 16021 + other;   // the next scene of the member
+        Tick(0, 0);
+        assert(mp_name_eq(story.with, "Starter"));
+    }
+    mp_story_cancel_join();
+    // After a scene shared with the member, who is still in it, the local player talks to someone.
+    peer->event_id = 10420;
+    strcpy(peer->event, "ev01042000");
+    Tick(10420, 0);
+    assert(taken && mp_name_eq(story.with, "Starter"));
+    local_event = "tlk111001";
+    Tick(20019, 0);
+    assert(!taken && !story.with[0]);
+    local_event = NULL;
+    *peer = before;
+    Tick(0, 0);
+}
+
+// A scene a quest step starts (QST_Purpose CallEventA) is joined only by a game whose main-story quest leads to that
+// step. A game that finished the step in an earlier session is at the same story point and stays where it is (run
+// cont24: the leader was moved 150 m to members who were steps behind). A scene no quest starts is joined as before.
+static void Check_Quest_Steps(void) {
+    // Tables as quest_row reads them: +0xc rows, +0x10 first id, +0x20 row data, +0x24 row size, +0x28 strings.
+    static uint32_t quests[0x40], purposes[0x80];
+    static uint64_t quests_object[4], purposes_object[4], node[8];
+    static uint8_t manager[0x500];
+    quests[3] = 1, quests[4] = 7, quests[8] = 0x40, quests[9] = 0x10;       // quest 7, QuestCategory 0: main story
+    purposes[3] = 3, purposes[4] = 100, purposes[8] = 0x40, purposes[9] = 0x10, purposes[10] = 0x80;
+    uint8_t *rows = (uint8_t *)purposes + 0x40;
+    char *names = (char *)purposes + 0x80;
+    strcpy(names + 1, "sq000106f");
+    strcpy(names + 0x10, "fev/fev01120010");
+    memcpy(rows + 8, (uint16_t[]){101}, 2);                                 // purpose 100: no event, then 101
+    memcpy(rows + 0x10 + 8, (uint16_t[]){102}, 2);                          // purpose 101 starts sq000106f, then 102
+    memcpy(rows + 0x10 + 0xa, (uint32_t[]){1}, 4);
+    memcpy(rows + 0x20 + 0xa, (uint32_t[]){0x10}, 4);                       // purpose 102 starts fev01120010
+    quests_object[3] = (uintptr_t)quests, purposes_object[3] = (uintptr_t)purposes;
+    memcpy(game_data + 0x23a000 + 0x1480 + 8 * TAB_QST_LIST, (uint64_t[]){(uintptr_t)quests_object}, 8);
+    memcpy(game_data + 0x23a000 + 0x1480 + 8 * TAB_QST_PURPOSE, (uint64_t[]){(uintptr_t)purposes_object}, 8);
+    uint32_t *entry = (uint32_t *)&node[3];                                 // the manager's one active quest
+    node[2] = entry[0] = 7;
+    memcpy(manager + 0x70, (uint64_t[]){(uintptr_t)node}, 8);
+    memcpy(manager + 0x2d0, (uint64_t[]){1}, 8);                            // busy: no step is finished in this check
+    quest_manager = manager;
+
+    MpPose *peer = &view.peers[0].pose, before = *peer;
+    static const struct { uint32_t purpose, id; const char *event; int joins; } cases[] = {
+        {100, 16019, "sq000106f", 1},       // one purpose without an event away
+        {101, 16019, "sq000106f", 1},       // the purpose this game is on
+        {102, 16019, "sq000106f", 0},       // this game is past it
+        {100, 15020, "fev01120010", 0},     // another scene comes first
+        {102, 15020, "fev01120010", 1},     // the name with its folder in the table
+        {102, 10400, "ev01990100", 1},      // no quest starts it
+    };
+    for (unsigned k = 0; k < sizeof cases / sizeof *cases; k++) {
+        memset(&story, 0, sizeof story);
+        held = 0, local_x = 0;
+        entry[2] = cases[k].purpose;
+        peer->event_id = 0;
+        peer->event[0] = 0;
+        Tick(0, 0);
+        peer->story = point;
+        peer->pos[0] = 4.0f;
+        peer->event_id = cases[k].id;
+        strcpy(peer->event, cases[k].event);
+        int placed = placements;
+        logged = NULL;
+        Tick(0, 0);
+        assert(placements == placed + cases[k].joins && !taken && !!story.with[0] == cases[k].joins && logged);
+        logged = NULL;
+        Tick(0, 0);   // said once, and not tried again while the member plays it
+        assert(placements == placed + cases[k].joins && !logged);
+        mp_story_cancel_join();
+    }
+    quest_manager = NULL;
+    memset(&story, 0, sizeof story);
+    *peer = before;
+    Tick(0, 0);
+}
+
+// The party's story goes on while this player sits in a menu (run cont25: three members in a menu lesson while the
+// leader went from point 1026 to 1027). Nothing is tried while the menu is open; the catch-up starts with the first
+// tick in the field, also when the member who went on has left for another map.
+static void Check_Catch_Up_After_Menu(void) {
+    memset(&story, 0, sizeof story);
+    MpPose *peer = &view.peers[0].pose, before = *peer;
+    held = 0, local_x = 0;
+    peer->event_id = 0;
+    peer->event[0] = 0;
+    peer->story = point;
+    clock_ns += 2 * CATCH_UP_NS;
+    Tick(0, 0);                              // level with the member
+    assert(!story.catch_at);
+    peer->story = point + 1;
+    peer->map = 2;
+    for (int k = 0; k < 50; k++, clock_ns += 100000000) {
+        Tick(0, MP_POSE_PAUSED);
+        assert(!story.catch_at && !taken);
+    }
+    Tick(0, 0);
+    assert(story.catch_at);
+    *peer = before;
+    memset(&story, 0, sizeof story);
+    Tick(0, 0);
+}
+
 static void Check_Story_Hero(void) {
     static uint64_t data[(PC_PARTY_CNT + 8) / 8];
     build_data = (uintptr_t)data;
@@ -325,6 +511,9 @@ int main(void) {
     Check_Late_Skips();
     Check_Skip_Ends(0);
     Check_Skip_Ends(1);
+    Check_Talks();
+    Check_Quest_Steps();
+    Check_Catch_Up_After_Menu();
     Check_Story_Hero();
     puts("story sync checks passed");
     return 0;

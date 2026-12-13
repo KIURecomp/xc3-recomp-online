@@ -356,6 +356,15 @@ int mp_build_arts(const uint8_t *rec, uint16_t arts[MP_BUILD_ARTS]);
 // A live palette (the art id of each of its MP_PALETTE_SLOTS slots) against the Arts of the build it was made from.
 enum { MP_PALETTE_OK, MP_PALETTE_EMPTY, MP_PALETTE_DIFFERS };
 int mp_palette_check(const uint16_t *arts, int n, const uint16_t live[MP_PALETTE_SLOTS]);
+// What to do about an empty palette in a battle. The game fills the palette itself when it sets the character up for
+// the battle, which is when the character joins the fight and not when the battle begins: until then (`set_up` 0 and
+// `drawn` not 1: no weapon out) an empty palette is the normal state and is left alone. One that is still empty
+// MP_PALETTE_GRACE_MS after the game set the character up, or after the weapon came out without a set-up (a
+// character another member's pose moves), is a gap the game will not close: built from the record by the caller.
+// `since_ns` is the slot's own memory between calls, 0 at the start of a battle.
+enum { MP_EMPTY_LEAVE, MP_EMPTY_WATCH, MP_EMPTY_BUILD };
+#define MP_PALETTE_GRACE_MS 500
+int mp_palette_empty(int set_up, int drawn, uint64_t *since_ns, uint64_t now_ns);
 
 static inline int mp_pose_form(int slot, const MpPose *pose) {
     if ((unsigned)slot >= 6) return 0;

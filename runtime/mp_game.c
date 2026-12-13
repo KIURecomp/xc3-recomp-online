@@ -167,6 +167,7 @@ void mp_game_init(void) {
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xe28, mp_game_retry_point);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xdc8, mp_game_field_hit);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xdc0, mp_game_field_bit);
+    rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xdb8, mp_lesson_equip_refused);
     int32_t aoc[32];
     int n = fs_aoc_list(aoc, 0, 32);
     uint32_t mask = 0;

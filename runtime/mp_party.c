@@ -385,3 +385,12 @@ int mp_palette_check(const uint16_t *arts, int n, const uint16_t live[MP_PALETTE
     }
     return n && !set ? MP_PALETTE_EMPTY : missing ? MP_PALETTE_DIFFERS : MP_PALETTE_OK;
 }
+
+int mp_palette_empty(int set_up, int drawn, uint64_t *since_ns, uint64_t now_ns) {
+    if (!set_up && drawn != 1) {
+        *since_ns = 0;
+        return MP_EMPTY_LEAVE;
+    }
+    if (!*since_ns) *since_ns = now_ns | 1;
+    return now_ns > *since_ns && now_ns - *since_ns >= MP_PALETTE_GRACE_MS * 1000000ull ? MP_EMPTY_BUILD : MP_EMPTY_WATCH;
+}
