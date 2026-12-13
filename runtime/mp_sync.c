@@ -16,12 +16,17 @@
 #define JOIN_TIMEOUT_NS 5000000000ull   // max wait for a peer's event to start in our story before reverting
 #define CATCH_UP_NS 3000000000ull       // between attempts to catch up with a party member who went on
 #define JOIN_ASK_NS 500000000ull        // after this long the follower's quest step is finished for it
+#define SKIP_PULSE_NS 2000000000ull     // one press of the skip button for a starter who left the scene: a release...
+#define SKIP_GAP_NS 250000000ull        // ...this long, then the button held for the rest
+#define SKIP_FOLLOW_NS 20000000000ull   // a scene still playing after this many presses is the local player's again
 
 typedef struct {
     uint8_t ask[0x400];
     uint8_t before[FLAGS_END - FLAGS_1BIT];   // the game's flags when this run of story events began
     uint8_t played, presses, done, with_joined, join_active, join_restore, skipping;
     uint8_t join_asked;            // this join already finished the follower's quest step
+    uint8_t skip_over;             // the skip presses for this event are used up: its controls stay the local player's
+    uint64_t skip_at;              // since when this game presses the skip button for a starter who left the event
     struct { char name[MP_NAME]; uint32_t event; uint16_t level; } seen[MP_SEEN];   // level: the story point this game last shared with them
     uint16_t level_point;          // this game's story point when the levels were last carried
     uint64_t catch_at;             // the last attempt to catch up with a member who went on
@@ -553,7 +558,8 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         story.last_point = story.point;
         story.last_id = ev_id;
         story.presses = story.done = 0;
-        story.replay_buttons = story.skipping = 0;
+        story.replay_buttons = story.skipping = story.skip_over = 0;
+        story.skip_at = 0;
         memset(story.ring, 0, sizeof story.ring);
     }
     if (playing && me->event[0]) {
@@ -561,7 +567,10 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         story.wait_at = 0;
         story.join_active = 0;
     }
-    if (!playing) story.replay_buttons = story.skipping = 0;
+    if (!playing) {
+        story.replay_buttons = story.skipping = story.skip_over = 0;
+        story.skip_at = 0;
+    }
 
     // Simultaneous local triggers elect the earliest party member still driving their own scene. A member who starts
     // the scene later plays it alone: their presses are for lines this game is past.
@@ -573,14 +582,14 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         }
     }
 
-    int wait = 0, with_here = 0, my_slot = mp_slot_of(me->chr);
+    int wait = 0, with_here = 0, ending = 0, my_slot = mp_slot_of(me->chr);
     if (now != story.level_point) {
         for (int t = 0; t < MP_SEEN; t++)
             if (story.seen[t].level && story.seen[t].level == story.level_point) story.seen[t].level = now;
         story.level_point = now;
     }
     // A starter can finish several movies while a follower is still loading the first one.
-    for (int k = 0; playing && mine >= 0 && k < MP_STORY_RING; k++) {
+    for (int k = 0; playing && mine >= 0 && !story.skip_over && k < MP_STORY_RING; k++) {
         const MpStorySkip *skip = &v->skipped[k];
         if (skip->event != ev_id || skip->map != me->map || skip->started <= story.previous_exit ||
             mp_elapsed_ns(now_ns, skip->ns) >= 3 * EVENT_WAIT_NS) continue;
@@ -589,10 +598,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         const MpPose *peer = mp_find_party_peer(v, me->map, me->pos, starter);
         if (peer && peer->event_id == ev_id) continue;
         snprintf(story.with, sizeof story.with, "%s", skip->name);
-        with_here = story.with_joined = story.skipping = 1;
-        edge = 0;
-        *take_on = 1;
-        *take_buttons = btn = 1u << B_X;
+        with_here = story.with_joined = story.skipping = ending = 1;
         break;
     }
     // A member with no playable character (the holder of the Hero slot alone) watches someone else's: it joins too.
@@ -679,9 +685,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                 btn = (uint16_t)*take_buttons;
             } else if (playing && story.skipping) {
                 // The starter can finish the hold before this client's next movie frame.
-                edge = 0;
-                *take_on = 1;
-                *take_buttons = btn = 1u << B_X;
+                ending = 1;
             } else if (!playing && story.join_active && *event && can_join && mp_body_of(g, my_slot) == story.join_body) {
                 // Keep the native Talk prompt available. A blind interact can open an unrelated camp or container.
                 if (held || (story.join_at != now_ns && mp_dist2(me->pos, story.join_pos) > 0.25f)) story.join_restore = 0;
@@ -711,6 +715,29 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             story.seen[idx].event = mate && (playing || can_join) ? p->event_id : 0;
         }
     }
+    // The starter skipped the scene and is out of it; this game still plays it (it started the scene later, or its
+    // skip had not finished). A button held without a break from the scene's first frames does not skip it: a movie
+    // ran its full two minutes under such a hold, where a player's press and hold ends it in three seconds.
+    // So the skip button is pressed again and again, a short release and then a hold, as a player would. A scene that
+    // is still playing after SKIP_FOLLOW_NS of that does not end this way: its controls go back to the local player,
+    // who can skip it or answer what it waits for, and this event is not taken again.
+    if (ending) {
+        if (!story.skip_at) {
+            story.skip_at = now_ns;
+            rt_log("mp: %s skipped the story event %u and is out of it; this game still plays it and presses the skip too", story.with, ev_id);
+        }
+        uint64_t pressed = mp_elapsed_ns(now_ns, story.skip_at);
+        if (pressed < SKIP_FOLLOW_NS) {
+            edge = 0;
+            *take_on = 1;
+            *take_buttons = btn = pressed % SKIP_PULSE_NS < SKIP_GAP_NS ? 0 : 1u << B_X;
+        } else {
+            rt_log("mp: the story event %u still plays %u s after the skip of %s was pressed here; its controls are this player's again",
+                   ev_id, (unsigned)(SKIP_FOLLOW_NS / SEC_NS), story.with);
+            story.skip_over = 1;
+            with_here = 0;
+        }
+    } else story.skip_at = 0;
     if (*story.with && !with_here) {
         if (story.join_active && story.join_restore && field && !held && me->map == story.join_map && mp_dist2(me->pos, story.join_pos) <= 0.25f &&
             my_slot >= 0 && mp_body_of(g, my_slot) == story.join_body)

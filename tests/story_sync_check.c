@@ -61,6 +61,15 @@ static void Tick(uint32_t id, unsigned flags) {
     else assert(local.event_id == id && (!id || local.event_held == guest_held));
 }
 
+// The scene's starter skipped it and is out of it: this game presses the skip itself, first a release, then a hold.
+static void Skip_Tick(uint32_t id) {
+    Tick(id, 0);
+    assert(taken && !guest_held);
+    clock_ns += SKIP_GAP_NS;
+    Tick(id, 0);
+    assert(taken && guest_held == (1u << B_X));
+}
+
 static void Check_Scenes(void) {
     uint16_t skip = 1u << B_X, accept = 1u << B_A;
     view.party.n = 2;
@@ -91,8 +100,7 @@ static void Check_Scenes(void) {
     peer->press_ring[0] = accept;
     peer->event_held = 0;
     peer->presses = 1;
-    Tick(10005, 0);
-    assert(taken && guest_held == skip);
+    Skip_Tick(10005);
     Tick(10010, 0);
     assert(taken && guest_held == accept);
     Tick(10010, 0);
@@ -207,10 +215,8 @@ static void Check_Late_Skips(void) {
     clock_ns += 4;
     view.skipped[0] = (MpStorySkip){.name = "Starter", .event = 12, .map = 1, .started = clock_ns - 1, .ns = clock_ns};
     view.skipped[1] = (MpStorySkip){.name = "Starter", .event = 11, .map = 1, .started = clock_ns - 3, .ns = clock_ns - 2};
-    Tick(11, 0);
-    assert(taken && guest_held == (1u << B_X));
-    Tick(12, 0);
-    assert(taken && guest_held == (1u << B_X));
+    Skip_Tick(11);
+    Skip_Tick(12);
     Tick(13, 0);
     assert(!taken);
     Tick(11, 0);   // a later viewing of the same scene belongs to the local player
@@ -218,8 +224,7 @@ static void Check_Late_Skips(void) {
     strcpy(view.party.m[0].name, "Local");
     strcpy(view.party.m[1].name, "Starter");
     view.skipped[0] = (MpStorySkip){.name = "Starter", .event = 14, .map = 1, .started = clock_ns - 1, .ns = clock_ns};
-    Tick(14, 0);   // the guest finished before the host entered
-    assert(taken && guest_held == (1u << B_X));
+    Skip_Tick(14);   // the guest finished before the host entered
     Tick(0, 0);
     Tick(15, 0);
     clock_ns++;
@@ -231,6 +236,65 @@ static void Check_Late_Skips(void) {
     Tick(15, 0);
     assert(!taken);
     peer->map = 1;
+}
+
+// The starter skips a scene and is out of it while this game still plays it, as when this game started the scene two
+// seconds later. The skip reaches this game as separate presses, never as one unbroken hold (which the game does not
+// take for a press: the scene played to its end under it). A scene that outlasts the presses is handed back to the
+// local player, also while the starter stays near and while the record of their skip is fresh, and is not taken again.
+static void Check_Skip_Ends(int recorded) {
+    memset(&story, 0, sizeof story);
+    memset(view.skipped, 0, sizeof view.skipped);
+    MpPose *peer = &view.peers[0].pose, before = *peer;
+    uint16_t skip = 1u << B_X;
+    strcpy(view.party.m[0].name, "Starter");
+    strcpy(view.party.m[1].name, "Local");
+    held = 0;
+    Tick(0, 0);
+    if (!recorded) {
+        peer->event_id = 15005;
+        strcpy(peer->event, "fev01110010");
+        peer->event_held = peer->press_ring[0] = skip;
+        peer->presses = 1;
+        Tick(15005, 0);
+        Tick(15005, 0);
+        assert(taken && guest_held == skip && story.skipping);
+    }
+    // The starter is through: two story points on, in the field, 30 m away.
+    peer->event_id = 0;
+    peer->event[0] = 0;
+    peer->event_held = peer->presses = 0;
+    peer->story = point + 2;
+    peer->pos[0] = 30.0f;
+    if (recorded) view.skipped[0] = (MpStorySkip){.name = "Starter", .event = 15005, .map = 1, .started = clock_ns, .ns = clock_ns + 1};
+    clock_ns += 2;
+    int presses = 0, releases = 0, was = 1;
+    uint64_t began = clock_ns, down = 0, longest = 0;
+    for (; clock_ns - began < SKIP_FOLLOW_NS - SKIP_GAP_NS; clock_ns += 50000000) {
+        held = 1u << B_A;   // the local player's own button does not reach the game meanwhile
+        Tick(15005, 0);
+        assert(taken && !(guest_held & ~(uint64_t)skip) && story.with[0]);
+        int now = guest_held != 0;
+        presses += now && !was;
+        releases += !now && was;
+        if (now && !was) down = clock_ns;
+        if (now && clock_ns - down > longest) longest = clock_ns - down;
+        was = now;
+    }
+    assert(presses >= 5 && releases >= presses && longest < SKIP_PULSE_NS);
+    clock_ns += 2 * SKIP_GAP_NS;
+    logged = NULL;
+    for (int k = 0; k < 100; k++, clock_ns += 50000000) {
+        Tick(15005, 0);
+        assert(!taken && guest_held == (1u << B_A) && !story.with[0] && !story.skipping);
+        if (!k) assert(logged);
+    }
+    Tick(0, 0);
+    held = 0;
+    assert(!story.skip_over && !story.skip_at);
+    *peer = before;
+    memset(view.skipped, 0, sizeof view.skipped);
+    Tick(0, 0);
 }
 
 static void Check_Story_Hero(void) {
@@ -259,6 +323,8 @@ int main(void) {
     Check_Field_Join();
     Check_Spectator_Join();
     Check_Late_Skips();
+    Check_Skip_Ends(0);
+    Check_Skip_Ends(1);
     Check_Story_Hero();
     puts("story sync checks passed");
     return 0;

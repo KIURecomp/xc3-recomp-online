@@ -86,7 +86,11 @@ unlocks follow your save.
   is in the party, so a member who reaches that lesson step later, alone with its own copy of the enemy, has it
   completed too. A player who joins the party after the holder's lesson has none of them.
 - Nearby players at the same story point can join a scene. For an NPC conversation, use the local Talk prompt.
-  The starter's dialogue choices and skip input are shared. A member who is spectating joins too. A game whose own
+  The starter's dialogue choices and skip input are shared. When the starter skips and is out of the scene while
+  a member's game still plays it (that game started it later), the member's game presses the skip button itself,
+  as repeated presses: the game does not take a button held since the scene's first frames for a press. If the
+  scene still plays after 20 seconds of that, its controls return to the member, who skips or answers it
+  themselves. A member who is spectating joins too. A game whose own
   story does not start the scene within half a second has its main-story step finished by the game's quest code,
   which then starts the scene: a scene that follows a finished quest step starts only where that step was
   finished. A member the party went on without (a skipped scene is over in a second) catches up the same way,
