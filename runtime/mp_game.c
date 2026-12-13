@@ -2364,16 +2364,36 @@ void mp_game_tick(Cpu *c, uint64_t self) {
         int count = world_event_players(self, players, WORLD_EVENT_PLAYERS), playing = 0;
         // Name each event player when it appears and when it leaves standby or starts: the staged line below says
         // only that one counts. A player on standby is an event loaded ahead of its trigger.
+        // A player that stays loading or about to start for STALL_S is reported once with every guest fiber's call
+        // chain (kern_fiber_dump): in runs cont49 and cont52 ev02165100 (story 1097) sat so for 226 to 232 s after it
+        // had played on the leader's game and on the game that followed it, while the same event ended at once on two
+        // other members' games; both times the leader had watched ev02160100, whose end starts it, to the end.
         static char told_players[WORLD_EVENT_PLAYERS][80];
+        static uint64_t told_at[WORLD_EVENT_PLAYERS];
+        static uint8_t stall_told[WORLD_EVENT_PLAYERS];
+        enum { STALL_S = 20 };
+        uint64_t now_ns = plat_now_ns();
         for (int index = 0; index < WORLD_EVENT_PLAYERS; index++) {
             char line[80] = "";
             const WorldEventPlayer *p = &players[index];
+            int loading = 0;
             if (index < count) {
                 playing |= !p->standby;
+                loading = !p->standby && !p->started;
                 snprintf(line, sizeof line, "%.40s (kind %u%s): %s", p->name[0] ? p->name : "unnamed", p->kind, p->primary ? ", primary" : "",
                          p->standby ? "on standby, the field stays free" : p->started ? "started" : "loading or about to start");
             }
-            if (!strcmp(line, told_players[index])) continue;
+            if (!strcmp(line, told_players[index])) {
+                if (loading && !stall_told[index] && mp_elapsed_ns(now_ns, told_at[index]) >= STALL_S * 1000000000ull) {
+                    stall_told[index] = 1;
+                    rt_log("mp: event player %d: %s for %d s; the guest fibers and threads follow", index, line, STALL_S);
+                    kern_fiber_dump();
+                    kern_hang_dump();
+                }
+                continue;
+            }
+            told_at[index] = now_ns;
+            stall_told[index] = 0;
             if (line[0]) rt_log("mp: event player %d: %s", index, line);
             else rt_log("mp: event player %d is gone", index);
             memcpy(told_players[index], line, sizeof line);

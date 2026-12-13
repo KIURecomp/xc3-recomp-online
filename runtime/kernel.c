@@ -2196,6 +2196,34 @@ static Fiber *fiber_find(uint64_t addr) {
 
 static void fiber_switch_to(RtThread *t, const Cpu *from, Fiber *to);
 
+// Every started guest fiber's call chain, read without stopping anything: a suspended fiber's Cpu holds the registers
+// it switched away with, so its frame chain shows what it waits for (an event player runs on a fiber, main+0x33533c,
+// and a stalled event shows no thread waiting). A running fiber's registers only say where it last dispatched.
+void kern_fiber_dump(void) {
+    char d[128];
+    int n = 0;
+    plat_mutex_lock_shared(&g_fiber_lock);
+    for (int i = 0; i < FIBER_MAX && n < 64; i++) {
+        const Fiber *f = g_fibers[i];
+        if (!f || f->state != F_STARTED || !f->cpu) continue;
+        const Cpu *c = f->cpu;
+        n++;
+        rt_log("fiber %#llx %s, entry %s", (unsigned long long)f->addr, f->running ? "running" : "suspended",
+               ldr_describe(f->func, d, sizeof d));
+        rt_log("fiber   pc %s", ldr_describe(c->pc, d, sizeof d));
+        rt_log("fiber   lr %s", ldr_describe(c->x[30], d, sizeof d));
+        uint64_t fp = c->x[29];
+        for (int k = 0; k < 16 && fp && !(fp & 7) && dump_readable(fp); k++) {
+            uint64_t next = LD64(fp), lr = LD64(fp + 8);
+            rt_log("fiber   frame %2d %s", k, ldr_describe(lr, d, sizeof d));
+            if (next <= fp || next - fp > (64u << 20)) break;
+            fp = next;
+        }
+    }
+    plat_mutex_unlock_shared(&g_fiber_lock);
+    rt_log("fiber dump: %d started fibers", n);
+}
+
 // After a host fiber switch: release the context left behind, and finish an ExitThread issued on a fiber.
 static void fiber_resumed(void) {
     RtThread *t = tcur;

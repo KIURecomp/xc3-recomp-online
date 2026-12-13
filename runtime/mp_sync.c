@@ -1395,8 +1395,11 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                 with_here = 0;
             }
         }
-        // The scenes this game followed are over in both games, wherever they left the starter.
-        if (story.set && p->set >> 16 == story.set >> 16 && mp_name_eq(story.followed, name)) {
+        // The scenes this game followed are over in both games, wherever they left the starter. Both games are back in
+        // the field first: a game still staged after the scene sets its story point a moment later (run cont52 logged
+        // "local 1090, remote 1091" on each follower at every scene, and all ended at the same point).
+        if (story.set && p->set >> 16 == story.set >> 16 && mp_name_eq(story.followed, name) && field && !p->event_id &&
+            !(p->flags & MP_POSE_PAUSED)) {
             if (p->story != now) rt_log("mp: story point mismatch with %s: local %u, remote %u", name, now, p->story);
             else if (p->set != story.set) rt_log("mp: story event %u changed other flags here than for %s", story.set >> 16, name);
             story.followed[0] = 0;

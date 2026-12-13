@@ -219,6 +219,7 @@ void kern_core_diag_frame(uint64_t frame, uint64_t interval_ns);   // perf_prese
                                                            // asynchronous preemption counters)
 void kern_sched_report(uint64_t frame);                    // XC3_TRACE=sched: per-thread time split, on present
 void kern_hang_dump(void);                                 // XC3_HANG_DUMP: every guest thread's wait and call chain
+void kern_fiber_dump(void);                                // every started guest fiber's call chain (a stalled event)
 uint32_t kern_handle_new(int kind, void *obj);             // kind: KERN_SESSION or KERN_TMEM (ipc.c)
 void *kern_handle_get(uint32_t h, int kind);
 void kern_handle_close(uint32_t h);                        // CloseHandle from the host side, any thread; fatal on a
