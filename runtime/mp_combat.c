@@ -19,6 +19,10 @@
 #define CHAIN_ART_MASK  ((1u << B_X) | (1u << B_Y) | (1u << B_B))
 #define CHAIN_BARRIER_NS (5 * SEC_NS)
 #define CHAIN_STALL_NS (60 * SEC_NS)   // the longest a choice waits for a game that does not catch up
+// A remote picker's choice comes within CHAIN_STALL_NS + PICK_AUTO_NS of the menu, which opens after the previous Art
+// has played: past this since the last choice, its game has stopped taking part (chain_round_picker).
+#define CHAIN_PICKER_LOST_NS (CHAIN_STALL_NS + PICK_AUTO_NS + 30 * SEC_NS)
+#define CHAIN_PICKER_LEFT_NS (5 * SEC_NS)
 #define CHAIN_TP_REMOTE (UINT64_C(1) << 63)
 #define CHAIN_TP_READY (UINT64_C(1) << 62)
 #define CHAIN_TP_CUE (UINT64_C(1) << 61)
@@ -167,6 +171,8 @@ typedef struct {
     uint8_t replay_cursor, replay_down;
     int fought;
     uint64_t pending_at, shown_at, barrier_at, replay_at, finisher_at, roster_at;
+    uint64_t picked_at;   // the round's start or its last choice on this game: chain_round_picker's limit for a remote picker
+    uint64_t left_at;     // when the remote picker's game was first seen past CHAIN_END this round (chain_round_picker)
     uint8_t finisher_ready;
     uint8_t roster_set;
     char starter[MP_NAME], picker[MP_NAME];
@@ -2614,6 +2620,36 @@ static void chain_match_roster(Cpu *c, uint64_t g, uint8_t *state, const uint8_t
     }
 }
 
+// main+0x1af080 adds a fighter to the Chain Attack: it writes row n (CHAIN_FIGHTER_BASE + n * CHAIN_FIGHTER) and
+// counts it, with no bound, and the state has seven rows, the count right after them (CHAIN_FIGHTER_N). Its callers
+// are the start check's list builder (main+0x1aec58, which adds every battle-ready party actor, called from
+// main+0x1a8c08) and two joins (main+0x1adb1c, main+0x1adb94). On a member's game the builder finds a second actor
+// for a character (run cont47: characters 1 2 3 4 5 6 1, and Mio's second next), and eight fighters wrote the count
+// with a row: the start check, which lists them in seven stack entries, overran its stack (runs cont45 and cont46,
+// Bea's and Cal's games, as a Chain Attack started). A character already in the rows is not added again, nor is any
+// fighter once the rows are full; each case is logged once a Chain Attack.
+void mp_game_chain_add_fighter(Cpu *c) {
+    uint8_t *state = (uint8_t *)(uintptr_t)c->x[0];
+    uint64_t actor = c->x[1];
+    uint32_t character = actor ? *(uint32_t *)(uintptr_t)(actor + 0xd8) : 0;
+    int n = state ? state[CHAIN_FIGHTER_N] : 0, twice = 0;
+    for (int i = 0; i < n && i < MP_CHARS; i++)
+        if (character && state[CHAIN_FIGHTER_CHR + i * CHAIN_FIGHTER] == character) twice = 1;
+    if (state && (twice || n >= MP_CHARS)) {
+        static uint32_t logged[2];
+        if (logged[twice] != ch.session + 1u) {
+            logged[twice] = ch.session + 1u;
+            char rows[64] = "";
+            for (int i = 0, at = 0; i < n && i < MP_CHARS && at < (int)sizeof rows - 8; i++)
+                at += snprintf(rows + at, sizeof rows - at, "%s%u", i ? " " : "", state[CHAIN_FIGHTER_CHR + i * CHAIN_FIGHTER]);
+            rt_log("mp: chain attack: character %u is not added: %s (characters %s)", character,
+                   twice ? "a second actor of a fighter" : "the game has room for seven fighters", rows);
+        }
+        return;
+    }
+    rt_call(c, MOD_MAIN_BASE + 0x1af080, 2, c->x[0], actor);
+}
+
 void mp_game_chain_intro(Cpu *c) {
     uint64_t ready = rt_call(c, MOD_MAIN_BASE + 0x1a8c08, 1, c->x[0]);
     c->x[0] = ch.joined == CHAIN_ACTIVE && !ch.aborted && (!ch.offer || !ch.roster_set) ? 0 : ready;
@@ -2727,12 +2763,28 @@ static const MpPose *chain_member(const MpView *view, uint32_t map, int member) 
     return NULL;
 }
 
-static int chain_round_picker(const MpView *view, const MpPose *starter, uint32_t map, int local, const MpPose **chooser) {
+static int chain_round_picker(const MpView *view, const MpPose *starter, uint32_t map, int local, const MpPose **chooser, uint64_t now) {
     if (ch.joined != CHAIN_NONE && (!starter || starter->round < ch.round)) return -2;
     if (starter && starter->round == ch.round) memcpy(ch.picker, starter->picker, sizeof ch.picker);
     int member = mp_party_find(&view->party, ch.picker);
     if (starter && member < 0 && ch.picker[0]) member = mp_party_find(&view->party, ch.starter);
     if (member != local) *chooser = chain_member(view, map, member);
+    // A picker's own game chooses for it after PICK_AUTO_NS, once every game has caught up or CHAIN_STALL_NS has passed.
+    // A picker whose game has left the Chain Attack (its phase at or past CHAIN_END for CHAIN_PICKER_LEFT_NS) or that
+    // has made no choice for longer than CHAIN_PICKER_LOST_NS never will: the starter's game picks the rest of the
+    // round, and the joined games take that from its pose. Run cont45: Cal's game closed, Lanz went to Dee, Dee's game
+    // left the Chain Attack, and Bea's game waited on Dee's round-3 order for over six minutes. The grace is for the
+    // Chain Attack's own end, which the picker's game can reach a moment before this one (run cont47, Cal's last order).
+    int left = *chooser && (*chooser)->chain_phase >= CHAIN_END;
+    if (!left) ch.left_at = 0;
+    else if (!ch.left_at) ch.left_at = now ? now : 1;
+    if (ch.joined == CHAIN_NONE && ch.round && member != local && *chooser &&
+        ((left && mp_elapsed_ns(now, ch.left_at) >= CHAIN_PICKER_LEFT_NS) ||
+         (ch.picked_at && mp_elapsed_ns(now, ch.picked_at) >= CHAIN_PICKER_LOST_NS))) {
+        rt_log("mp: chain attack: %s has %s in round %u: this game picks the rest of the round", ch.picker,
+               left ? "left the Chain Attack" : "made no choice for 140 s", ch.round);
+        *chooser = NULL;
+    }
     if (ch.joined == CHAIN_NONE && ch.round && member != local && !*chooser) {
         member = local;
         if (local >= 0) memcpy(ch.picker, view->party.m[local].name, sizeof ch.picker);
@@ -3193,6 +3245,7 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             ch.chose = 0;
             ch.chose_mine = 0;
             ch.barrier_at = 0;
+            ch.picked_at = now;
             int owner = ch.last < MP_CHARS ? v->party.owner[ch.last] : -1;
             const MpPose *owner_peer = chain_member(v, me->map, owner);
             const char *picker = ch.joined == CHAIN_NONE ? my_name : ch.starter;
@@ -3206,7 +3259,7 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         ch.was = (uint8_t)offering;
 
         const MpPose *chooser = NULL;
-        int who = chain_round_picker(v, starter, me->map, idx, &chooser);
+        int who = chain_round_picker(v, starter, me->map, idx, &chooser, now);
         const MpPose *flow = ch.round ? chooser : starter;
         ch.remote_flow = ch.round ? who != idx : starter != NULL;
         if (flow && flow->chain_offer > ch.offer) {
@@ -3255,6 +3308,7 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                 else if (!(fin->buttons & mask)) fin->buttons = (uint16_t)(1u << (was_who ? B_X : B_A));
             }
             if (ch.picks < 255) ch.picks++;
+            ch.picked_at = now;
             ch.chose_mine = 0;
             ch.auto_face = 0;
             ch.barrier_at = 0;
@@ -3527,7 +3581,10 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         }
         ch.replay_cursor = cur_pos;
         ch.replay_buttons = (uint16_t)press;
-        if (waiting_party || late || follows) {
+        // The runtime plays this game's Chain Attack menus while another member picks or every game catches up, except
+        // while a lesson's tips card or message window is up: its A is the player's (run cont45: Bea's game showed the
+        // "About Chain Arts" card with her input taken, and her Chain Attack never went on).
+        if ((waiting_party || late || follows) && !mp_lesson_ui_open(g)) {
             *take_on = 1;
             uint64_t held = input_guest_held();
             if (press && ch.replay_down && (held & press) == press) {
@@ -3571,7 +3628,7 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         ch.roster_at = 0;
         ch.held_face = ch.auto_face = 0;
         ch.last = MP_CHARS;
-        ch.shown_at = ch.barrier_at = ch.replay_at = 0;
+        ch.shown_at = ch.barrier_at = ch.replay_at = ch.picked_at = ch.left_at = 0;
         chain_hud_set(0, 0, 0, "");
     }
 

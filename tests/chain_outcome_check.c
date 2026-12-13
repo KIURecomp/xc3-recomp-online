@@ -47,6 +47,8 @@ int plat_mem_read(uint64_t address, void *out, size_t size) {
     return 1;
 }
 
+void rt_log(const char *format, ...) { (void)format; }
+
 uint64_t rt_call(Cpu *c, uint64_t function, int count, ...) {
     va_list args;
     va_start(args, count);
@@ -194,16 +196,44 @@ static void Check_Picker(void) {
     strcpy(ch.picker, "Picker");
     strcpy(view.peers[0].pose.picker, "Picker");
     const MpPose *chooser = NULL;
-    assert(chain_round_picker(&view, NULL, 0, 0, &chooser) == 2 && chooser == &view.peers[1].pose);
+    assert(chain_round_picker(&view, NULL, 0, 0, &chooser, 1) == 2 && chooser == &view.peers[1].pose);
     mp_party_leave(&view.party, 1);
-    assert(chain_round_picker(&view, NULL, 0, 0, &chooser) == 1 && chooser == &view.peers[1].pose);
+    assert(chain_round_picker(&view, NULL, 0, 0, &chooser, 1) == 1 && chooser == &view.peers[1].pose);
     ch.joined = CHAIN_ACTIVE;
-    assert(chain_round_picker(&view, &view.peers[0].pose, 0, 2, &chooser) == 1 && chooser == &view.peers[1].pose);
+    assert(chain_round_picker(&view, &view.peers[0].pose, 0, 2, &chooser, 1) == 1 && chooser == &view.peers[1].pose);
     mp_party_leave(&view.party, 1);
-    assert(chain_round_picker(&view, &view.peers[0].pose, 0, 1, &chooser) == 0 && chooser == &view.peers[0].pose);
+    assert(chain_round_picker(&view, &view.peers[0].pose, 0, 1, &chooser, 1) == 0 && chooser == &view.peers[0].pose);
     ch.joined = CHAIN_NONE;
     chooser = NULL;
-    assert(chain_round_picker(&view, NULL, 0, 0, &chooser) == 0 && !chooser && !strcmp(ch.picker, "Host"));
+    assert(chain_round_picker(&view, NULL, 0, 0, &chooser, 1) == 0 && !chooser && !strcmp(ch.picker, "Host"));
+    ch = (ChainState){.last = MP_CHARS};
+
+    // The starter's game picks for a picker whose game left the Chain Attack, or that chose nothing for
+    // CHAIN_PICKER_LOST_NS (run cont45: Bea's game waited six minutes on Dee's order).
+    static MpView left;
+    left.party.n = 2;
+    strcpy(left.party.m[0].name, "Host");
+    strcpy(left.party.m[1].name, "Picker");
+    left.peers_n = 1;
+    strcpy(left.peers[0].name, "Picker");
+    ch.session = left.peers[0].pose.chain_session = 21;
+    ch.round = left.peers[0].pose.round = 3;
+    strcpy(ch.picker, "Picker");
+    ch.picked_at = 1000;
+    chooser = NULL;
+    assert(chain_round_picker(&left, NULL, 0, 0, &chooser, 1000 + CHAIN_PICKER_LOST_NS - 1) == 1 && chooser == &left.peers[0].pose);
+    chooser = NULL;
+    assert(chain_round_picker(&left, NULL, 0, 0, &chooser, 1000 + CHAIN_PICKER_LOST_NS) == 0 && !chooser && !strcmp(ch.picker, "Host"));
+    strcpy(ch.picker, "Picker");
+    // Past CHAIN_END: the picker's game may only have ended the Chain Attack first (run cont47), so it is given
+    // CHAIN_PICKER_LEFT_NS.
+    left.peers[0].pose.chain_phase = 204;
+    chooser = NULL;
+    assert(chain_round_picker(&left, NULL, 0, 0, &chooser, 1001) == 1 && chooser == &left.peers[0].pose);
+    chooser = NULL;
+    assert(chain_round_picker(&left, NULL, 0, 0, &chooser, 1001 + CHAIN_PICKER_LEFT_NS - 1) == 1 && chooser == &left.peers[0].pose);
+    chooser = NULL;
+    assert(chain_round_picker(&left, NULL, 0, 0, &chooser, 1001 + CHAIN_PICKER_LEFT_NS) == 0 && !chooser && !strcmp(ch.picker, "Host"));
     ch = (ChainState){.last = MP_CHARS};
 }
 

@@ -112,6 +112,16 @@ static uint64_t active_lesson(uint64_t g, uint16_t *id, uint16_t *step) {
     return lesson;
 }
 
+// A tips card or a message window of this game's lesson is on screen: the lesson's UI (lesson+0x80) has bit 3 of +0xb8
+// (the card, tested by the card wait main+0xe5e794 and the lambda main+0xda4600) or bit 0 or 1 of +0xb9 (a message
+// window or box, main+0xda46ec and main+0xe5e724). The player closes it with A.
+int mp_lesson_ui_open(uint64_t g) {
+    uint16_t id = 0, step = 0;
+    uint64_t lesson = active_lesson(g, &id, &step), ui = lesson ? world_rd64(lesson + 0x80) : 0;
+    uint8_t bits[2] = {0, 0};
+    return ui && plat_mem_read(ui + 0xb8, bits, sizeof bits) && ((bits[0] & 8) || (bits[1] & 3));
+}
+
 // Match XC3's encounter by enemy type, home and ordinal. A support Art can target an ally.
 static void lesson_target(MpTutorialAction *action, const Enemy *enemy) {
     action->enemy = enemy->type;
@@ -338,6 +348,10 @@ static void lesson_follow(Cpu *c, uint64_t g, const MpPose *me) {
     char who[MP_NAME] = "";
     if (!kind || !object || mp_elapsed_ns(now, story.follow_since) < LESSON_FOLLOW_NS || !mp_client_tutorial_passed(id, step, NULL, who))
         return;
+    // A check that waits for this game's tips card or message window to close (lesson 10 steps 72 and 74, the "About
+    // Chain Arts" card and "Select Next Order") is this player's: passed for them, it left the card over Bea's Chain
+    // Attack in run cont45, and the Chain Attack waited for good.
+    if (kind == STEP_CHECK && mp_lesson_ui_open(g)) return;
     // Only an objective's vtable reaches +0x60; the other kinds end at their finish.
     uint64_t methods = world_rd64(object), finish = world_rd64(methods + 0x18);
     uint64_t success = kind == STEP_OBJECTIVE ? world_rd64(methods + 0x60) : 0;

@@ -154,9 +154,17 @@ own money.
 - The player who starts an Interlink controls both forms until release. Their partner's player switches to another
   available character or spectates. Both forms share the owner's heat gauge, warning and overheat.
 - The initiator chooses the first Chain Attack order. Later turns go to the holder of the character who finished
-  the previous order. The HUD displays the picker and their 50-second limit. Click an order card to select it.
+  the previous order. The HUD displays the picker and their 50-second limit. When the picker's game has been out
+  of the Chain Attack for 5 seconds, or makes no choice for 140 seconds, the initiator's game picks the rest of
+  that round: `mp: chain attack: Dee has left the Chain Attack in round 3: this game picks the rest of the round`.
+  Click an order card to select it.
   In MMO controls, select a fighter and use its displayed Art 1–3 binding. The picker supplies TP, score,
   damage ratio and reactivation. The result includes each participant's damage and overkill.
+- Each character fights once in a Chain Attack, and the game has room for seven fighters. A member's game can find
+  a second actor for a character; it is left out:
+  `mp: chain attack: character 2 is not added: a second actor of a fighter (characters 1 2 3 4 5 6 1)`.
+- While a tips card or message window of the player's own lesson is on screen during a Chain Attack, their input
+  stays theirs, and a lesson step that waits for it to close passes only on their own game.
 - Tutorials use the local game's scripted conditions. When a lesson calls for a specific character's Art, their
   holder's action counts for party members on the same lesson and enemy. Each game keeps these actions while it
   is in the party, so a member who reaches that lesson step later, alone with its own copy of the enemy, has it

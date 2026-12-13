@@ -353,6 +353,7 @@ int mp_body_claim(uint32_t body, const char *who);   // 0: another mover has it 
 void mp_links_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me);
 void mp_link_release_check(Cpu* c);
 void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_on, uint64_t *take_buttons);
+int mp_lesson_ui_open(uint64_t g);   // a tips card or message window of this game's lesson is on screen (mp_sync.c)
 void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me);
 void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *ally, int n, const MpPose *me);
 void mp_foes_hud_tick(Cpu *c, uint64_t g, const uint8_t *state);

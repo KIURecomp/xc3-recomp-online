@@ -54,6 +54,7 @@ void mp_game_chain_height(Cpu *c);
 void mp_game_chain_orders(Cpu *c);
 void mp_game_chain_order_selected(Cpu *c);
 void mp_game_chain_intro(Cpu *c);
+void mp_game_chain_add_fighter(Cpu *c);
 int mp_game_hit(uint64_t target_actor, uint64_t hit);  // mp_combat.c: 1 when a hit is to be dropped
 void mp_game_hit_after(Cpu *c, uint64_t target_actor, uint64_t hit, uint64_t result);   // mp_combat.c: post-applyHit hook
 const float *mp_game_lead(uint64_t body);              // mp_combat.c: zero push while another player holds the character, else NULL

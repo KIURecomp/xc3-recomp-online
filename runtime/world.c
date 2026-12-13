@@ -44,6 +44,7 @@
 #define CHAIN_HEIGHT_HOOK 0xeb8
 #define CHAIN_ORDERS_HOOK 0xe90
 #define CHAIN_INTRO_HOOK 0xe98
+#define CHAIN_ADD_HOOK 0xdb0
 #define MOTION_READY_HOOK 0xec0
 #define COSTUME_MODEL_HOOK 0xf40
 #define PUSH_HOOK 0xf48         // and of push_hook (@call:f48)
@@ -683,6 +684,7 @@ void world_init(void) {
     rt_register_host((uint64_t)(uintptr_t)page + CHAIN_ORDERS_HOOK, mp_game_chain_orders);
     rt_register_host((uint64_t)(uintptr_t)page + CHAIN_ORDER_SELECTED_HOOK, mp_game_chain_order_selected);
     rt_register_host((uint64_t)(uintptr_t)page + CHAIN_INTRO_HOOK, mp_game_chain_intro);
+    rt_register_host((uint64_t)(uintptr_t)page + CHAIN_ADD_HOOK, mp_game_chain_add_fighter);
     rt_register_host((uint64_t)(uintptr_t)page + MOTION_READY_HOOK, mp_game_motion_ready);
     rt_register_host((uint64_t)(uintptr_t)page + SAVE_HOOK, save_begin_hook);
     rt_register_host((uint64_t)(uintptr_t)page + SAVE_HOOK + 8, save_end_hook);

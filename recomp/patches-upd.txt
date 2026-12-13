@@ -165,6 +165,11 @@ site tick main 1a9ffc bd4086a0 bd4086a0 @call:eb8
 site tick main 1a650c 94000c19 @call:e90
 site tick main 1a8178 940004fe @call:e90
 site tick main 1a503c 94000ef3 @call:e98
+# Add a Chain Attack fighter only while its seven rows have room (the start check's list builder and the joins).
+site tick main 1aeedc 94000069 @call:db0
+site tick main 1af074 94000003 @call:db0
+site tick main 1adb1c 94000559 @call:db0
+site tick main 1adb94 9400053b @call:db0
 # Announce a confirmed order at the start of its native card animation.
 site tick main 886f88 79012268 79012268 @call:e70
 # After active world systems update, x0 holds the leader's current transform (or null) and the epilogue restores LR.
