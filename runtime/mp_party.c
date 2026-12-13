@@ -508,6 +508,11 @@ unsigned mp_lesson_waits(const MpParty *p, int mine) {
     return others ? others : mp_party_pick(p, mine, 0) >= 0 ? 1u << mine : 0;
 }
 
+int mp_menu_lesson_net(const MpParty *p, int mine, int slot) {
+    if (mine < 0 || mine >= p->n || p->n < 2 || slot < 0 || slot >= mp_chars(p->mode)) return 0;
+    return p->owner[slot] >= 0 && p->owner[slot] != mine;
+}
+
 unsigned mp_party_standing(const MpParty *p, int holder, const MpPose *pose) {
     unsigned up = 0;
     if (holder < 0 || holder >= p->n) return 0;
@@ -794,13 +799,23 @@ int mp_build_arts(const uint8_t *rec, uint16_t arts[MP_BUILD_ARTS]) {
     return n;
 }
 
+int mp_build_look_byte(const uint8_t *a, const uint8_t *b) {
+    for (int o = MP_BUILD_LOOK; o < MP_BUILD_LOOK + MP_BUILD_LOOK_BYTES; o++)
+        if (o != MP_BUILD_DIRT && a[o] != b[o]) return o;
+    return -1;
+}
+
+int mp_build_look_differs(const uint8_t *a, const uint8_t *b) {
+    return a[8] != b[8] || mp_build_look_byte(a, b) >= 0;
+}
+
 unsigned mp_build_edits(const uint8_t *put, const uint8_t *now) {
     unsigned edits = 0;
     uint16_t a[MP_BUILD_ARTS] = {0}, b[MP_BUILD_ARTS] = {0};
     int an = mp_build_arts(put, a), bn = mp_build_arts(now, b);
     if (put[8] != now[8]) edits |= MP_EDIT_CLASS;
     if (an != bn || memcmp(a, b, sizeof a)) edits |= MP_EDIT_ARTS;
-    if (memcmp(put + 0x30f0, now + 0x30f0, 0x0e)) edits |= MP_EDIT_OUTFIT;
+    if (mp_build_look_byte(put, now) >= 0) edits |= MP_EDIT_OUTFIT;
     // The Arts of the class in use, as mp_build_arts reads them: +0x28 to +0x44 from (class - 1) * 0xc0.
     int cls = now[8];
     size_t arts_at = cls >= 1 && cls <= 64 ? (size_t)(cls - 1) * 0xc0 + 0x28 : 0;

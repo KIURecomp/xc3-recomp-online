@@ -124,6 +124,10 @@
 #define FN_AIL           0x1f9bc4ull    // apply timed status (v0..v2, status_holder, row, actor_idx, art)
 #define FN_TUTORIALS     0xe8a57cull    // tutorial manager getter (&world)
 #define FN_TUTORIAL      0xe6321cull    // show tutorial (manager, &id, &0, force)
+// The character the open Characters menu is on (world), 0 when no such menu is open: it finds the menu manager's
+// screen of that kind (main+0x547c7c) and reads its character (main+0xa03074). The character screens, the accessory
+// screen among them (main+0x8619b8), take their character from it when they open.
+#define FN_MENU_CHR      0x547bccull
 #define FN_EVENTS        0xe8a3ccull    // event system getter (&world; queue at +0xb48: first +0x58, end +0x60)
 #define FN_EVENT_NAME    0x34e28cull    // event name string (queued_event)
 #define SYS_QUEST        0x1b51878ull   // GOT slot int -> quest manager (getter main+0xe8a45c)

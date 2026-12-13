@@ -457,14 +457,17 @@ void mp_lesson_equip_refused(Cpu *c) {
 #define MENU_STUCK_NS (30ull * SEC_NS)
 #define MENU_STUCK_PRESSES 12
 
-// The net under mp_lesson_equip_refused, for a menu lesson step this game cannot do for a reason not known yet (the
-// lesson's subject is with another member, or done in an earlier session): a party member who has pressed A
+// The net under mp_lesson_equip_refused, for a menu lesson step that acts on a character another member holds and
+// that this game refuses for a reason not known yet (mp_menu_lesson_net): a party member who has pressed A
 // MENU_STUCK_PRESSES times over MENU_STUCK_NS while the lesson's step and its count of operations stayed the same is
-// not reading, they are locked in. The lesson is ended as lesson_release ends a battle lesson, by the byte its own
-// last step sets (lesson+0x79): the manager marks it done and frees the menu. A player alone keeps the lesson.
-static void menu_lesson_release(uint64_t g, int staged) {
+// not reading, they are locked in. The lesson is then ended as lesson_release ends a battle lesson, by the byte its own
+// last step sets (lesson+0x79): the manager marks it done and frees the menu. Any other menu lesson step stays the
+// player's, as it is in the single-player game: in run cont41 the net ended the cooking lesson (24, at a camp, with no
+// Characters menu open) on four games after twelve presses that only missed the step's entry, and the players lost
+// the lesson. A player alone keeps the lesson too.
+static void menu_lesson_release(Cpu *c, uint64_t g, int staged) {
     static uint64_t since;
-    static uint32_t key, key_done;
+    static uint32_t key, key_done, key_told;
     static int presses, was_down;
     uint16_t id = 0, step = 0;
     uint32_t done = 0;
@@ -484,10 +487,22 @@ static void menu_lesson_release(uint64_t g, int staged) {
     mp_client_status(&status);
     since = now;
     presses = 0;
-    if (mp_me_in(&status.party) < 0 || status.party.n < 2) return;
+    int mine = mp_me_in(&status.party);
+    if (mine < 0 || status.party.n < 2) return;
+    uint32_t chr = (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_MENU_CHR, 1, g + 0x208);
+    int slot = chr ? mp_slot_of((int)chr) : -1;
+    if (!mp_menu_lesson_net(&status.party, mine, slot)) {
+        if (key_told != key) {
+            key_told = key;
+            rt_log("mp: menu lesson %u step %u (operation %u): %d presses of A in %u s changed nothing, but the menu is on %s, so the step stays this player's",
+                   id, step, done, MENU_STUCK_PRESSES, (unsigned)(MENU_STUCK_NS / SEC_NS),
+                   !chr ? "no character" : slot < 0 ? "a character outside the party" : "a character this player holds");
+        }
+        return;
+    }
     *(uint8_t *)(uintptr_t)(lesson + 0x79) = 1;
-    rt_log("mp: menu lesson %u ends at step %u after operation %u: %d presses of A in %u s changed nothing, so this game cannot do the step",
-           id, step, done, MENU_STUCK_PRESSES, (unsigned)(MENU_STUCK_NS / SEC_NS));
+    rt_log("mp: menu lesson %u ends at step %u after operation %u: %d presses of A in %u s changed nothing on character %u, whom %s holds, so this game cannot do the step",
+           id, step, done, MENU_STUCK_PRESSES, (unsigned)(MENU_STUCK_NS / SEC_NS), chr, status.party.m[status.party.owner[slot]].name);
 }
 
 // A member with no playable character watches the party and cannot fight. A fight its own game starts with no party
@@ -520,7 +535,7 @@ static void spectator_fight(Cpu *c, uint64_t g, const MpPose *me) {
 void mp_tutorials_tick(Cpu *c, uint64_t g, const MpPose *me, int staged) {
     lesson_receive(c, g, me, staged);
     lesson_share(g);
-    menu_lesson_release(g, staged);
+    menu_lesson_release(c, g, staged);
     if (!staged) {
         lesson_follow(c, g, me);
         lesson_release(c, g, me);
@@ -1557,8 +1572,15 @@ static uint8_t *build_rec_ptr(uint64_t data, int chr_id) {
     return (uint8_t *)(uintptr_t)(data + BUILDS + (uint64_t)(chr_id - 1) * BUILD_STEP);
 }
 
-static int build_look_changed(const uint8_t *a, const uint8_t *b) {
-    return a[0x08] != b[0x08] || memcmp(a + 0x30f0, b + 0x30f0, 0x0e) != 0;
+// The character's dirt (MP_BUILD_DIRT) is this game's own: a build changes no model for it.
+static int build_look_changed(const uint8_t *a, const uint8_t *b) { return mp_build_look_differs(a, b); }
+
+// Writes a build kept in this game (own[s]) back over a record and keeps the record's dirt, which this game went on
+// changing meanwhile (mp.h, MP_BUILD_DIRT).
+static void build_put_own(uint8_t *rec, const uint8_t *build) {
+    uint8_t dirt = rec[MP_BUILD_DIRT];
+    memcpy(rec, build, MP_BUILD_BYTES);
+    rec[MP_BUILD_DIRT] = dirt;
 }
 
 // Synthetic high serial range (0xf000..0xf01b) maps remote peers' Masha Wave 3 crafted accessories to peer_craft[].
@@ -1698,7 +1720,9 @@ static void builds_swap_locked(void) {
         if (!(swapped >> s & 1)) continue;
         uint8_t *rec = build_rec_ptr(build_data, own_chr[s]), *mine = own[s];
         if (!rec) continue;
+        // The save keeps the dirt the character has in this game now, not the dirt it had when the holder's build came.
         for (int o = 0; o < MP_BUILD_BYTES; o++) {
+            if (o == MP_BUILD_DIRT) continue;
             uint8_t t = rec[o];
             rec[o] = mine[o];
             mine[o] = t;
@@ -1909,13 +1933,17 @@ static void builds_edits_dropped(const char *who, const char *holder, const uint
                                  const uint8_t *theirs) {
     unsigned edits = mp_build_edits(written_rec, rec);
     if (!edits) return;   // the record is as this game wrote it: the holder's build itself changed
-    char what[192];
+    char what[256];
     int n = 0;
     if (edits & MP_EDIT_CLASS)
         n += snprintf(what + n, sizeof what - n, "the class (%u here, %u in %s's build) with its Arts", rec[8], theirs[8], holder);
     else if (edits & MP_EDIT_ARTS)
         n += snprintf(what + n, sizeof what - n, "the Arts");
-    if (edits & MP_EDIT_OUTFIT) n += snprintf(what + n, sizeof what - n, "%sthe outfit", n ? ", " : "");
+    if (edits & MP_EDIT_OUTFIT) {
+        int o = mp_build_look_byte(written_rec, rec);
+        n += snprintf(what + n, sizeof what - n, "%sthe outfit (byte +0x%x: %u here, %u in %s's build)", n ? ", " : "", o,
+                      rec[o], theirs[o], holder);
+    }
     if (edits & MP_EDIT_CLASSES)
         snprintf(what + n, sizeof what - n, "%sskills, gems or accessories of a class", n ? ", " : "");
     rt_log("mp: %s (%s's): what this game changed in a menu or a scene is dropped (%s): %s's build is shown again",
@@ -1989,7 +2017,7 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
                 if (!in_battle && build_look_changed(old_rec, own[s]) && own_chr[s] == local_chr[s])
                     refresh_chr[s] = own_chr[s];
                 if (in_battle && !same_arts(old_rec, own[s])) rebuild_pal[s] = 1;
-                memcpy(old_rec, own[s], MP_BUILD_BYTES);
+                build_put_own(old_rec, own[s]);
                 if (in_battle) rebuild_enh[s] = 1;
                 if (holder == i) returned[s] = own_chr[s];
             }
@@ -2014,6 +2042,7 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
                 memcpy(builds.got, rec, MP_BUILD_BYTES);
                 craft_pack(c, g, rec, builds.got + MP_BUILD_BYTES);
                 build_move(builds.got, data, 0);
+                builds.got[MP_BUILD_DIRT] = 0;   // each game's own (mp.h): a change of it alone sends nothing
                 mp_client_build(s, local_chr[s], builds.got, builds.again);
             }
         } else {
@@ -2024,7 +2053,7 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
             if (!rec) continue;
             if ((swapped & bit) && own_chr[s] != peer_chr) {
                 uint8_t *prev = build_rec_ptr(data, own_chr[s]);
-                if (prev) memcpy(prev, own[s], MP_BUILD_BYTES);
+                if (prev) build_put_own(prev, own[s]);
                 swapped &= (uint8_t)~bit;
                 own_chr[s] = 0;
             }
@@ -2039,8 +2068,10 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
             }
             build_move(builds.got, data, 1);
             int craft_chg = craft_apply(c, s, builds.got, builds.got + MP_BUILD_BYTES);
-            // Preserve local stats_obj vtable at +0x3010; copy the rest of the holder's PcRecord.
+            // Preserve local stats_obj vtable at +0x3010 and the character's dirt in this game (mp.h, MP_BUILD_DIRT);
+            // copy the rest of the holder's PcRecord.
             memcpy(builds.got + 0x3010, rec + 0x3010, 8);
+            builds.got[MP_BUILD_DIRT] = rec[MP_BUILD_DIRT];
             int rec_chg = memcmp(rec, builds.got, MP_BUILD_BYTES) != 0;
             // The first run after a menu or a scene: what this game changed on the record since the holder's build
             // was last written (a menu, or a lesson that ended the menu) goes now, the class with its Arts, skills

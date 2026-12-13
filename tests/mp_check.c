@@ -2518,6 +2518,22 @@ static void builds(void) {
     now[0x10 + 6 * 0xc0 + 0x60] ^= 1;                            // a skill or gem of another class's entry
     now[0x30f0] ^= 1;                                            // and the outfit
     CHECK(mp_build_edits(written, now) == (MP_EDIT_CLASSES | MP_EDIT_OUTFIT));
+    now[0x10 + 6 * 0xc0 + 0x60] ^= 1, now[0x30f0] ^= 1;
+    CHECK(mp_build_edits(written, now) == 0);
+    // The character's dirt (MP_BUILD_DIRT) changes on every game as the party swims or stands in the rain; Ann's
+    // game took that for a menu edit 59 times in run cont41. It is no edit and no other look.
+    now[MP_BUILD_DIRT] = 37;
+    CHECK(mp_build_edits(written, now) == 0 && !mp_build_look_differs(written, now) && mp_build_look_byte(written, now) == -1);
+    now[0x30f4] ^= 2;                                            // another outfit
+    CHECK(mp_build_edits(written, now) == MP_EDIT_OUTFIT && mp_build_look_differs(written, now) &&
+          mp_build_look_byte(written, now) == 0x30f4);
+    now[0x30f4] ^= 2;
+    now[0x30fd] ^= 1;                                            // the look's last byte, past the dirt
+    CHECK(mp_build_edits(written, now) == MP_EDIT_OUTFIT && mp_build_look_byte(written, now) == 0x30fd);
+    now[0x30fd] ^= 1;
+    now[8] = 1;                                                  // another class shows another look
+    CHECK(mp_build_look_differs(written, now) && mp_build_look_byte(written, now) == -1);
+    now[8] = 5;
     // An empty palette a second into a battle an enemy began (Ann's game, all four characters): nobody has a weapon
     // out and the game has set nobody up yet, so it is left to the game, for as long as that lasts.
     uint64_t empty = 0, grace = MP_PALETTE_GRACE_MS * ms;
@@ -2652,6 +2668,21 @@ static void roster(void) {
     CHECK(!strcmp(holders(&p), "-A-A-A-") && mp_lesson_waits(&p, 0) == 1u && mp_lesson_waits(&p, 1) == 1u);
     mp_party_has(&p, 0, 0);
     CHECK(mp_lesson_waits(&p, 0) == 0 && mp_lesson_waits(&p, 1) == 0);   // nobody can: the step ends
+    CHECK(!mp_menu_lesson_net(&p, 0, MIO));   // a player alone keeps every menu lesson
+
+    // Which menu lesson step a member's game may end when its player cannot get past it (mp_sync.c
+    // menu_lesson_release): only one on a character another member holds. In run cont41 the cooking lesson (24) at a
+    // camp, where no Characters menu is open, was ended on four games; it is every player's own, as is a step on a
+    // character the player holds (lesson 23 on Noah, Ann's).
+    mp_party_new(&p, MP_MODE_BASE, &ann);
+    mp_party_join(&p, &cal), mp_party_join(&p, &bea), mp_party_join(&p, &dee);
+    CHECK(story_moves(&p, orders[0], SIX | 1 << HERO) && !strcmp(holders(&p), "AACCBBD"));
+    CHECK(!mp_menu_lesson_net(&p, ANN, -1) && !mp_menu_lesson_net(&p, BEA, -1) && !mp_menu_lesson_net(&p, DEE, -1));
+    CHECK(!mp_menu_lesson_net(&p, ANN, NOAH) && mp_menu_lesson_net(&p, BEA, NOAH) && mp_menu_lesson_net(&p, DEE, NOAH));
+    CHECK(!mp_menu_lesson_net(&p, BEA, TAION) && mp_menu_lesson_net(&p, ANN, LANZ) && mp_menu_lesson_net(&p, CAL, EUNIE));
+    p.owner[LANZ] = -1;   // no member's game has him: no build of another member is on him
+    CHECK(!mp_menu_lesson_net(&p, ANN, LANZ));
+    CHECK(!mp_menu_lesson_net(&p, -1, NOAH) && !mp_menu_lesson_net(&p, 4, NOAH) && !mp_menu_lesson_net(&p, ANN, 7));
 
     // A standing want: Dee asks for Sena while no game has her; she is Dee's when she comes, and not Cal's.
     mp_party_new(&p, MP_MODE_BASE, &ann);

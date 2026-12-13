@@ -76,6 +76,13 @@ int mp_party_pick(const MpParty *p, int i, unsigned avoid);   // the character m
 // lesson counts the actions of one character, and which one is not known here: each other member who holds a playable
 // character may be the one. Bit `mine` alone: nobody else holds one, so the step is this member's to do. 0: nobody.
 unsigned mp_lesson_waits(const MpParty *p, int mine);
+// Whether a menu lesson step that member `mine`'s player cannot get past may be ended on their game (mp_sync.c,
+// menu_lesson_release). `slot` is the party slot of the character the Characters menu is on, -1 when that menu is not
+// open. 1 only when another member holds that character: this game shows the holder's build of it and drops what its
+// menus change on it, and a step that asks for a change the build already has (the class lesson, 23, on a holder who
+// changed the class first) is refused by the screen without a word. Every other menu lesson is the player's own, as in
+// the single-player game: cooking (lesson 24) and crafting at a camp, and the steps on a character the player holds.
+int mp_menu_lesson_net(const MpParty *p, int mine, int slot);
 // Whether a member's game is changing its party now, from its reports (mp_party.c, pure; the relay keeps one for each
 // player). A game is changing its party while it plays a story scene (up to MP_SETTLE_SCENE_MS of one scene) or loads a
 // map, and for MP_SETTLE_MS after that ends and after its party or story point changes: the other games follow a story
@@ -534,15 +541,29 @@ int mp_watch_settled(uint64_t *since_ns, int none, uint64_t now_ns);
 // 0xffff) to `arts` and returns their number; 0 for a record without a class.
 enum { MP_PALETTE_SLOTS = 16, MP_BUILD_ARTS = 7 };
 int mp_build_arts(const uint8_t *rec, uint16_t arts[MP_BUILD_ARTS]);
+// The look at the end of a character's record: 14 bytes from +0x30f0 (flags, the outfit at +0x30f4, the class whose
+// look is shown at +0x30f6, and more). One byte among them, +0x30fc, is no part of a build: the character's dirt, 0 to
+// 100. A component of every party character's entity changes it as the character moves on some grounds, swims or
+// stands in the rain, and writes it into the record of the character it belongs to (its update main+0xb9b210, its
+// setter main+0xb9b5dc; main+0xb9b148 starts it from the record). Each game runs it for its own copy of every party
+// character, also one another member holds, and so does the holder's game: in run cont41 the holders' games sent a new
+// build at each change, every other game rebuilt the character's model for it, and each game's own change was taken for
+// a menu edit after each of Ann's 69 camp visits ("dropped (the outfit)", 59 times in 40 minutes). A build carries no
+// dirt and leaves the record's own (mp_sync.c, mp_builds_share).
+enum { MP_BUILD_LOOK = 0x30f0, MP_BUILD_LOOK_BYTES = 0x0e, MP_BUILD_DIRT = 0x30fc };
+// Whether two records show a character differently: the class in use (u8 at +8) or the look, its dirt left out.
+int mp_build_look_differs(const uint8_t *a, const uint8_t *b);
 // What this game changed on the record of a character another member holds: `put` is the build last written over the
 // record, `now` the record when a menu or a scene let go of the game. The menus edit such a record like any other (a
 // lesson such as 23, the class change, runs on one game and has its player change classes there); mp_builds_share
 // writes the holder's build over it again and names what it dropped. Bits: the class in use (u8 at +8), the Arts of
-// that class (mp_build_arts), the outfit (14 bytes at +0x30f0), and the rest of the 64 class entries (0xc0 bytes each
-// from +0x10: skills, gems, accessories and the class's progress; the entries' heap cache pointers at +0x88 and +0x90
-// are the game's own and left out).
+// that class (mp_build_arts), the outfit (the look, MP_BUILD_LOOK, but its dirt), and the rest of the 64 class entries
+// (0xc0 bytes each from +0x10: skills, gems, accessories and the class's progress; the entries' heap cache pointers at
+// +0x88 and +0x90 are the game's own and left out).
 enum { MP_EDIT_CLASS = 1, MP_EDIT_ARTS = 2, MP_EDIT_OUTFIT = 4, MP_EDIT_CLASSES = 8 };
 unsigned mp_build_edits(const uint8_t *put, const uint8_t *now);
+// The first byte of the look (MP_BUILD_LOOK, its dirt left out) at which two records differ, -1 for none.
+int mp_build_look_byte(const uint8_t *a, const uint8_t *b);
 // A live palette (the art id of each of its MP_PALETTE_SLOTS slots) against the Arts of the build it was made from.
 enum { MP_PALETTE_OK, MP_PALETTE_EMPTY, MP_PALETTE_DIFFERS };
 int mp_palette_check(const uint16_t *arts, int n, const uint16_t live[MP_PALETTE_SLOTS]);

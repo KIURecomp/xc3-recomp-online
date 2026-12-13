@@ -16,6 +16,7 @@ static uint8_t floor_block[0x10];                                  // the battle
 enum { STEP_SUCCESS_FN = 0x5151, STEP_FINISH_FN = 0x5252 };        // a step's methods, as rt_call sees them
 static struct { uint64_t fn, object; } calls[16];                  // the step methods called, in order
 static int calls_n, follows_logged, releases_logged;
+static uint32_t menu_chr;                                          // the character the Characters menu is on, 0 none
 static MpTutorialStep passes[4], shared[16];                       // the party's steps kept here; this game's told
 static int passes_n, shared_n;
 static MpView view_now;
@@ -87,6 +88,11 @@ uint64_t rt_call(Cpu *c, uint64_t fn, int count, ...) {
     if (fn == MOD_MAIN_BASE + FN_STORY) return 1005;
     va_list args;
     va_start(args, count);
+    if (fn == MOD_MAIN_BASE + FN_MENU_CHR) {
+        assert(count == 1 && va_arg(args, uint64_t) == (uintptr_t)world + 0x208);
+        va_end(args);
+        return menu_chr;
+    }
     if (fn == STEP_SUCCESS_FN || fn == STEP_FINISH_FN) {
         assert(count == 1 && calls_n < 16);
         calls[calls_n].fn = fn;
@@ -105,7 +111,8 @@ uint64_t rt_call(Cpu *c, uint64_t fn, int count, ...) {
 // The equip lesson in a party (run cont25: three members in lesson 17 step 38 for ten minutes). The accessory screen
 // refuses the accessory with reason 0 when the shown character already wears it in that slot, which is how a member's
 // game has the character of a holder who did the lesson before. The refusal counts as the lesson's fifth operation,
-// once, for a party member only. Any other menu step that takes presses and never moves ends the lesson.
+// once, for a party member only. Any other menu step that takes presses and never moves ends the lesson when the
+// Characters menu is on a character another member holds; every other step stays the player's.
 static void Check_Menu_Lessons(void) {
     static uint8_t screen[0x3600];
     uint32_t frame[4] = {0}, *reason = &frame[1], done = 4;
@@ -148,36 +155,47 @@ static void Check_Menu_Lessons(void) {
     mp_lesson_equip_refused(&c);                         // a second press on the entry counts nothing more
     assert(DONE() == 5 && !lesson[0x79]);
 
-    // The net: twelve presses of A over 30 seconds on a step that does not move.
+    // The net: twelve presses of A over 30 seconds on a step that does not move, while the Characters menu is on a
+    // character another member holds (Noah, Ann's).
     uint64_t g = (uintptr_t)world, tick = 100000000;
     lesson[0x58] = 24;
-    for (int run = 0; run < 4; run++) {
-        // 0: a party member who presses; 1: one who reads (no presses); 2: the step moves in between; 3: alone.
+    for (int run = 0; run < 6; run++) {
+        // 0: a party member who presses; 1: one who reads (no presses); 2: the step moves in between; 3: alone;
+        // 4: no Characters menu is open (the cooking lesson, 24, at a camp in run cont41); 5: the menu is on Mio,
+        // whom this player holds. Only 0 ends the lesson; 4 and 5 say once that the step stays the player's.
         party.n = run == 3 ? 1 : 2;
+        party.owner[1] = 1;                              // this player holds Mio
+        menu_chr = run == 4 ? 0 : run == 5 ? 2 : 1;
         lesson[0x79] = 0;
         lesson[0x58]++;
         held = 0;
-        menu_lesson_release(g, 1);
+        menu_lesson_release(&c, g, 1);
         logged = NULL;
-        for (int k = 0; k < 400; k++, clock_ns += tick) {
+        int released = releases_logged, stays = 0;
+        for (int k = 0; k < (run >= 4 ? 800 : 400); k++, clock_ns += tick) {   // 4 and 5: two stalls, one line
             held = run != 1 && k % 10 == 0 ? 1u << B_A : 0;
             if (run == 2 && k == 200) lesson[0x58]++;
-            menu_lesson_release(g, 1);
+            const char *was = logged;
+            menu_lesson_release(&c, g, 1);
+            stays += logged != was && strstr(logged, "stays this player's") != NULL;
             if (run == 0 && k < 290) assert(!lesson[0x79]);   // not before 30 s, however many presses
+            if (run == 0 && lesson[0x79]) break;
         }
-        assert(lesson[0x79] == (run == 0) && !logged == (run != 0));
+        assert(lesson[0x79] == (run == 0) && releases_logged - released == (run == 0));
+        assert(stays == (run >= 4) && !logged == (run >= 1 && run <= 3));
     }
     // Out of the menu the count starts over, and a battle lesson is never ended here.
     party.n = 2;
+    menu_chr = 1;
     lesson[0x79] = 0;
     for (int k = 0; k < 400; k++, clock_ns += tick) {
         held = k % 2 ? 1u << B_A : 0;
-        menu_lesson_release(g, k % 100 != 0);            // the menu closes for a tick every 10 s
+        menu_lesson_release(&c, g, k % 100 != 0);        // the menu closes for a tick every 10 s
     }
     set_pointer(manager + 0xa8, NULL);
     for (int k = 0; k < 400; k++, clock_ns += tick) {
         held = k % 2 ? 1u << B_A : 0;
-        menu_lesson_release(g, 1);
+        menu_lesson_release(&c, g, 1);
     }
     assert(!lesson[0x79]);
 #undef DONE

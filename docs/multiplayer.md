@@ -102,7 +102,15 @@ another member holds is dropped when the menu closes, and the holder's build is 
 the class in use with the Arts, skills and gems of each class, the accessories and the outfit, also when a menu lesson
 (such as the class lesson, 23) ends the menu. The log names what went, once per menu and character:
 `mp: Eunie (Bea's): what this game changed in a menu or a scene is dropped (the class (5 here, 3 in Bea's build) with
-its Arts): Bea's build is shown again`.
+its Arts): Bea's build is shown again`. For the outfit it names the byte of the record's look that differed, as
+`the outfit (byte +0x30f4: 7 here, 2 in Bea's build)`.
+
+A character's dirt is no part of its build. The game keeps it in the record next to the outfit (a byte from 0 to
+100 at +0x30fc) and every game changes it for its own copy of each party character as the party swims, crosses some
+grounds or stands in the rain. Before, the holder's game sent a new build at each change and the other games rebuilt
+the character's model with a fade for it, and each game's own change was taken for a menu edit: in run cont41 Ann's
+game logged `dropped (the outfit)` 59 times in 40 minutes, after nearly each of her 69 camp visits. Each game now
+keeps its own dirt for every character, sends none and saves its own.
 
 Money and the inventory belong to each save. Pickups in the field are given to every member (see below); what you
 buy, sell or craft is yours alone. A purchase a quest asks for is made by each member in their own game, with their
@@ -162,8 +170,15 @@ own money.
   next to yours. A member who is the only one holding playable characters keeps the step.
 - Menu lessons run on each game. The equip lesson ("Have Noah equip your new Bronze Temple Guard") shows Noah on
   every game; where his holder already wears the accessory, choosing it counts as the lesson's equip. A menu
-  lesson step that takes twelve presses of A over 30 seconds without moving is ended for a party member, so the
-  menu opens again. When your menu closes, the game takes up the party's story where a member went on without you.
+  lesson step is ended for a party member only when it acts on a character another member holds: the Characters
+  menu is on that character, and twelve presses of A over 30 seconds did not move the step. That game shows the
+  holder's build of the character, and a step that asks for what the build already has is refused without a word.
+  The log says `mp: menu lesson 23 ends at step 101 after operation 2: 12 presses of A in 30 s changed nothing on
+  character 1, whom Ann holds, ...`. Every other menu lesson is the player's own, as in the single-player game:
+  cooking and crafting at a camp, and any step on a character the player holds. A player stuck in one gets one line,
+  `mp: menu lesson 24 step 25 (operation 2): ... but the menu is on no character, so the step stays this player's`.
+  In run cont41 the cooking lesson (24) was ended on four games, and the players lost it. When your menu closes,
+  the game takes up the party's story where a member went on without you.
 - Nearby players at the same story point can join an event a member plays in the field. One rule decides which
   events are joined and how; see [Events in the field](#events-in-the-field). An NPC conversation is each player's
   own: use the local Talk prompt. A member's talk or shop visit moves nobody, and your own takes only your input.
@@ -183,7 +198,17 @@ own money.
   step whose condition is a menu action on a character, as "Change Noah's Class to Zephyr" (game flag 305; the
   class lesson, 23, runs for it), is finished without the action and without the lesson: the class is the holder's to change
   on the holder's game, and every other game shows the holder's build. The flag stays clear on the game that caught
-  up. After a scene it followed, a game logs any difference
+  up. Only main-story steps are finished this way. The camp steps of a side quest are each player's to do in their
+  own game: quest 122, "Riku and Manana", asks to cook a meal (game flag 3619), fetch an item, return to the camp,
+  craft a gem (3620) and equip it (3621), and the main story's step "Complete 'Riku and Manana'" (quest 2 purpose
+  46, no scene of its own) waits for it. When the leader finishes quest 122, the next main-story scene, ev02110100,
+  plays on the leader's game. A member at the same story point joins it, and a member who missed it catches up, as
+  for any scene: purpose 46 is finished on their game without their side quest. Each save then keeps its own state:
+  the leader's has quest 122 done, the meal's effect, the crafted gem with its materials spent and the gem worn. A
+  follower's, the guest's included, has the main story past purpose 46 and quest 122 still open at the step its
+  player reached, with no meal, no gem and none of those flags; that player can finish it later in their own game
+  and gets its rewards then. A quest step's scene of quest 122 (sq000302f to sq000305f) that a member plays is not
+  joined, as no main-story quest leads to it. After a scene it followed, a game logs any difference
   from the starter's story point or flag changes. Event Theater replays stay local. If the story moves the
   leader to another map, **Follow** offers travel to a landmark on that map once you have visited it.
 - Nearby party members share the leader's clock and weather. Opening a menu out of combat pauses your own game
