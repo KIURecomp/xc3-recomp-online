@@ -2098,11 +2098,14 @@ static void peers_update(Cpu *c, uint64_t self, MpPose *me) {
     mp_links_share(c, self, v, me);
     int spectating = own_characters(c, self, &v->party, me);
     // This frame's movers (mp_body_claim). The character this player controls is moved by this player alone; a
-    // member who only watches moves nobody, the watched character's holder does.
+    // member who only watches moves nobody, the watched character's holder does. own_characters does not look during
+    // a chain attack and says 0 there, so the watch kept through it decides too: in runs cont46, cont48 and cont49
+    // Dee's game, watching Noah, claimed him at the start of each chain attack while Ann's moved him ("character slot
+    // 0 driven by Dee and Ann").
     mp_body_claims_reset();
     ps.watching = (uint8_t)mp_game_spectating();   // kept through a chain attack, when own_characters does not look
     me->watching = ps.watching;
-    if (!spectating) mp_body_claim(mp_leader_handle(self), mp_client_name());
+    if (!spectating && !ps.watching) mp_body_claim(mp_leader_handle(self), mp_client_name());
     mp_party_handles_refresh(c, self, v);
     mp_heals_take(c, self, v, me);
     mp_mates_read(c, self, &v->party, me);
@@ -2114,7 +2117,10 @@ static void peers_update(Cpu *c, uint64_t self, MpPose *me) {
     mp_party_handles_refresh(c, self, v);
     mp_chain_share(c, self, v, me, &take_on, &take_buttons);
     __atomic_store_n(&mp_party_fight, mp_me_in(&v->party) >= 0 && (me->flags & MP_POSE_BATTLE) != 0, __ATOMIC_RELAXED);
+    // A chain attack shares no story; the pose keeps the point it had (it said 0 through each chain attack before,
+    // which the bots logged as story 0 for minutes in run cont50). So does a paused game, below.
     if (!mp_in_chain()) mp_story_share(c, self, v, me, &take_on, &take_buttons);
+    else me->story = mp_story_point();
     input_take(take_on, take_buttons);
     mp_fight_together(c, self, v, me);
     if (me->event[0] || mp_in_chain()) {
@@ -2434,6 +2440,7 @@ void mp_game_tick(Cpu *c, uint64_t self) {
     if (paused) {
         was_paused = 1;
         me.flags |= MP_POSE_PAUSED;
+        me.story = mp_story_point();   // a menu shares no story; the pose keeps its point (it said 0, run cont51)
         me.foes_n = 0;
         // Preserve owned mates from the last active frame so party peers keep driving our paused characters.
         me.mates_n = sLastPose.map == me.map ? sLastPose.mates_n : 0;

@@ -138,6 +138,9 @@
 #define TAB_QST_LIST     0xdc           // ids of the BDAT tables the game keeps under SYS_DATA + 0x23a000
 #define TAB_QST_PURPOSE  0xdd
 #define TAB_QST_TASK     0xde
+#define TAB_QST_TASK_COND 0xeb          // QST_TaskCondition (the table ids are places in the list of table names at main+0x14d2954)
+#define TAB_FLD_COND_LIST 0x9b          // FLD_ConditionList
+#define TAB_FLD_COND_QUEST 0x9d         // FLD_ConditionQuest
 #define FN_ASK_NEW       0x3a5514ull    // init event request (ask[0x400])
 #define FN_ASK_NAME      0x3a57a8ull    // set event request name (ask, name)
 #define FN_ASK           0x3a47d0ull    // submit event request (events, ask)
@@ -378,3 +381,4 @@ int mp_tutorial_handoff(uint32_t map);
 void mp_tutorial_action(Cpu *c);
 void mp_lesson_equip_refused(Cpu *c);        // the accessory screen refused an equip (patch site main+0x8631f8)
 void mp_story_cancel_join(void);
+uint16_t mp_story_point(void);   // the story point mp_story_share last gave the pose

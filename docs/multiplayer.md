@@ -206,17 +206,17 @@ own money.
   step whose condition is a menu action on a character, as "Change Noah's Class to Zephyr" (game flag 305; the
   class lesson, 23, runs for it), is finished without the action and without the lesson: the class is the holder's to change
   on the holder's game, and every other game shows the holder's build. The flag stays clear on the game that caught
-  up. Only main-story steps are finished this way. The camp steps of a side quest are each player's to do in their
-  own game: quest 122, "Riku and Manana", asks to cook a meal (game flag 3619), fetch an item, return to the camp,
-  craft a gem (3620) and equip it (3621), and the main story's step "Complete 'Riku and Manana'" (quest 2 purpose
-  46, no scene of its own) waits for it. When the leader finishes quest 122, the next main-story scene, ev02110100,
-  plays on the leader's game. A member at the same story point joins it, and a member who missed it catches up, as
-  for any scene: purpose 46 is finished on their game without their side quest. Each save then keeps its own state:
-  the leader's has quest 122 done, the meal's effect, the crafted gem with its materials spent and the gem worn. A
-  follower's, the guest's included, has the main story past purpose 46 and quest 122 still open at the step its
-  player reached, with no meal, no gem and none of those flags; that player can finish it later in their own game
-  and gets its rewards then. A quest step's scene of quest 122 (sq000302f to sq000305f) that a member plays is not
-  joined, as no main-story quest leads to it. After a scene it followed, a game logs any difference
+  up. A main-story step that waits for another quest is played through that quest while it is active. Chapter 2's
+  "Complete 'Riku and Manana'" (quest 2 purpose 46, no scene of its own) waits for quest 122, which asks to cook a
+  meal (game flag 3619), fetch an item, return to the camp, craft a gem (3620) and equip it on Noah (3621: the menu's
+  quest table names gem 12001 and character 1). A member's game joins and catches up through quest 122's steps and
+  scenes (sq000302f to sq000305f) as through the main story's. In run cont49 the members cooked and crafted in their
+  own games but could not equip the gem, as Noah is his holder's to equip, and the catch-up looked past quest 122
+  to Chapter 2's next scene. Now it finishes "Equip the crafted gem." on their games once the leader has gone on,
+  and they play sq000305f and the scene of point 1089 (fev02100020) that follows it.
+  A step whose task is not one to force, such as fetching an item, stays the player's to do. Each save then keeps
+  its own state: a member's has quest 122 done with its rewards, and the meal and the gem only if that player made
+  them. After a scene it followed, a game logs any difference
   from the starter's story point or flag changes. Event Theater replays stay local. If the story moves the
   leader to another map, **Follow** offers travel to a landmark on that map once you have visited it.
 - Nearby party members share the leader's clock and weather. Opening a menu out of combat pauses your own game

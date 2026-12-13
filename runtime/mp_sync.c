@@ -615,9 +615,46 @@ static int quest_type_forced(uint32_t type) {   // Battle, Event, Reach, Conditi
     return type == 0 || type == 2 || type == 4 || type == 11;
 }
 
+// The row of a table whose id column (+0) holds this hash: the rows are read one by one, and the last row found is kept.
+static uint64_t quest_row_hashed(uint64_t data, uint32_t table, uint32_t hash) {
+    static uint64_t last_t;
+    static uint32_t last_hash, last_id;
+    uint64_t obj = world_rd64(data + 0x23a000 + 0x1480 + 8ull * table), t = obj ? world_rd64(obj + 0x18) : 0;
+    uint32_t h[8];   // as quest_row reads them
+    if (!t || !hash || !plat_mem_read(t + 0xc, h, sizeof h)) return 0;
+    if (t == last_t && hash == last_hash) return quest_row(data, table, last_id, NULL);
+    for (uint32_t k = 0; k < h[0] && k < 0x10000; k++)
+        if (quest_u(t + h[5] + (uint64_t)k * h[6], 4) == hash) {
+            last_t = t, last_hash = hash, last_id = h[1] + k;
+            return t + h[5] + (uint64_t)k * h[6];
+        }
+    return 0;
+}
+
+// The quest a purpose waits for, 0 for none: a Condition slot (type 11) of its task row whose condition is the state
+// of a quest. QST_TaskCondition +4 TargetID is the id hash of a FLD_ConditionList row: +4 ConditionType (3: a quest's
+// state) and +5 Condition, a FLD_ConditionQuest row with the quest at +4. Chapter 2's "Complete "Riku and Manana"."
+// (quest 2, purpose 46) waits for quest 122 so: its task 65 names condition 501, quest 122 in state 2.
+static uint32_t quest_waits_for(uint64_t data, uint64_t purpose_row) {
+    uint64_t task = quest_row(data, TAB_QST_TASK, quest_u(purpose_row + 6, 2), NULL);
+    for (int k = 0; task && k < 4; k++) {
+        uint64_t slot = task + 5 + 11ull * k;
+        if (quest_u(slot, 1) != 11) continue;
+        uint64_t row = quest_row(data, TAB_QST_TASK_COND, quest_u(slot + 1, 2), NULL);
+        uint64_t cond = row ? quest_row_hashed(data, TAB_FLD_COND_LIST, quest_u(row + 4, 4)) : 0;
+        uint64_t quest = cond && quest_u(cond + 4, 1) == 3 ? quest_row(data, TAB_FLD_COND_QUEST, quest_u(cond + 5, 2), NULL) : 0;
+        if (quest && quest_u(quest + 4, 2)) return quest_u(quest + 4, 2);
+    }
+    return 0;
+}
+
 // The active main-story quest whose purposes lead to the one whose CallEventA is `wanted` (NULL: the next one that
 // has an event) with no other event on the way: its entry in the quest manager, 0 for none. `path` gets the
 // purposes from the quest's current one to that one, `steps` their number.
+// A main-story purpose that waits for another quest (quest_waits_for) is played through that quest while it is
+// active: the entry and the path are then that quest's. In run cont49 the leader's game equipped the gem of "Riku and
+// Manana" (quest 122) in its lesson, on Noah; on the members' games the lesson ended unplayed (menu_lesson_release),
+// the purpose "Equip the crafted gem." (736) stayed, and the catch-up walked past it to Chapter 2's next scene.
 // The active quests: an unordered_map at +0x58, first node at +0x70; node +0 next, +0x10 quest id, and the
 // entry inline at +0x18: +0 quest id (u32), +8 current purpose (u32), +0x10 four task objects.
 static uint64_t quest_reach(uint64_t qm, uint64_t data, const char *wanted, uint32_t path[QUEST_STEPS_MAX], int *count) {
@@ -627,6 +664,14 @@ static uint64_t quest_reach(uint64_t qm, uint64_t data, const char *wanted, uint
         uint64_t e = node + 0x18, quest = quest_row(data, TAB_QST_LIST, quest_u(e, 4), NULL);
         if (!quest || quest_u(quest + 6, 1) != 0) continue;            // QST_List +6 QuestCategory: 0 = main story
         uint32_t p = quest_u(e + 8, 4);
+        uint64_t now_row = quest_row(data, TAB_QST_PURPOSE, p, NULL);
+        uint32_t via = now_row ? quest_waits_for(data, now_row) : 0;
+        for (uint64_t n = via ? world_rd64(qm + 0x70) : 0, g = 0; n && g < 1024; n = world_rd64(n), g++)
+            if (quest_u(n + 0x10, 4) == via) {
+                e = n + 0x18;
+                p = quest_u(e + 8, 4);
+                break;
+            }
         for (steps = 0; steps < QUEST_STEPS_MAX; steps++) {
             uint64_t row = quest_row(data, TAB_QST_PURPOSE, p, &strings);
             if (!row) break;
@@ -667,7 +712,8 @@ static int quest_stop(const char *why, const char *event, int done) {
     return done;
 }
 
-// Completes the purposes of the active main-story quest up to and including the one whose CallEventA is `event`
+// Completes the purposes of the active main-story quest (or of the quest its purpose waits for, quest_reach) up to and
+// including the one whose CallEventA is `event`
 // (NULL: the next one that has an event),
 // when every purpose before it has no event of its own. The game then starts the event itself at its next quest
 // update. Call from the world tick, in the field. Returns the number of purposes completed.
@@ -778,7 +824,7 @@ static int quest_step_complete(Cpu *c, uint64_t g, const char *event, uint32_t u
         }
         if (code > 2 && i + 1 < steps) return quest_stop("the purpose waits for its event", event, done);
     }
-    rt_log("mp: completed %d main-story purposes so this game's quest starts %s", done, event);
+    rt_log("mp: completed %d purposes of quest %u (the main story's way) so this game's quest starts %s", done, quest_u(entry, 4), event);
     return done;
 }
 
@@ -1073,6 +1119,8 @@ static void access_gate(Cpu *c, uint64_t g, int party, int field, int pressed, u
                loading, standby, MP_ACCESS_STALE_MS / 1000);
 }
 
+uint16_t mp_story_point(void) { return story.point; }
+
 void mp_story_cancel_join(void) {
     if (story.join_active) {
         story.join_active = 0;
@@ -1135,12 +1183,19 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
 
     story.played = (uint8_t)playing;
 
-    if (playing && events && end > 8 && end != world_rd64(events + 0xb48 + 0x58)) {
-        uint64_t item = world_rd64(end - 8);
-        if (item) {
-            const char *ev = (const char *)(uintptr_t)rt_call(c, MOD_MAIN_BASE + FN_EVENT_NAME, 1, item);
-            if (ev) snprintf(me->event, sizeof me->event, "%s", ev);
-        }
+    // The event's name: the newest queued event that is neither on standby (+0x18) nor over (+0x1a), as world.c
+    // world_event_players reads them. An event loaded ahead of its trigger waits at the end of the queue: in run
+    // cont50 Bea's game played sq000304f with sq000305f on standby behind it, the pose named sq000305f, and Cal's game,
+    // whose quest led there, joined that scene and finished its own gem step for it.
+    uint64_t first = events ? world_rd64(events + 0xb48 + 0x58) : 0;
+    for (uint64_t at = end, k = 0; playing && first && at > first && k < 64; k++) {
+        at -= 8;
+        uint64_t item = world_rd64(at);
+        uint8_t wait[3] = {1, 0, 1};
+        if (!item || !plat_mem_read(item + 0x18, wait, sizeof wait) || wait[0] || wait[2]) continue;
+        const char *ev = (const char *)(uintptr_t)rt_call(c, MOD_MAIN_BASE + FN_EVENT_NAME, 1, item);
+        if (ev) snprintf(me->event, sizeof me->event, "%s", ev);
+        break;
     }
     if (playing && !me->event[0]) {
         if (!new_event && story.last[0]) snprintf(me->event, sizeof me->event, "%s", story.last);

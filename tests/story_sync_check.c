@@ -11,7 +11,13 @@ static float local_x;
 // game_data reaches the game's table pointers (SYS_DATA + 0x23a000 + 0x1480, one per table id).
 static uint8_t page[0x1000], game_data[0x23a000 + 0x1480 + 8 * 0x100];
 static const char *local_event;   // the name the game gives the event it plays; NULL: none, the pose says "#id"
-static uint64_t event_system[(0xb48 + 0x68) / 8], event_queue[1] = {1};
+// The event queue: items with the standby byte at +0x18 and the over byte at +0x1a. One item, the one that plays, unless
+// a check puts an event on standby behind it (queue_len 2; the name of item 1 is standby_event).
+static uint8_t event_items[2][0x20];
+static uint64_t event_system[(0xb48 + 0x68) / 8], event_queue[2] = {(uintptr_t)event_items[0], (uintptr_t)event_items[1]};
+static int queue_len = 1;
+static const char *standby_event;
+static char last_event[64];   // the event name of the last Tick's pose
 static uint8_t *quest_manager;    // a quest manager for Check_Quest_Steps, NULL for a game without one
 static const char *logged;   // the last log line's format
 static uint32_t local_set;
@@ -77,7 +83,13 @@ int plat_mem_read(uint64_t at, void *dst, size_t size) {
 uint64_t rt_call(Cpu *c, uint64_t function, int count, ...) {
     if (function == MOD_MAIN_BASE + FN_STORY) return point;
     if (function == MOD_MAIN_BASE + 0xd22464) return theater_playing;
-    if (function == MOD_MAIN_BASE + FN_EVENT_NAME) return (uintptr_t)local_event;
+    if (function == MOD_MAIN_BASE + FN_EVENT_NAME) {
+        va_list args;
+        va_start(args, count);
+        uint64_t item = va_arg(args, uint64_t);
+        va_end(args);
+        return (uintptr_t)(item == (uintptr_t)event_items[1] ? standby_event : local_event);
+    }
     if (gimmick_test) {
         va_list args;
         va_start(args, count);
@@ -101,7 +113,7 @@ uint64_t rt_call(Cpu *c, uint64_t function, int count, ...) {
     assert(function == MOD_MAIN_BASE + FN_EVENTS);
     if (!local_event) return 0;
     event_system[(0xb48 + 0x58) / 8] = (uintptr_t)&event_queue[0];   // one queued event, the one that plays
-    event_system[(0xb48 + 0x60) / 8] = (uintptr_t)&event_queue[1];
+    event_system[(0xb48 + 0x60) / 8] = (uintptr_t)&event_queue[queue_len];
     return (uintptr_t)event_system;
 }
 
@@ -114,6 +126,7 @@ static void Tick(uint32_t id, unsigned flags) {
     mp_story_share(NULL, 0, &view, &local, &taken, &buttons);
     guest_held = taken ? buttons : held;
     local_set = local.set;
+    memcpy(last_event, local.event, sizeof last_event);
     if (theater_playing && id) assert(!local.event_id && !local.event[0] && (local.flags & MP_POSE_PAUSED));
     else assert(local.event_id == id && (!id || local.event_held == guest_held));
 }
@@ -439,6 +452,29 @@ static void Check_Talks(void) {
     Tick(0, 0);
 }
 
+// The pose names the event that plays, not one loaded behind it on standby (run cont50: Bea's game played sq000304f
+// with sq000305f on standby at the end of the queue, and the pose named sq000305f), nor one that is over.
+static void Check_Standby_Event_Name(void) {
+    memset(&story, 0, sizeof story);
+    local_event = "sq000304f";
+    standby_event = "sq000305f";
+    queue_len = 2;
+    event_items[1][0x18] = 1;
+    Tick(16032, 0);
+    assert(!strcmp(last_event, "sq000304f"));
+    event_items[1][0x18] = 0;   // started: it is the one that plays now
+    Tick(16033, 0);
+    assert(!strcmp(last_event, "sq000305f"));
+    event_items[1][0x1a] = 1;   // over: the one before it names the event
+    Tick(16033, 0);
+    assert(!strcmp(last_event, "sq000304f"));
+    event_items[1][0x1a] = 0;
+    queue_len = 1;
+    local_event = standby_event = NULL;
+    Tick(0, 0);
+    memset(&story, 0, sizeof story);
+}
+
 // A scene a quest step starts (QST_Purpose CallEventA) is joined only by a game whose main-story quest leads to that
 // step. A game that finished the step in an earlier session is at the same story point and stays where it is (run
 // cont24: the leader was moved 150 m to members who were steps behind). A scene no quest starts is joined as before.
@@ -502,6 +538,84 @@ static void Check_Quest_Steps(void) {
         assert(placements == placed + cases[k].joins && !logged);
         mp_story_cancel_join();
     }
+    quest_manager = NULL;
+    memset(&story, 0, sizeof story);
+    *peer = before;
+    Tick(0, 0);
+}
+
+// A main-story purpose that waits for another quest is played through that quest (mp_sync.c quest_reach): purpose 100
+// of quest 7 has a Condition task whose condition is the state of quest 8 (QST_Task -> QST_TaskCondition -> the
+// FLD_ConditionList row of that id hash -> FLD_ConditionQuest), and quest 8, active at purpose 103, starts sq000305f.
+// A member's sq000305f is joined while quest 8 is active (run cont49: the members' "Riku and Manana", quest 122, held
+// the gem purpose that Chapter 2 waits for); with quest 8 not active it is not, as no purpose of quest 7 starts it.
+static void Check_Quest_Through_Waited_Quest(void) {
+    uint32_t *entry = Quest_Setup();
+    static uint32_t purposes[0x80];
+    static uint8_t tasks[0x40 + 0x40], conds[0x40 + 12], list[0x40 + 2 * 16], quest_conds[0x40 + 40];
+    static uint64_t tasks_object[4], conds_object[4], list_object[4], quest_conds_object[4], node2[8];
+    uint64_t *slots = (uint64_t *)(game_data + 0x23a000 + 0x1480);
+    uint64_t purposes_before = slots[TAB_QST_PURPOSE];
+    // The purposes of Quest_Setup with a fourth, 103 (quest 8), and a task for 100.
+    memcpy(purposes, (void *)(uintptr_t)((uint64_t *)(uintptr_t)purposes_before)[3], sizeof purposes);
+    purposes[3] = 4;
+    uint8_t *rows = (uint8_t *)purposes + 0x40;
+    strcpy((char *)purposes + 0x80 + 0x20, "sq000305f");
+    memcpy(rows + 6, (uint16_t[]){1}, 2);                                   // purpose 100: task 1
+    memcpy(rows + 0x30 + 0xa, (uint32_t[]){0x20}, 4);                       // purpose 103 starts sq000305f
+    static uint64_t purposes_object[4];
+    purposes_object[3] = (uintptr_t)purposes;
+    // Table headers as quest_row reads them (u32 words): [3] rows, [4] first id, [8] row data, [9] row size.
+    uint32_t *th = (uint32_t *)tasks;
+    th[3] = 1, th[4] = 1, th[8] = 0x40, th[9] = 0x40;
+    tasks[0x40 + 5] = 11;                                                   // task 1, slot 0: Condition 1, branch A
+    memcpy(tasks + 0x40 + 6, (uint16_t[]){1}, 2);
+    tasks[0x40 + 10] = 1;
+    th = (uint32_t *)conds;
+    th[3] = 1, th[4] = 1, th[8] = 0x40, th[9] = 12;
+    memcpy(conds + 0x40 + 4, (uint32_t[]){0x4070e1b4}, 4);                 // TargetID: a condition's id hash
+    th = (uint32_t *)list;
+    th[3] = 2, th[4] = 500, th[8] = 0x40, th[9] = 16;
+    memcpy(list + 0x40, (uint32_t[]){0x11111111}, 4);                      // condition 500: another hash
+    memcpy(list + 0x50, (uint32_t[]){0x4070e1b4}, 4);                      // condition 501: a quest's state, row 43
+    list[0x50 + 4] = 3;
+    memcpy(list + 0x50 + 5, (uint16_t[]){43}, 2);
+    th = (uint32_t *)quest_conds;
+    th[3] = 1, th[4] = 43, th[8] = 0x40, th[9] = 40;
+    memcpy(quest_conds + 0x40 + 4, (uint16_t[]){8}, 2);                    // quest 8
+    tasks_object[3] = (uintptr_t)tasks, conds_object[3] = (uintptr_t)conds;
+    list_object[3] = (uintptr_t)list, quest_conds_object[3] = (uintptr_t)quest_conds;
+    slots[TAB_QST_PURPOSE] = (uintptr_t)purposes_object;
+    slots[TAB_QST_TASK] = (uintptr_t)tasks_object;
+    slots[TAB_QST_TASK_COND] = (uintptr_t)conds_object;
+    slots[TAB_FLD_COND_LIST] = (uintptr_t)list_object;
+    slots[TAB_FLD_COND_QUEST] = (uintptr_t)quest_conds_object;
+    uint64_t *node = (uint64_t *)entry - 3;                                 // Quest_Setup's node for quest 7
+    uint32_t *entry2 = (uint32_t *)&node2[3];
+    node2[2] = entry2[0] = 8;
+    entry2[2] = 103;
+    entry[2] = 100;
+    MpPose *peer = &view.peers[0].pose, before = *peer;
+    for (int active = 1; active >= 0; active--) {
+        node[0] = active ? (uintptr_t)node2 : 0;
+        memset(&story, 0, sizeof story);
+        held = 0, local_x = 0;
+        peer->event_id = 0;
+        peer->event[0] = 0;
+        Tick(0, 0);
+        peer->story = point;
+        peer->pos[0] = 4.0f;
+        peer->event_id = 16050;
+        strcpy(peer->event, "sq000305f");
+        int placed = placements;
+        logged = NULL;
+        Tick(0, 0);
+        assert(placements == placed + active && !!story.with[0] == active && logged);
+        mp_story_cancel_join();
+    }
+    node[0] = 0;
+    slots[TAB_QST_PURPOSE] = purposes_before;
+    slots[TAB_QST_TASK] = slots[TAB_QST_TASK_COND] = slots[TAB_FLD_COND_LIST] = slots[TAB_FLD_COND_QUEST] = 0;
     quest_manager = NULL;
     memset(&story, 0, sizeof story);
     *peer = before;
@@ -847,7 +961,9 @@ int main(void) {
     Check_Skip_Ends(0);
     Check_Skip_Ends(1);
     Check_Talks();
+    Check_Standby_Event_Name();
     Check_Quest_Steps();
+    Check_Quest_Through_Waited_Quest();
     Check_Catch_Up_Bound();
     Check_Catch_Up_After_Menu();
     Check_Gimmick_Events();
