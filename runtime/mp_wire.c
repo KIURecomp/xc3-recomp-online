@@ -215,6 +215,17 @@ int mp_tutorial_action_get(MpTutorialAction *action, MpIn *in) {
     return size >= 0 && action->map && action->enemy && action->tutorial && action->slot < MP_CHARS && mp_get_done(in);
 }
 
+void mp_tutorial_step_put(MpOut *out, const MpTutorialStep *passed) {
+    put_u16(out, passed->tutorial);
+    put_u16(out, passed->step);
+}
+
+int mp_tutorial_step_get(MpTutorialStep *passed, MpIn *in) {
+    passed->tutorial = get_u16(in);
+    passed->step = get_u16(in);
+    return passed->tutorial && mp_get_done(in);
+}
+
 static void status_put(MpOut *o, const MpEffect *s) {
     uint8_t app = s->applier < MP_CHARS ? s->applier : 0x0fu;
     uint8_t meta = app | (s->param1 ? 0x10u : 0u) | (s->param2 ? 0x20u : 0u);
@@ -865,6 +876,7 @@ void mp_party_put(MpOut *o, const MpParty *p) {
 
 int mp_party_get(MpParty *p, MpIn *in) {
     MpParty t = {0};
+    memset(t.claim, -1, sizeof t.claim);   // the relay's own: not on the wire
     t.n = mp_get_u8(in);
     if (t.n > MP_PLAYERS) return 0;
     if (t.n) {

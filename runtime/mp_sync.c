@@ -47,6 +47,10 @@ typedef struct {
     uint32_t tutorial_handoff_map;
     int tutorial_battle;
     uint16_t lesson_id, lesson_step;   // the lesson run the kept party reports are counted against, 0 for none
+    uint16_t shared_id, shared_step;   // the battle lesson whose progress lesson_share tells the party, and its step
+    uint8_t shared_tasks;              // a step of it from shared_step on waits for the fight (lesson_tasks_left)
+    uint32_t follow_key;               // lesson id << 16 | step: the step lesson_follow watches, and since when
+    uint64_t follow_since;
 } StoryState;
 
 typedef struct {
@@ -217,14 +221,134 @@ static void lesson_receive(Cpu *c, uint64_t g, const MpPose *me, int staged) {
     }
 }
 
+// ---- following the party through a battle lesson
+//
+// A battle lesson runs on every member's game, and many of its steps wait for what one character does or for the
+// fight: an Art of Mio's; her Arts gauge recharged (lesson 8 step 25 asks whether the leader's Butterfly Blade is
+// ready, main+0x19f31c, which on a game whose leader is another member's character it never is); the enemy toppled
+// and dazed by orders to Lanz and Eunie (lesson 7); the fight won. On a member's game that does not hold the
+// character, the character is the holder's puppet, and the enemy is held at a tenth of its health until the steps are
+// done. Each game therefore tells the party the furthest step of its battle lesson that it passed and, once the
+// lesson's own last steps ran, that it ended (lesson_share); a step of those kinds that another member passed passes
+// here too (lesson_follow).
+//
+// The lesson's update (main+0xe559a8) calls the current step's update (vtable +0x10). When that returns 1 it calls the
+// step's finish (vtable +0x18), adds 1 to the step at lesson+0x58 and goes on to the next step in the same frame.
+#define STEP_OBJECTIVE 0xe5e7d4ull   // a task with a panel line: its test (vtable +0x58), then +0x60 ticks the line
+#define STEP_CHECK     0xd8320cull   // a check of the lesson's own (a lambda), such as "the enemy is toppled"
+#define STEP_FIGHT_END 0xe5e404ull   // waits until the world's state word (+0xe8) has none of its bits (0x40: a fight)
+#define LESSON_STEPS_MAX 0x1000
+
+// What a lesson step waits for: the update above that it has, or 0 for a step that is the local player's or passes on
+// its own (a tips card, a timer, a panel, a voice line, a menu operation, the approach, the weapon draw) and for the
+// lesson's last step, its end. `object` gets the step.
+static uint64_t lesson_step(uint64_t lesson, uint32_t step, uint64_t *object) {
+    uint64_t steps = world_rd64(lesson + 0x38), end = world_rd64(lesson + 0x40);
+    if (!steps || end <= steps || (end - steps) / 8 > LESSON_STEPS_MAX || step + 1 >= (end - steps) / 8) return 0;
+    uint64_t at = world_rd64(steps + 8ull * step), methods = at ? world_rd64(at) : 0, update = methods ? world_rd64(methods + 0x10) : 0;
+    if (object) *object = at;
+    if (update == MOD_MAIN_BASE + STEP_OBJECTIVE || update == MOD_MAIN_BASE + STEP_CHECK || update == MOD_MAIN_BASE + STEP_FIGHT_END)
+        return update - MOD_MAIN_BASE;
+    return 0;
+}
+
+// Whether a step from `step` on waits on the fight; 1 too while the steps cannot be read.
+static int lesson_tasks_left(uint64_t lesson, uint32_t step) {
+    uint64_t steps = world_rd64(lesson + 0x38), end = world_rd64(lesson + 0x40);
+    if (!steps || end <= steps || (end - steps) / 8 > LESSON_STEPS_MAX) return 1;
+    for (uint32_t i = step; i < (end - steps) / 8; i++)
+        if (lesson_step(lesson, i, NULL)) return 1;
+    return 0;
+}
+
+// The active lesson unless it is the menu lesson (the manager's menu block holds it, menu_lesson): those are each
+// player's own.
+static uint64_t battle_lesson(uint64_t g, uint16_t *id, uint16_t *step) {
+    uint64_t lesson = active_lesson(g, id, step);
+    return lesson && world_rd64(mp_game_system(g, SYS_TUTORIAL) + 0xa8) != lesson ? lesson : 0;
+}
+
+// The health floor a battle lesson holds its enemy at: the byte at +4 of the block at main+0x1b8cad8, which the HP
+// floor getter (main+0x2063b0) reads while a lesson exists. The lesson's own release step writes 0 there
+// (main+0x19f2e8).
+static void lesson_floor_lift(void) {
+    uint64_t block = world_rd64(MOD_MAIN_BASE + 0x1b8cad8);
+    if (block) *(uint8_t *)(uintptr_t)(block + 4) = 0;
+}
+
+// Tells the party how far this game's battle lesson came: at each move of its step, the step before the new one. A
+// lesson is gone when the manager ends it after its last step (main+0xe634cc) and when a lost fight or lesson_release
+// gives it up. In every battle lesson the steps after the last one that waits on the fight include a timer, which
+// takes frames, so a lesson last seen past that step ended; one last seen with such a step ahead was given up, and is
+// not told as ended.
+static void lesson_share(uint64_t g) {
+    uint16_t id = 0, step = 0;
+    uint64_t lesson = battle_lesson(g, &id, &step);
+    if (!lesson || id != story.shared_id) {
+        if (story.shared_id && !story.shared_tasks) mp_client_tutorial_step(story.shared_id, MP_LESSON_ENDED);
+        story.shared_id = lesson ? id : 0;
+        story.shared_step = 0;
+        story.shared_tasks = lesson ? (uint8_t)lesson_tasks_left(lesson, 0) : 0;
+    }
+    if (!lesson || step == story.shared_step) return;
+    if (step > story.shared_step) mp_client_tutorial_step(id, (uint16_t)(step - 1));
+    story.shared_step = step;   // back too: a lost fight starts the lesson over, and its steps are told again
+    story.shared_tasks = (uint8_t)lesson_tasks_left(lesson, step);
+}
+
+#define LESSON_FOLLOW_NS (2ull * SEC_NS)   // a step another member passed gets this long to pass here on its own
+
+// A step of this game's battle lesson that waits on the fight, and that another party member's lesson passed or ended
+// after, passes here as the lesson passes it: an objective ticks its panel line by its own success method, then the
+// step's finish runs and the lesson goes to the next step, whose update the game runs in its next frame. The step
+// first gets LESSON_FOLLOW_NS to pass on its own, on the holder's Art reports (lesson_receive) or this player's play.
+// The steps members passed stay for the session, like their Art reports: a member who reaches the step later, in its
+// own copy of the fight, passes it too. Once no step ahead waits on the fight, the health floor is lifted as
+// lesson_release lifts it (the lesson's own release step, which comes before the wait for the fight's end, has
+// lifted it already).
+static void lesson_follow(Cpu *c, uint64_t g, const MpPose *me) {
+    uint16_t id = 0, step = 0;
+    uint64_t now = plat_now_ns(), lesson = (me->flags & MP_POSE_BATTLE) ? battle_lesson(g, &id, &step) : 0;
+    uint32_t key = lesson ? (uint32_t)id << 16 | step : 0;
+    if (key != story.follow_key) {
+        story.follow_key = key;
+        story.follow_since = now;
+        return;
+    }
+    uint64_t object = 0, kind = lesson ? lesson_step(lesson, step, &object) : 0;
+    char who[MP_NAME] = "";
+    if (!kind || !object || mp_elapsed_ns(now, story.follow_since) < LESSON_FOLLOW_NS || !mp_client_tutorial_passed(id, step, NULL, who))
+        return;
+    // Only an objective's vtable reaches +0x60; the other kinds end at their finish.
+    uint64_t methods = world_rd64(object), finish = world_rd64(methods + 0x18);
+    uint64_t success = kind == STEP_OBJECTIVE ? world_rd64(methods + 0x60) : 0;
+    if (!finish || (kind == STEP_OBJECTIVE && !success)) return;
+    if (kind == STEP_OBJECTIVE) rt_call(c, success, 1, object);
+    rt_call(c, finish, 1, object);
+    uint32_t next = (uint32_t)step + 1;
+    memcpy((void *)(uintptr_t)(lesson + 0x58), &next, sizeof next);
+    int last = !lesson_tasks_left(lesson, next);
+    if (last) lesson_floor_lift();
+    rt_log("mp: lesson %u step %u passes here: %s passed it (%s, %.1f s on it here%s)", id, step, who,
+           kind == STEP_OBJECTIVE ? "a task" : kind == STEP_CHECK ? "a check of the fight" : "the wait for the fight's end",
+           (double)mp_elapsed_ns(now, story.follow_since) / (double)SEC_NS, last ? "; nothing ahead waits on the fight, the health floor is lifted" : "");
+}
+
 #define LESSON_RELEASE_NS (20ull * SEC_NS)   // a lesson step nobody can complete for this long is ended
 
-// A battle lesson counts only Noah's arts and holds its enemy at a tenth of its health until its steps are done. A
-// party member who does not hold Noah and whose Noah holder is past the lesson (further in the story, on another map,
-// or out of the fight: a member who loaded an older save, say) can never finish it. The lesson's own last step sets
-// the byte at lesson+0x79 (main+0xd7cba4); the tutorial manager then marks the lesson done, closes its panel and
-// frees the controls (main+0xe634cc). The health floor (the byte at +4 of the block at main+0x1b8cad8, read by
-// main+0x2063b0) is lifted with it, as the lesson's own release point does.
+// A battle lesson counts the arts of one character (Noah's in chapter 1, Mio's Butterfly Blade in chapter 2) and holds
+// its enemy at a tenth of its health until its steps are done. A party member who does not hold that character
+// finishes it only on the reports of the member who does (lesson_receive). Which character a step needs is not known
+// here, so the step waits while any other member who holds a playable character (mp_lesson_waits) is in this fight,
+// at this story point or behind it. When none is (they are further in the story, on another map, or out of the fight;
+// or the story has taken the lesson's character from everyone, as chapter 2 takes Noah) and the step has not moved for
+// LESSON_RELEASE_NS, the lesson ends. A member whose own run of this lesson ended (lesson_share told so) does not count
+// as in this fight: the battle they are in near this game is another one, and nothing they do passes this step. A
+// member who alone holds playable characters is the one to do it, and keeps it. This is the net under lesson_follow,
+// for a step no member passed.
+// The lesson's own last step sets the byte at lesson+0x79 (main+0xd7cba4); the tutorial manager then marks the lesson
+// done, closes its panel and frees the controls (main+0xe634cc). The health floor is lifted with it
+// (lesson_floor_lift), as the lesson's own release point does.
 static void lesson_release(Cpu *c, uint64_t g, const MpPose *me) {
     static MpView view;
     static uint64_t since, looked;
@@ -239,19 +363,33 @@ static void lesson_release(Cpu *c, uint64_t g, const MpPose *me) {
     if (mp_elapsed_ns(now, looked) < SEC_NS) return;
     looked = now;
     mp_client_view(&view);
-    int mine = mp_me_in(&view.party), holder = mine >= 0 ? view.party.owner[0] : -1;
-    const MpPose *noah = holder >= 0 && holder != mine ? mp_find_party_peer(&view, me->map, me->pos, holder) : NULL;
+    int mine = mp_me_in(&view.party), fighting = 0;
+    unsigned waits = mp_lesson_waits(&view.party, mine), ended = 0;
     uint16_t point = (uint16_t)rt_call(c, MOD_MAIN_BASE + FN_STORY, 1, g + 0x208);
-    if (mine < 0 || holder < 0 || holder == mine || (noah && noah->story <= point && (noah->flags & MP_POSE_BATTLE))) {
+    for (int u = 0; u < view.party.n && !fighting; u++) {
+        const MpPose *peer = u != mine && (waits >> u & 1) ? mp_find_party_peer(&view, me->map, me->pos, u) : NULL;
+        fighting = peer && peer->story <= point && (peer->flags & MP_POSE_BATTLE);
+        if (fighting && mp_client_tutorial_passed(id, MP_LESSON_ENDED, view.party.m[u].name, NULL)) {
+            ended |= 1u << u;
+            fighting = 0;
+        }
+    }
+    if (mine < 0 || (waits >> mine & 1) || fighting) {
         since = now;
         return;
     }
     if (mp_elapsed_ns(now, since) < LESSON_RELEASE_NS) return;
-    uint64_t block = world_rd64(MOD_MAIN_BASE + 0x1b8cad8);
-    if (block) *(uint8_t *)(uintptr_t)(block + 4) = 0;
+    lesson_floor_lift();
     *(uint8_t *)(uintptr_t)(lesson + 0x79) = 1;
     since = now;
-    rt_log("mp: lesson %u ends at step %u: it counts Noah's actions, and %s is not in this fight", id, step, view.party.m[holder].name);
+    char who[MP_PLAYERS * (MP_NAME + 2)] = "", done[MP_PLAYERS * (MP_NAME + 2)] = "";
+    for (int u = 0, n = 0, d = 0; u < view.party.n; u++) {
+        if (waits >> u & 1) n += snprintf(who + n, sizeof who - (size_t)n, "%s%s", n ? ", " : "", view.party.m[u].name);
+        if (ended >> u & 1) d += snprintf(done + d, sizeof done - (size_t)d, "%s%s", d ? ", " : "", view.party.m[u].name);
+    }
+    rt_log("mp: lesson %u ends at step %u after %u s: it counts one character's actions, and no member who holds one (%s) is in this fight%s%s%s",
+           id, step, (unsigned)(LESSON_RELEASE_NS / SEC_NS), *who ? who : "nobody",
+           *done ? " (in another battle after this lesson ended for them: " : "", done, *done ? ")" : "");
 }
 
 // ---- menu lessons in a party
@@ -362,8 +500,10 @@ static void spectator_fight(Cpu *c, uint64_t g, const MpPose *me) {
 
 void mp_tutorials_tick(Cpu *c, uint64_t g, const MpPose *me, int staged) {
     lesson_receive(c, g, me, staged);
+    lesson_share(g);
     menu_lesson_release(g, staged);
     if (!staged) {
+        lesson_follow(c, g, me);
         lesson_release(c, g, me);
         spectator_fight(c, g, me);
     }

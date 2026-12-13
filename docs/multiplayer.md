@@ -35,6 +35,29 @@ Leaving returns your roster to you. Disconnecting releases your characters to th
 Each campaign has six directly playable characters. In the base game the holder of the seventh slot chooses the
 AI-controlled Hero. If all your characters are unavailable, you spectate and can change whom you watch from **Online**.
 
+Each character stays claimed by the player who received it when they joined, or through a trade or gift. When the
+story removes and later returns characters, each one goes back to its claimant, even if another player is controlling
+it. This happens after a battle if the current holder is fighting. A character that is new to the party is claimed by
+the player who claims its Ouroboros partner, or else by the player with the fewest claims. The result does not depend
+on which game reports the character first. Players with no claimed characters present spectate.
+
+Every character in a member's game has one holder, whose game runs its AI. If the claimant's game does not have the
+character, another member holds it temporarily. A trade request for a character that no game has claims it. The
+automated tests use these requests, but **Online** lists only characters that are present.
+
+The story changes the party on each game a few seconds apart, and a game reports its party only between scenes. While
+a member's game is changing its party, what it lacks counts as a report still to come. A game is changing its party
+while it plays a story scene (for up to 20 seconds of one scene) or loads a map, and for 3 seconds after that and after
+its party or story point changes. During that time its player keeps the characters they hold, and a character the
+story brings goes straight to its claimant. When the game has settled, a character it still lacks goes to a member
+whose game has it and has settled. While every game that has the character is still changing its party, the holder
+keeps it. A character therefore does not pass through other players' hands during a story change, and its control
+and fade change once.
+
+The relay logs every change of holder or claim in the host's log, once, as
+`mp: party of <leader>: <character> goes from <member> to <member>: <reason> (<event>)`. A holder who keeps a character
+their game has just left out is logged once as `<character> stays with <member>: ... held through the change`.
+
 ## Who you see
 
 Every game has the whole party. A character that another member plays is shown where that member has it while they
@@ -108,6 +131,13 @@ own money.
   holder's action counts for party members on the same lesson and enemy. Each game keeps these actions while it
   is in the party, so a member who reaches that lesson step later, alone with its own copy of the enemy, has it
   completed too. A player who joins the party after the holder's lesson has none of them.
+- Each game also tells the party how far its battle lesson has come, and when the lesson ended. Some steps wait on
+  one character or on the fight: an Arts gauge recharged, an enemy toppled or dazed, the battle won. When another
+  member's game has already passed such a step, it passes on yours two seconds after you reach it, the way the
+  lesson itself passes it. This also works when you reach the step later, in your own copy of the fight. A battle
+  lesson step ends for a party member after 20 seconds without progress if no other member who holds a playable
+  character is in that fight. A member whose own lesson has ended does not count, even if their next battle is
+  next to yours. A member who is the only one holding playable characters keeps the step.
 - Menu lessons run on each game. The equip lesson ("Have Noah equip your new Bronze Temple Guard") shows Noah on
   every game; where his holder already wears the accessory, choosing it counts as the lesson's equip. A menu
   lesson step that takes twelve presses of A over 30 seconds without moving is ended for a party member, so the
@@ -162,7 +192,11 @@ For the tests, see [building.md](building.md#checks). The networking design draw
 
 Use `XC3_MP_INVITE=<name>[,name...]` on the host and `XC3_MP_ACCEPT=1` on joiners to form a party.
 `XC3_MP_TRADE="<want> <give>..."`, `XC3_MP_HAS=<bits>`, `XC3_MP_FOLLOW=1` and `XC3_MP_WATCH=1` exercise
-trades, roster allocation, travel and spectator switching. For battle and story tests, use `XC3_MP_LURE=<frame>`,
+trades, roster allocation, travel and spectator switching. `XC3_MP_TRADE` wants remain active for the whole run. Before
+the player invites or accepts, the test sends every want to the relay. The party then gives the player each wanted
+character that is present and that no other member chose by a trade, a gift or a want, instead of a fair share of the
+others, and claims each wanted character that is absent. In a party, for each want, the test asks for it once while
+no member's game has the character, which claims it. For battle and story tests, use `XC3_MP_LURE=<frame>`,
 `XC3_MP_TOUGH=1`, `XC3_MP_AUTOPILOT=1`, `XC3_MP_LINK=<slot>`, `XC3_MP_CHAIN=<ticks>`,
 `XC3_MP_TUTORIAL=<id>` or `XC3_MP_EVENT=<name>`. `XC3_NAV_PATH=<file>` follows waypoints from
 `tools/nav_path.py`. `XC3_NAV_LOG=1` logs the player's position.

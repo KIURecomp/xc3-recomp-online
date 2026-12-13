@@ -1,6 +1,7 @@
 // The multiplayer relay (mp.h, docs/multiplayer.md): `xc3.exe --relay` runs no game. It accepts players, keeps the
 // parties (mp_party.c) and answers their requests: invite, accept, leave, trade, and each player's state. A listener
-// thread, with a reader and a queued writer for each player.
+// thread, with a reader and a queued writer for each player, and a clock that places again the characters held
+// through a member's change of party once that member's game has settled (party_settling).
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +28,8 @@ typedef struct {
     PlatSock s;
     uint64_t hello_by;                // its hello is due by then
     char peer[64], invite[MP_NAME];   // invite: who invited this player last, "" none
-    MpMember me;                      // name, has, current, busy; mode below
+    MpMember me;                      // name, has, current, busy, the wants it told while in no party; mode below
+    MpSettle settle;                  // whether its game is changing its party now (scenes, loads, story steps)
     uint32_t map;                     // most recent pose, 0 while unloaded
     uint32_t client_bit;
     uint64_t pose_at;
@@ -67,8 +69,10 @@ static int party_used[CLIENTS / 2], pending;
 static char password[MP_NAME];
 static PlatSock listen_sock = PLAT_SOCK_NONE;
 static PlatSock udp_sock = PLAT_SOCK_NONE;
-static PlatThread *accept_thread, *udp_thread;
+static PlatThread *accept_thread, *udp_thread, *clock_thread;
+static PlatCond clock_wake = PLAT_COND_INIT;
 static int relay_stop;
+enum { CLOCK_MS = 250 };   // how often the clock looks for members whose games have settled
 
 static Client *by_name(const char *name) {
     for (int i = 0; i < CLIENTS; i++)
@@ -210,6 +214,59 @@ static void send_no_party(Client *c) {
     reply(c, MP_PARTY, &o);
 }
 
+// One line in the log for every character whose holder or claimant changed (mp_party_change says why), and the event
+// that changed it: the relay is where every change of hands happens, so each is said once, here.
+static void roster_said(const MpParty *before, const MpParty *after, const char *event) {
+    char line[320];
+    if (after->n < 2) return;   // a party of one has ended
+    for (int ch = 0; ch < mp_chars(after->mode); ch++)
+        if (mp_party_change(before, after, ch, line, sizeof line)) rt_log("mp: party of %s: %s (%s)", after->m[0].name, line, event);
+}
+
+// 1 when the members see a different roster: a holder or a share changed (claims and settling are the relay's own).
+static int roster_moved(const MpParty *a, const MpParty *b) {
+    if (memcmp(a->owner, b->owner, sizeof a->owner)) return 1;
+    for (int i = 0; i < a->n; i++)
+        if (a->m[i].share != b->m[i].share) return 1;
+    return 0;
+}
+
+// Which members of party k have games changing their party now (mp_settling, from their reports), set on the roster.
+// A member whose game has settled gets the characters held or claimed through the change placed again
+// (mp_party_settling): one its game still lacks goes to a member whose game has it. Called before every state report
+// and by the clock, so that happens within CLOCK_MS of the settling time running out, also while no game reports.
+static void party_settling(int k, uint64_t now) {
+    MpParty *p = &parties[k], before = *p;
+    char event[200];
+    int n = 0;
+    for (int i = 0; i < p->n; i++) {
+        Client *m = by_name(p->m[i].name);
+        int on = m && mp_settling(&m->settle, now);
+        if (on == p->m[i].settling) continue;
+        mp_party_settling(p, i, on);
+        if (n >= 0 && n < (int)sizeof event)
+            n += snprintf(event + n, sizeof event - (size_t)n, "%s%s's game %s", n ? ", " : "", p->m[i].name,
+                          on ? "is changing its party" : "has settled");
+    }
+    if (!n) return;
+    roster_said(&before, p, event);
+    if (roster_moved(&before, p)) send_party(k);
+}
+
+// The relay's clock (CLOCK_MS): settling times run out without a message to say so.
+static void clock_main(void *arg) {
+    (void)arg;
+    plat_mutex_lock(&lock);
+    while (!__atomic_load_n(&relay_stop, __ATOMIC_ACQUIRE)) {
+        plat_cond_wait_ms(&clock_wake, &lock, CLOCK_MS);
+        if (__atomic_load_n(&relay_stop, __ATOMIC_ACQUIRE)) break;
+        uint64_t now = plat_now_ns();
+        for (int k = 0; k < CLIENTS / 2; k++)
+            if (party_used[k] && parties[k].n > 1) party_settling(k, now);
+    }
+    plat_mutex_unlock(&lock);
+}
+
 static void clear_invite(Client *c) {
     c->invite[0] = 0;
     MpOut o = {0};
@@ -261,8 +318,11 @@ static void clear_refs(const char *name) {
 static void leave_party(Client *c) {
     int k = c->party;
     if (k < 0) return;
-    MpParty *p = &parties[k];
+    MpParty *p = &parties[k], before = *p;
+    char event[64];
+    snprintf(event, sizeof event, "%s left", c->me.name);
     mp_party_leave(p, mp_party_find(p, c->me.name));
+    roster_said(&before, p, event);
     c->party = -1, c->offer.want = -1;
     loot_membership(c);
     clear_refs(c->me.name);
@@ -303,15 +363,24 @@ static const char *accept(Client *c, const char *name) {
     int k = from->party;
     if (k >= 0 && (!mp_name_eq(parties[k].m[0].name, from->me.name) || parties[k].n == MP_PLAYERS))
         return "that party has changed; ask for a new invitation";
-    if (k < 0) {   // the inviter had no party: this starts one, with them leading
+    int started = k < 0;
+    if (started) {   // the inviter had no party: this starts one, with them leading
         for (k = 0; k < CLIENTS / 2 && party_used[k]; k++) {}
         if (k == CLIENTS / 2) return "the relay is full";
         party_used[k] = 1;
         mp_party_new(&parties[k], from->mode, &from->me);
+        from->me.wants = 0;   // claimed now
         from->party = k;
         from->invite[0] = 0;
     }
+    MpParty before = parties[k];
+    for (int ch = 0; started && ch < MP_CHARS; ch++)
+        if (before.owner[ch] < 0) before.claim[ch] = -1;   // so the log says the leader's claims on characters away
+    char event[64];
+    snprintf(event, sizeof event, "%s joined", c->me.name);
     mp_party_join(&parties[k], &c->me);
+    c->me.wants = 0;   // claimed now
+    roster_said(&before, &parties[k], event);
     c->party = k, c->invite[0] = 0;
     clear_refs(c->me.name);
     if (parties[k].n == MP_PLAYERS) {
@@ -335,7 +404,31 @@ static const char *accept(Client *c, const char *name) {
 static const char *ask_trade(Client *c, int want, int give) {
     MpParty *p = c->party >= 0 ? &parties[c->party] : NULL;
     int me = p ? mp_party_find(p, c->me.name) : -1, n = p ? mp_chars(p->mode) : 0;
+    if (!p && want >= 0 && want < mp_chars(c->mode) && give == -1) {
+        // In no party: a want, which the party this player starts or joins next gives them at once where it can
+        // (mp_party_new, mp_party_join). The tests tell their XC3_MP_TRADE wants so before inviting or accepting.
+        c->me.wants |= (uint8_t)(1u << want);
+        return NULL;
+    }
     if (!p || me < 0) return "not in a party";
+    if (want >= 0 && want < n && p->owner[want] < 0 && give == -1) {
+        // A character no member's game has now: asking for it claims it, so it is this player's whenever the story
+        // brings it back (mp_party_reserve). Nobody else is asked; one that another member claims stays theirs.
+        static char why[96];
+        MpParty before = *p;
+        char event[64];
+        if (!mp_party_reserve(p, me, want)) {
+            int u = p->claim[want];
+            if (u >= 0 && u < p->n && u != me)
+                snprintf(why, sizeof why, "%s claims %s: ask them for it when it is in the party", p->m[u].name, mp_char_name(p->mode, want));
+            else
+                snprintf(why, sizeof why, "%s is changing hands: ask again in a moment", mp_char_name(p->mode, want));
+            return why;
+        }
+        snprintf(event, sizeof event, "%s asked for %s", c->me.name, mp_char_name(p->mode, want));
+        roster_said(&before, p, event);
+        return NULL;
+    }
     if (want < 0 || want >= n || p->owner[want] < 0 || p->owner[want] == me || give < -1 || give >= n ||
         (give >= 0 && p->owner[give] != me))
         return "not a trade of characters you and another member hold";
@@ -363,8 +456,13 @@ static const char *answer_trade(Client *c, const char *from, int want, int give,
         reply(c, MP_OFFER, &o);
         return NULL;
     }
+    MpParty before = *p;
+    char event[96];
+    if (give >= 0) snprintf(event, sizeof event, "%s traded %s to %s for %s", c->me.name, mp_char_name(p->mode, want), from, mp_char_name(p->mode, give));
+    else snprintf(event, sizeof event, "%s gave %s to %s", c->me.name, mp_char_name(p->mode, want), from);
     if (!mp_party_trade(p, mp_party_find(p, c->me.name), want, mp_party_find(p, from), give))
         return "the trade no longer fits (a battle, or the characters changed hands)";
+    roster_said(&before, p, event);
     c->offer.want = -1;
     send_party(c->party);
     return NULL;
@@ -381,16 +479,31 @@ static void notify_decline(Client *c, const char *from, const char *what) {
 
 static void set_state(Client *c, int current, int busy, int has) {
     has &= (1 << mp_chars(c->mode)) - 1;
+    uint64_t now = plat_now_ns();
+    mp_settle_has(&c->settle, (unsigned)has, now);
     c->me.current = (int8_t)current, c->me.busy = (uint8_t)busy, c->me.has = (uint8_t)has;
     if (c->party < 0) return;
+    party_settling(c->party, now);   // first: a change of party starts this game's settling, and others' may have run out
     MpParty *p = &parties[c->party];
     int i = mp_party_find(p, c->me.name);
     if (i < 0) return;
     MpMember *m = &p->m[i];
     if (m->current == current && m->busy == busy && m->has == has) return;   // keepalive with no change
+    MpParty before = *p;
+    char event[160];
+    int n = snprintf(event, sizeof event, "%s", c->me.name);
+    if (m->has != has) {
+        n += snprintf(event + n, sizeof event - (size_t)n, "'s game has");
+        for (int ch = 0; ch < mp_chars(p->mode) && n < (int)sizeof event; ch++)
+            if (has >> ch & 1) n += snprintf(event + n, sizeof event - (size_t)n, " %s", mp_char_name(p->mode, ch));
+        if (n < (int)sizeof event) snprintf(event + n, sizeof event - (size_t)n, "%s in its party now", has ? "" : " nobody");
+    }
+    else snprintf(event + n, sizeof event - (size_t)n, m->busy && !busy ? "'s battle ended" : busy && !m->busy ? "'s battle began" : " controls %s now",
+                  current >= 0 ? mp_char_name(p->mode, current) : "nobody");
     m->current = (int8_t)current, m->busy = (uint8_t)busy;
     if (m->has != has) mp_party_has(p, i, (unsigned)has);
     else mp_party_settle(p);   // characters held back by battle or in hand may move now
+    roster_said(&before, p, event);
     send_party(c->party);
 }
 
@@ -415,6 +528,7 @@ static void handle_pose(Client *c, const uint8_t *body, size_t n) {
     if (changed) loot_membership(c);
     c->pose = pose;
     c->pose_at = plat_now_ns();
+    mp_settle_pose(&c->settle, pose.map, pose.story, pose.event[0] ? pose.event_id : 0, c->pose_at);
     if (c->map) {
         if (merged) peer_pose(&snapshot, c);
         else {
@@ -603,12 +717,18 @@ static void handle(Client *c, int type, MpIn *in) {
             Client *to = by_name(p->m[i].name);
             if (to && to != c) enqueue(to, MP_BUILD, in->p - MP_BUILD_HDR, MP_BUILD_HDR + MP_BUILD_DATA, 0, NULL);
         }
-    } else if (type == MP_REMATCH || type == MP_DEFEAT || type == MP_TUTORIAL_ACTION) {
+    } else if (type == MP_REMATCH || type == MP_DEFEAT || type == MP_TUTORIAL_ACTION || type == MP_TUTORIAL_STEP) {
         if (c->party < 0) return;
         const MpParty *party = &parties[c->party];
         MpOut body = {0};
         mp_put_str(&body, c->me.name);
-        if (type == MP_TUTORIAL_ACTION) {
+        int lesson = type == MP_TUTORIAL_ACTION || type == MP_TUTORIAL_STEP;
+        if (type == MP_TUTORIAL_STEP) {
+            MpTutorialStep passed;
+            if (!mp_tutorial_step_get(&passed, in)) return;
+            mp_tutorial_step_put(&body, &passed);
+        }
+        else if (type == MP_TUTORIAL_ACTION) {
             MpTutorialAction action;
             if (!mp_tutorial_action_get(&action, in) || action.map != c->map || party->owner[action.slot] != mp_party_find(party, c->me.name)) return;
             mp_tutorial_action_put(&body, &action);
@@ -621,7 +741,7 @@ static void handle(Client *c, int type, MpIn *in) {
         for (int index = 0; index < party->n; index++) {
             Client *to = by_name(party->m[index].name);
             // A lesson report also goes to members on other maps: they keep it for when they reach that lesson.
-            if (to && to != c && (type == MP_TUTORIAL_ACTION || to->map == c->map)) reply(to, type, &body);
+            if (to && to != c && (lesson || to->map == c->map)) reply(to, type, &body);
         }
     } else if (type == MP_LOOT_SPAWN || type == MP_LOOT_TAKE || type == MP_LOOT_GONE) {
         handle_loot(c, type, in);
@@ -815,6 +935,8 @@ int mp_relay_start(uint16_t port, const char *pass) {
         udp_thread = plat_thread_new(udp_main, (void *)(intptr_t)udp_sock, "mp relay motion");
         if (!udp_thread) plat_tcp_close(udp_sock), udp_sock = PLAT_SOCK_NONE;
     }
+    // Without the clock a settled game's characters are placed again at the next state report (every 5 s at most).
+    clock_thread = plat_thread_new(clock_main, NULL, "mp relay clock");
     plat_mutex_unlock(&lock);
     return 1;
 }
@@ -826,10 +948,13 @@ void mp_relay_stop(void) {
         return;
     }
     PlatSock ls = listen_sock;
-    PlatThread *th = accept_thread;
+    PlatThread *th = accept_thread, *clock = clock_thread;
     listen_sock = PLAT_SOCK_NONE;
+    clock_thread = NULL;
     for (int i = 0; i < pending; i++) plat_tcp_shutdown(connections[i]->s);
+    plat_cond_broadcast(&clock_wake);   // relay_stop is set under the lock: the clock sees it on waking
     plat_mutex_unlock(&lock);
+    if (clock) plat_thread_join(clock);
     // A thread entering accept just after cancellation still needs to be woken before the handle is closed.
     do {
         plat_tcp_shutdown(ls);

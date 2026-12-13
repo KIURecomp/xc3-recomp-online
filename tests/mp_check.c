@@ -224,6 +224,19 @@ static void wire(void) {
     MpIn invalid_hit = {o.b, o.b + o.n, 0};
     CHECK(!mp_tutorial_action_get(&action, &invalid_hit));
     o = (MpOut){0};
+    // A lesson's furthest step passed: u16 lesson, u16 step. No lesson is no report.
+    MpTutorialStep step = {.tutorial = 8, .step = MP_LESSON_ENDED}, step_in = {0};
+    mp_tutorial_step_put(&o, &step);
+    MpIn step_packet = {o.b, o.b + o.n, 0};
+    CHECK(o.n == 4 && mp_tutorial_step_get(&step_in, &step_packet) && step_in.tutorial == 8 && step_in.step == MP_LESSON_ENDED);
+    step_packet = (MpIn){o.b, o.b + o.n - 1, 0};
+    CHECK(!mp_tutorial_step_get(&step_in, &step_packet));   // short
+    o = (MpOut){0};
+    step.tutorial = 0;
+    mp_tutorial_step_put(&o, &step);
+    step_packet = (MpIn){o.b, o.b + o.n, 0};
+    CHECK(!mp_tutorial_step_get(&step_in, &step_packet));
+    o = (MpOut){0};
     mp_party_put(&o, &p);
     MpIn in = {o.b, o.b + o.n, 0};
     CHECK(mp_party_get(&q, &in) && q.n == 2 && q.m[1].busy && q.m[1].current == LANZ && !strcmp(q.m[1].name, "Bob") &&
@@ -1366,6 +1379,30 @@ static void tutorial_actions(PlatSock peer, const MpParty *party) {
     // Only the lesson that starts over is rewound.
     mp_client_tutorial_rewind(7);
     CHECK(!mp_client_tutorial_kept_take(&received, 5, 19, 456, 19) && mp_client_tutorial_kept_take(&received, 7, 25, 456, 25));
+
+    // How far each member's battle lesson came. Dana's own steps go to the party and are not kept here.
+    mp_client_tutorial_step(5, 24);
+    CHECK(expect(peer, MP_TUTORIAL_STEP));
+    in = (MpIn){rbuf, rbuf + rn, 0};
+    MpTutorialStep step = {0};
+    mp_get_str(&in, step.from);
+    CHECK(mp_tutorial_step_get(&step, &in) && step.tutorial == 5 && step.step == 24 && !strcmp(step.from, "Dana"));
+    CHECK(!mp_client_tutorial_passed(5, 0, NULL, NULL));
+    // Alice's lesson 5 passed step 30, then started over and passed 26 (a lost fight): 30 stays. Lesson 7 ended.
+    const MpTutorialStep steps[] = {{.tutorial = 5, .step = 24}, {.tutorial = 5, .step = 30}, {.tutorial = 5, .step = 26},
+                                    {.tutorial = 7, .step = MP_LESSON_ENDED}};
+    for (unsigned i = 0; i < sizeof steps / sizeof *steps; i++) {
+        out.n = 0;
+        mp_tutorial_step_put(&out, &steps[i]);
+        CHECK(send_out(peer, MP_TUTORIAL_STEP, &out));
+    }
+    int ended = 0;
+    for (int wait = 0; !ended && wait < 500; wait++, plat_sleep_ms(2)) ended = mp_client_tutorial_passed(7, MP_LESSON_ENDED, NULL, NULL);
+    char who[MP_NAME] = "";
+    CHECK(ended && mp_client_tutorial_passed(5, 30, NULL, who) && !strcmp(who, "Alice"));
+    CHECK(mp_client_tutorial_passed(5, 25, "Alice", NULL) && !mp_client_tutorial_passed(5, 31, NULL, NULL));
+    CHECK(!mp_client_tutorial_passed(5, 25, "Dana", NULL) && !mp_client_tutorial_passed(5, MP_LESSON_ENDED, NULL, NULL));
+    CHECK(mp_client_tutorial_passed(7, 3, "Alice", NULL) && !mp_client_tutorial_passed(6, 0, NULL, NULL) && !mp_client_tutorial_passed(0, 0, NULL, NULL));
 }
 
 static void client(uint16_t port, PlatSock a) {
@@ -1737,6 +1774,8 @@ static void client(uint16_t port, PlatSock a) {
     CHECK(view_until(&v, no_peers));
     CHECK(!mp_client_loot_send(MP_LOOT_TAKE, &orb));
     CHECK(!mp_client_tutorial_kept());   // the party's lesson reports went with the party
+    CHECK(!mp_client_tutorial_passed(7, 0, NULL, NULL));   // and how far their lessons came
+    mp_client_tutorial_step(5, 40);      // and out of a party a game's steps go nowhere
     // switching mode reconnects Dana in Future Redeemed
     uint32_t mode_gen = mp_client_gen();
     mp_client_mode(MP_MODE_FR);
@@ -1775,6 +1814,113 @@ static void client(uint16_t port, PlatSock a) {
     }
     CHECK(mp_client_gen() != before_loss && st.link == MP_LINK_UP && st.online_n == 1 && !strcmp(st.name, "Dana2"));
     mp_client_disconnect();
+}
+
+// A pose at a story point, in story event `event` (0: none).
+static void story_pose(PlatSock s, uint16_t story, uint32_t event) {
+    MpPose pose = {.map = 18, .chr = NOAH, .story = story, .event_id = event};
+    if (event) snprintf(pose.event, sizeof pose.event, "ev%u", event);
+    MpOut o = {0};
+    mp_pose_put(&o, &pose);
+    send_out(s, MP_POSE, &o);
+}
+
+// Every message s sent before this has been handled (its refusal comes after them); other messages are skipped.
+static int handled(PlatSock s) {
+    named(s, MP_INVITE, "nobody");
+    return expect(s, MP_REFUSED);
+}
+
+// The relay's side of the end of chapter 2 in the five-game run (build/test/play/cont34) with three games: Amy, Ben and
+// Cid play Ann's, Bea's and Cal's parts. Their wants, told before the party forms, deal it at once. The story then
+// changes each game's party a moment after another's, between scenes, and no character passes through another
+// member's hand: the roster Amy receives after each report is the only one. Ben's game then settles without the
+// characters he claims, and the relay's clock hands them to Amy meanwhile.
+static void roster_relay_story(uint16_t port) {
+    enum { MTS = 1 << MIO | 1 << TAION | 1 << SENA, SIX = 0x3f };
+    int ok, all = 1;
+    PlatSock amy = connect_as(port, "Amy", "pw", &ok);
+    all &= ok;
+    PlatSock ben = connect_as(port, "Ben", "pw", &ok);
+    all &= ok;
+    PlatSock cid = connect_as(port, "Cid", "pw", &ok);
+    CHECK(all && ok);
+    state_ex(amy, TAION, 0, MTS), state_ex(ben, TAION, 0, MTS), state_ex(cid, TAION, 0, MTS);
+    trade(amy, NOAH, -1), trade(amy, MIO, -1);   // the wants, in no party: no answer
+    trade(ben, EUNIE, -1), trade(ben, TAION, -1);
+    trade(cid, LANZ, -1), trade(cid, SENA, -1);
+    CHECK(handled(ben) && handled(cid));
+    named(amy, MP_INVITE, "Ben");
+    CHECK(expect(ben, MP_INVITED));
+    named(ben, MP_ACCEPT, "Amy");
+    MpParty p;
+    CHECK(party_msg(amy, &p) && !strcmp(holders(&p), "-A-B-A-"));   // Ben gets Taion at once, not a share of Sena
+    named(amy, MP_INVITE, "Cid");
+    CHECK(expect(cid, MP_INVITED));
+    named(cid, MP_ACCEPT, "Amy");
+    CHECK(party_msg(amy, &p) && !strcmp(holders(&p), "-A-B-C-"));
+    // Every game plays the scene; Amy's ends it first with Noah alone, then Ben's, then Cid's.
+    story_pose(amy, 1061, 10042), story_pose(ben, 1061, 10042), story_pose(cid, 1061, 10042);
+    CHECK(handled(ben) && handled(cid));
+    story_pose(amy, 1062, 0);
+    state_ex(amy, NOAH, 0, 1 << NOAH);
+    CHECK(party_msg(amy, &p) && !strcmp(holders(&p), "AA-B-C-"));   // Mio held through by Amy
+    story_pose(ben, 1062, 0);
+    state_ex(ben, NOAH, 0, 1 << NOAH);
+    CHECK(party_msg(amy, &p) && !strcmp(holders(&p), "AA-B-C-"));   // Taion held through by Ben
+    story_pose(cid, 1062, 0);
+    state_ex(cid, NOAH, 0, 1 << NOAH);
+    CHECK(party_msg(amy, &p) && !strcmp(holders(&p), "A------"));
+    // The next scenes: Amy's game ends them first with all six; Ben's and Cid's still play them.
+    story_pose(ben, 1066, 10044), story_pose(cid, 1066, 10044);
+    CHECK(handled(ben) && handled(cid));
+    story_pose(amy, 1068, 0);
+    state_ex(amy, NOAH, 0, SIX);
+    CHECK(party_msg(amy, &p) && !strcmp(holders(&p), "AABBCC-"));   // straight to their claimants
+    // Ben's game leaves its scene still without Eunie and Taion: once it has settled, Amy holds them meanwhile.
+    story_pose(ben, 1066, 0);
+    CHECK(handled(ben));
+    uint64_t waited = plat_now_ns();
+    CHECK(party_msg(amy, &p) && !strcmp(holders(&p), "AAAACC-") && plat_now_ns() - waited >= (MP_SETTLE_MS - 500) * 1000000ull);
+    state_ex(ben, TAION, 0, SIX);
+    CHECK(party_msg(amy, &p) && !strcmp(holders(&p), "AABBCC-"));
+    story_pose(cid, 1068, 0);
+    state_ex(cid, LANZ, 0, SIX);
+    CHECK(party_msg(amy, &p) && !strcmp(holders(&p), "AABBCC-"));
+    plat_tcp_close(amy);
+    plat_tcp_close(ben);
+    plat_tcp_close(cid);
+}
+
+// The relay's side of the run's chapter 2 with two games: Bea asks for Taion while no game has him (her test's
+// XC3_MP_TRADE wants), Ann may not take him, and when the story brings Mio and Taion, Ann's game first, Bea gets him.
+static void roster_relay(uint16_t port) {
+    enum { NE = 1 << NOAH | 1 << EUNIE, MT = 1 << MIO | 1 << TAION };
+    int ok;
+    PlatSock ann = connect_as(port, "Ann", "pw", &ok), bea = connect_as(port, "Bea", "pw", &ok);
+    CHECK(ok);
+    state_ex(ann, NOAH, 0, NE), state_ex(bea, EUNIE, 0, NE);
+    CHECK(expect(ann, MP_PING) && expect(bea, MP_PING));
+    named(ann, MP_INVITE, "Bea");
+    CHECK(expect(bea, MP_INVITED));
+    named(bea, MP_ACCEPT, "Ann");
+    MpParty p;
+    CHECK(party_msg(bea, &p) && p.n == 2 && !strcmp(holders(&p), "A-B----") && p.claim[NOAH] == -1);   // claims stay on the relay
+    CHECK(party_msg(ann, &p));
+    trade(bea, TAION, -1);   // a claim: no answer
+    named(bea, MP_INVITE, "nobody");
+    CHECK(expect(bea, MP_REFUSED));   // so the claim is made before Ann asks
+    trade(ann, TAION, -1);
+    CHECK(expect(ann, MP_REFUSED) && rn > 16 && !memcmp(rbuf, "Bea claims Taion", 16));
+    trade(ann, TAION, NOAH);   // nothing can be given for him
+    CHECK(expect(ann, MP_REFUSED));
+    state_ex(ann, MIO, 0, NE | MT);   // Ann holds Taion until Bea's game has him
+    CHECK(party_msg(bea, &p) && !strcmp(holders(&p), "AABA---"));
+    state_ex(bea, EUNIE, 0, NE | MT);
+    CHECK(party_msg(ann, &p) && party_msg(ann, &p) && !strcmp(holders(&p), "AABB---"));
+    plat_tcp_close(ann);
+    plat_tcp_close(bea);
+    roster_relay_story(port);
 }
 
 static void relay(void) {
@@ -1956,6 +2102,7 @@ static void relay(void) {
     client(port, a);
     plat_tcp_close(a);
     plat_tcp_close(c);
+    roster_relay(port);
     mp_relay_stop();
 }
 
@@ -2270,9 +2417,251 @@ static void builds(void) {
     CHECK(mp_palette_empty(0, 1, &empty, t + 2000 * ms) == MP_EMPTY_WATCH);
 }
 
+// Every character the party has is held by exactly one member whose game has it, and the shares are what they hold.
+static int roster_sound(const MpParty *p) {
+    unsigned in = 0;
+    for (int u = 0; u < p->n; u++) in |= p->m[u].has;
+    for (int c = 0; c < mp_chars(p->mode); c++) {
+        int o = p->owner[c];
+        if ((in >> c & 1) != (o >= 0) || (o >= 0 && !(p->m[o].has >> c & 1))) return 0;
+    }
+    for (int u = 0; u < p->n; u++)
+        if (!p->m[u].busy && mp_party_count(p, u) != p->m[u].share) return 0;
+    return 1;
+}
+
+// Each member's game reports `has` in turn, in `order`, as the story changes the party on every game a moment apart.
+static int story_moves(MpParty *p, const int order[4], unsigned has) {
+    int sound = 1;
+    for (int k = 0; k < 4; k++) mp_party_has(p, order[k], has), sound &= roster_sound(p);
+    return sound;
+}
+
+// Chapter 2 of the five-game run (story points 1056 to 1061; build/test/play/cont32). Ann, Cal, Bea and Dee formed
+// the party while only Noah, Eunie and Lanz were in it, Ann playing Noah, Bea Eunie and Cal Lanz, Dee the guest's
+// slot. The story then put Mio, Taion and Sena in their place, one game a moment after another: all three went to Ann,
+// whose game said so first, and Bea and Cal watched. Ann claims Mio, Bea Taion and Cal Sena with their partners, so
+// they get them in any order of reports, the claims hold while the characters are away, and the Hero is Dee's.
+static void roster(void) {
+    enum { NEL = 1 << NOAH | 1 << EUNIE | 1 << LANZ, MTS = 1 << MIO | 1 << TAION | 1 << SENA, SIX = NEL | MTS };
+    enum { ANN, CAL, BEA, DEE };   // joining order: holders() letters A, B, C, D
+    static const int orders[][4] = {{ANN, CAL, BEA, DEE}, {DEE, BEA, CAL, ANN}, {BEA, ANN, DEE, CAL}, {CAL, DEE, ANN, BEA}};
+    MpMember ann = member("Ann", NEL, NOAH), cal = member("Cal", NEL, LANZ), bea = member("Bea", NEL, EUNIE), dee = member("Dee", NEL, -1);
+    for (size_t k = 0; k < sizeof orders / sizeof *orders; k++) {
+        const int *order = orders[k];
+        MpParty p;
+        mp_party_new(&p, MP_MODE_BASE, &ann);
+        mp_party_join(&p, &cal), mp_party_join(&p, &bea), mp_party_join(&p, &dee);
+        CHECK(!strcmp(holders(&p), "A-C-B--") && mp_party_pick(&p, DEE, 0) == -1 && roster_sound(&p));
+        // Ann's game plays Mio in the scene that brings her (the leader of every game there), as in the run.
+        p.m[ANN].current = MIO;
+        CHECK(story_moves(&p, order, MTS) && !strcmp(holders(&p), "-A-C-B-"));
+        CHECK(mp_party_pick(&p, BEA, 0) == TAION && mp_party_pick(&p, CAL, 0) == SENA && mp_party_pick(&p, DEE, 0) == -1);
+        // Noah, Eunie and Lanz come back: their claimants have them again, and the pairs are whole.
+        CHECK(story_moves(&p, order, SIX) && !strcmp(holders(&p), "AACCBB-"));
+        // The guest comes: the member who claims the fewest characters, Dee, holds it and still watches.
+        CHECK(story_moves(&p, order, SIX | 1 << HERO) && !strcmp(holders(&p), "AACCBBD") && mp_party_pick(&p, DEE, 0) == -1);
+        // A split: Noah and Mio are away for a while. Ann holds nothing and watches; nobody takes her claims.
+        CHECK(story_moves(&p, order, (SIX | 1 << HERO) & ~(1 << NOAH | 1 << MIO)) && !strcmp(holders(&p), "--CCBBD"));
+        CHECK(mp_party_pick(&p, ANN, 0) == -1 && p.claim[NOAH] == ANN && p.claim[MIO] == ANN);
+        // The guest goes and the two come back: Ann has them again; Dee watches with nothing.
+        CHECK(story_moves(&p, order, SIX) && !strcmp(holders(&p), "AACCBB-") && p.claim[HERO] == DEE);
+    }
+
+    // The claimant gets a character back from another member's hand: Ann's game reports first and holds Taion
+    // meanwhile, and she controls Taion when Bea's game has it too.
+    MpParty p;
+    mp_party_new(&p, MP_MODE_BASE, &ann);
+    mp_party_join(&p, &cal), mp_party_join(&p, &bea), mp_party_join(&p, &dee);
+    mp_party_has(&p, ANN, MTS);
+    CHECK(p.owner[TAION] == ANN && p.claim[TAION] == BEA && p.owner[SENA] == ANN && p.claim[SENA] == CAL);
+    p.m[ANN].current = TAION;
+    mp_party_has(&p, BEA, MTS);
+    CHECK(p.owner[TAION] == BEA && p.claim[TAION] == BEA && roster_sound(&p));
+    // A holder in a battle keeps it until the battle ends; the shares count it as the claimant's already, so nothing
+    // else goes to Cal meanwhile.
+    p.m[ANN].current = SENA, p.m[ANN].busy = 1;
+    mp_party_has(&p, CAL, MTS);
+    CHECK(p.owner[SENA] == ANN && p.claim[SENA] == CAL && mp_party_count(&p, CAL) == 0 && p.m[CAL].share == 1);
+    mp_party_has(&p, DEE, MTS);
+    mp_party_settle(&p);   // a state change while the battle goes on
+    CHECK(p.owner[SENA] == ANN && p.claim[SENA] == CAL && mp_party_count(&p, CAL) == 0);
+    p.m[ANN].busy = 0;
+    mp_party_settle(&p);   // the battle ends
+    CHECK(!strcmp(holders(&p), "-A-C-B-") && roster_sound(&p));
+
+    // The end of a battle gives back only what a claimant's game has again: Dee, who holds just the AI-only Hero,
+    // keeps watching rather than taking a character another member claims (no share-out runs).
+    mp_party_new(&p, MP_MODE_BASE, &ann);
+    mp_party_join(&p, &cal), mp_party_join(&p, &bea), mp_party_join(&p, &dee);
+    CHECK(story_moves(&p, orders[0], SIX | 1 << HERO) && !strcmp(holders(&p), "AACCBBD"));
+    p.owner[TAION] = ANN, p.m[ANN].busy = 1;   // Ann held Taion while Bea's game lacked him, and is in a battle
+    mp_party_settle(&p);
+    CHECK(!strcmp(holders(&p), "AACABBD") && p.claim[TAION] == BEA);
+    p.m[ANN].busy = 0;
+    mp_party_settle(&p);
+    CHECK(!strcmp(holders(&p), "AACCBBD") && p.claim[TAION] == BEA && p.claim[HERO] == DEE && roster_sound(&p));
+    CHECK(mp_party_pick(&p, DEE, 0) == -1);
+
+    // Who a battle lesson waits for (mp_sync.c lesson_release). In chapter 2's stretch nobody holds Noah, and a lesson
+    // step that only Mio's holder can do waits for every member who holds a playable character, not for Noah's holder.
+    mp_party_new(&p, MP_MODE_BASE, &ann);
+    mp_party_join(&p, &cal), mp_party_join(&p, &bea), mp_party_join(&p, &dee);
+    CHECK(story_moves(&p, orders[0], MTS) && !strcmp(holders(&p), "-A-C-B-"));
+    CHECK(mp_lesson_waits(&p, BEA) == (1u << ANN | 1u << CAL) && mp_lesson_waits(&p, CAL) == (1u << ANN | 1u << BEA));
+    CHECK(mp_lesson_waits(&p, DEE) == (1u << ANN | 1u << CAL | 1u << BEA) && mp_lesson_waits(&p, -1) == 0 && mp_lesson_waits(&p, 4) == 0);
+    // The Hero is nobody's to play: Dee, who holds only the Hero, is waited for by nobody.
+    CHECK(story_moves(&p, orders[0], MTS | 1 << HERO) && p.owner[HERO] == DEE && !(mp_lesson_waits(&p, BEA) >> DEE & 1));
+    // The only member who holds a playable character does the step: theirs alone, and the watchers wait for them.
+    MpMember solo = member("Solo", MTS, MIO), guest = member("Guest", MTS, -1);
+    mp_party_new(&p, MP_MODE_BASE, &solo);
+    mp_party_join(&p, &guest);
+    mp_party_has(&p, 1, 0);   // the guest's game has none of them now
+    CHECK(!strcmp(holders(&p), "-A-A-A-") && mp_lesson_waits(&p, 0) == 1u && mp_lesson_waits(&p, 1) == 1u);
+    mp_party_has(&p, 0, 0);
+    CHECK(mp_lesson_waits(&p, 0) == 0 && mp_lesson_waits(&p, 1) == 0);   // nobody can: the step ends
+
+    // A standing want: Dee asks for Sena while no game has her; she is Dee's when she comes, and not Cal's.
+    mp_party_new(&p, MP_MODE_BASE, &ann);
+    mp_party_join(&p, &cal), mp_party_join(&p, &bea), mp_party_join(&p, &dee);
+    CHECK(mp_party_reserve(&p, DEE, SENA) && mp_party_reserve(&p, DEE, SENA) && p.claim[SENA] == DEE);
+    CHECK(!mp_party_reserve(&p, CAL, SENA));         // Dee claims her
+    CHECK(!mp_party_reserve(&p, DEE, NOAH));         // in the party: ask Ann
+    CHECK(!mp_party_reserve(&p, DEE, -1) && !mp_party_reserve(&p, DEE, MP_CHARS) && !mp_party_reserve(&p, 4, MIO));
+    CHECK(story_moves(&p, orders[1], MTS) && !strcmp(holders(&p), "-A-C-D-") && mp_party_pick(&p, DEE, 0) == SENA);
+    // A trade carries the claim: Dee gives Sena to Cal, who gets her back after the next time she is away.
+    CHECK(mp_party_trade(&p, DEE, SENA, CAL, -1) && p.claim[SENA] == CAL);
+    CHECK(story_moves(&p, orders[0], 0) && !strcmp(holders(&p), "-------"));
+    CHECK(story_moves(&p, orders[2], MTS) && !strcmp(holders(&p), "-A-C-B-"));
+    // A member who leaves takes their claims along: Cal's Sena, away now, is claimed again when she comes back, with
+    // her partner Lanz, whom the share-out gave Dee.
+    CHECK(story_moves(&p, orders[0], NEL) && !strcmp(holders(&p), "A-C-B--"));
+    mp_party_leave(&p, CAL);
+    CHECK(p.n == 3 && p.claim[SENA] == -1 && p.owner[LANZ] >= 0 && p.claim[LANZ] == p.owner[LANZ] && roster_sound(&p));
+    int lanz = p.owner[LANZ];
+    static const int three[4] = {0, 1, 2, 2};
+    CHECK(story_moves(&p, three, NEL | MTS) && p.owner[SENA] == lanz && p.claim[SENA] == lanz);
+
+    // Why each change, for the relay's log.
+    char line[256];
+    MpParty before;
+    mp_party_new(&p, MP_MODE_BASE, &ann);
+    mp_party_join(&p, &cal), mp_party_join(&p, &bea), mp_party_join(&p, &dee);
+    before = p;
+    mp_party_has(&p, ANN, MTS);
+    CHECK(mp_party_change(&before, &p, MIO, line, sizeof line) && strstr(line, "Mio goes from nobody to Ann") && strstr(line, "partner Noah"));
+    CHECK(mp_party_change(&before, &p, TAION, line, sizeof line) && strstr(line, "Bea claims it") && strstr(line, "meanwhile"));
+    CHECK(mp_party_change(&before, &p, NOAH, line, sizeof line) && strstr(line, "Noah goes from Ann to "));
+    CHECK(!mp_party_change(&before, &p, EUNIE, line, sizeof line) && !mp_party_change(&before, &p, HERO, line, sizeof line));
+    before = p;
+    mp_party_has(&p, BEA, MTS);
+    CHECK(mp_party_change(&before, &p, TAION, line, sizeof line) && strstr(line, "Taion goes from Ann to Bea: back with Bea, who claims it"));
+
+    // The end of chapter 2 in the five-game run (build/test/play/cont34; story 1061 to 1068, scenes 10042 to 10045
+    // skipped). Ann, Bea, Dee and Cal joined in that order with their XC3_MP_TRADE wants told first: Ann Noah and Mio,
+    // Bea Eunie and Taion, Cal Lanz and Sena, Dee (the guest) the Hero, while only Mio, Taion and Sena were in the
+    // party and every game's leader was Taion. Each join deals the wants at once: no share-out hands Taion to Dee, who
+    // controls him, for a trade to give him back.
+    enum { ANN4, BEA4, DEE4, CAL4 };   // holders() letters A, B, C, D
+    enum { NTS = 1 << NOAH | 1 << TAION | 1 << SENA };
+    MpMember ann4 = member("Ann", MTS, TAION), bea4 = member("Bea", MTS, TAION), dee4 = member("Dee", MTS, TAION), cal4 = member("Cal", MTS, TAION);
+    ann4.wants = 1 << NOAH | 1 << MIO, bea4.wants = 1 << EUNIE | 1 << TAION, dee4.wants = 1 << HERO, cal4.wants = 1 << LANZ | 1 << SENA;
+    mp_party_new(&p, MP_MODE_BASE, &ann4);
+    CHECK(p.claim[NOAH] == ANN4 && p.chosen == (1 << NOAH | 1 << MIO) && !p.m[0].wants);
+    before = p;
+    CHECK(mp_party_join(&p, &bea4) == BEA4 && !strcmp(holders(&p), "-A-B-A-") && p.claim[EUNIE] == BEA4);
+    CHECK(mp_party_change(&before, &p, TAION, line, sizeof line) && strstr(line, "Taion goes from Ann to Bea: a trade, a gift or a want"));
+    CHECK(mp_party_join(&p, &dee4) == DEE4 && !strcmp(holders(&p), "-A-B-A-") && p.m[DEE4].share == 0 && p.claim[HERO] == DEE4);
+    CHECK(mp_party_join(&p, &cal4) == CAL4 && !strcmp(holders(&p), "-A-B-D-") && p.claim[LANZ] == CAL4 && roster_sound(&p));
+    MpParty dealt = p;
+    // A joiner's want of a character another member chose stays a want: Eve gets no Taion, and no fair share either.
+    MpMember eve = member("Eve", MTS, TAION);
+    eve.wants = 1 << TAION;
+    CHECK(mp_party_join(&p, &eve) == 4 && !strcmp(holders(&p), "-A-B-D-") && p.claim[TAION] == BEA4 && p.m[4].share == 0);
+    p = dealt;
+
+    // The story then changes every game's party a few seconds apart: each game reports between the scenes, Mio, Taion
+    // and Sena left first, and for a moment each game had Noah alone. All four games are in the scenes (settling).
+    for (int i = 0; i < p.n; i++) mp_party_settling(&p, i, 1);
+    CHECK(!strcmp(holders(&p), "-A-B-D-"));
+    before = p;
+    mp_party_has(&p, ANN4, NTS);   // Ann's game first: Mio left out. Ann holds him through it, nobody else.
+    CHECK(!strcmp(holders(&p), "AA-B-D-"));
+    CHECK(mp_party_change(&before, &p, MIO, line, sizeof line) && strstr(line, "Mio stays with Ann") && strstr(line, "held through"));
+    mp_party_settling(&p, ANN4, 0);   // Ann's game settles while the others still play the scene with Mio: still Ann's
+    CHECK(!strcmp(holders(&p), "AA-B-D-"));
+    mp_party_has(&p, DEE4, NTS);
+    mp_party_has(&p, BEA4, 1 << NOAH);   // Bea's game: Noah alone. Taion stays with Bea.
+    mp_party_has(&p, ANN4, 1 << NOAH);
+    mp_party_has(&p, DEE4, 1 << NOAH);
+    CHECK(!strcmp(holders(&p), "AA-B-D-"));
+    mp_party_has(&p, CAL4, NTS);         // no game has Mio now
+    CHECK(!strcmp(holders(&p), "A--B-D-"));
+    mp_party_has(&p, CAL4, 1 << NOAH);
+    CHECK(!strcmp(holders(&p), "A------") && roster_sound(&p) && mp_party_pick(&p, BEA4, 0) == -1);   // Bea watches
+    // Ann's game ends the scenes first with all six: Eunie and Taion go straight to Bea, Lanz and Sena to Cal, whose
+    // games still play the scenes, rather than to Ann until their reports come.
+    mp_party_settling(&p, ANN4, 1);
+    before = p;
+    mp_party_has(&p, ANN4, SIX);
+    CHECK(!strcmp(holders(&p), "AABBDD-"));
+    CHECK(mp_party_change(&before, &p, TAION, line, sizeof line) && strstr(line, "Taion goes from nobody to Bea") && strstr(line, "theirs at once"));
+    mp_party_has(&p, CAL4, SIX), mp_party_has(&p, BEA4, SIX), mp_party_has(&p, DEE4, SIX);
+    for (int i = 0; i < p.n; i++) mp_party_settling(&p, i, 0);
+    CHECK(!strcmp(holders(&p), "AABBDD-") && roster_sound(&p) && p.claim[HERO] == DEE4);
+
+    // A claimant whose game does not follow: Bea's game plays a scene of its own while the story brings Eunie and Taion
+    // to the others. They are hers at once, and when her game settles without them a member whose game has them and
+    // has settled holds them meanwhile; a later scene of hers takes nothing back; her game's report gives them back.
+    p = dealt;
+    for (int i = 0; i < p.n; i++) mp_party_has(&p, i, 1 << NOAH);
+    CHECK(!strcmp(holders(&p), "A------"));
+    mp_party_settling(&p, BEA4, 1);
+    mp_party_has(&p, ANN4, SIX);   // Cal's game has settled: Lanz and Sena are Ann's meanwhile, as before
+    CHECK(!strcmp(holders(&p), "AABBAA-"));
+    before = p;
+    mp_party_settling(&p, BEA4, 0);
+    CHECK(!strcmp(holders(&p), "AAAAAA-") && p.claim[TAION] == BEA4 && roster_sound(&p));
+    CHECK(mp_party_change(&before, &p, TAION, line, sizeof line) && strstr(line, "Taion goes from Bea to Ann") && strstr(line, "held meanwhile"));
+    mp_party_settling(&p, BEA4, 1);
+    CHECK(!strcmp(holders(&p), "AAAAAA-"));
+    mp_party_has(&p, BEA4, SIX);
+    CHECK(!strcmp(holders(&p), "AABBAA-") && roster_sound(&p));
+
+    // A holder whose game left a character out keeps it only while every game that has it is still changing its
+    // party: Dee's game has settled with Mio, so Mio goes to Dee once Ann's game has settled without him.
+    p = dealt;
+    mp_party_settling(&p, ANN4, 1);
+    mp_party_has(&p, ANN4, NTS);
+    CHECK(!strcmp(holders(&p), "AA-B-D-"));
+    mp_party_settling(&p, ANN4, 0);
+    CHECK(!strcmp(holders(&p), "AC-B-D-") && p.claim[MIO] == ANN4 && roster_sound(&p));
+
+    // When a game counts as changing its party (MpSettle), from its reports.
+    MpSettle s = {0};
+    const uint64_t t0 = 1000000000ull, ms = 1000000ull;
+    mp_settle_has(&s, MTS, t0);   // the first report is where it starts, not a change
+    mp_settle_pose(&s, 18, 1061, 0, t0);
+    CHECK(!mp_settling(&s, t0));
+    mp_settle_pose(&s, 18, 1061, 10042, t0 + 100 * ms);   // a scene: up to 20 s of it
+    CHECK(mp_settling(&s, t0 + 100 * ms) && mp_settling(&s, t0 + 20000 * ms) && !mp_settling(&s, t0 + 20200 * ms));
+    mp_settle_pose(&s, 18, 1062, 0, t0 + 2000 * ms);   // it ends, at the next story point: 3 s more
+    CHECK(mp_settling(&s, t0 + 4900 * ms) && !mp_settling(&s, t0 + 5100 * ms));
+    mp_settle_has(&s, 1 << NOAH, t0 + 6000 * ms);   // a change of its party: 3 s
+    CHECK(mp_settling(&s, t0 + 8900 * ms) && !mp_settling(&s, t0 + 9100 * ms));
+    mp_settle_has(&s, 1 << NOAH, t0 + 10000 * ms);   // the same party again
+    mp_settle_pose(&s, 18, 1062, 0, t0 + 10000 * ms);
+    CHECK(!mp_settling(&s, t0 + 10000 * ms));
+    mp_settle_pose(&s, 0, 0, 0, t0 + 11000 * ms);   // a map load, which has no story point
+    CHECK(mp_settling(&s, t0 + 15000 * ms));
+    mp_settle_pose(&s, 19, 1062, 0, t0 + 16000 * ms);
+    CHECK(mp_settling(&s, t0 + 18900 * ms) && !mp_settling(&s, t0 + 19100 * ms));
+}
+
 int main(void) {
     party();
     builds();
+    roster();
     standing();
     field_heal();
     show();

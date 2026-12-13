@@ -1,9 +1,21 @@
-// Party rules (mp.h): which member holds which character, and how that changes as players join and leave.
+// Party rules (mp.h): which member holds which character, and how that changes as players join and leave and as the
+// story changes the party.
 //
 // Each member has a share, the number of characters they should hold. A change of members sets the shares, and
 // mp_party_settle moves characters until the counts meet them: it never takes the character a member is controlling,
 // never takes from a member in a battle (that waits until the battle ends), hands a joining player the character
 // they already control when it can, and keeps Ouroboros pairs with one player where it can.
+//
+// Each character also has a claimant (MpParty.claim), the member it goes to whenever their game has it, even from
+// another member's hand. The share-out (a join, a leave, a fairer share) and trades set the claims; the story never
+// does: a change of the party's characters (mp_party_has) gives each character to its claimant and sets the shares to
+// match, so a player whose characters are away watches and gets them back when they return.
+//
+// The story changes the party on each game a few seconds apart, and a game reports between scenes only, so for a
+// moment each game's report contradicts the others'. A member whose game is changing its party (MpMember.settling)
+// is taken to have what it holds or claims until it has settled: its holder keeps a character through the change, a
+// character the story brings goes straight to its claimant, and none passes through another member's hand meanwhile.
+#include <stdio.h>
 #include <string.h>
 
 #include "mp.h"
@@ -45,20 +57,38 @@ int mp_party_count(const MpParty *p, int i) {
 
 static unsigned mode_mask(int mode) { return (1u << mp_chars(mode)) - 1; }
 
+// The leader holds and claims every character their game has, and claims (chosen) each one they asked for before.
 void mp_party_new(MpParty *p, int mode, const MpMember *leader) {
     memset(p, 0, sizeof *p);
     p->mode = mode, p->n = 1, p->m[0] = *leader;
     p->m[0].has &= (uint8_t)mode_mask(mode);
-    for (int c = 0; c < MP_CHARS; c++) p->owner[c] = c < mp_chars(mode) && p->m[0].has >> c & 1 ? 0 : -1;
+    p->m[0].wants = 0;
+    unsigned wants = leader->wants & mode_mask(mode);
+    for (int c = 0; c < MP_CHARS; c++) {
+        p->owner[c] = c < mp_chars(mode) && p->m[0].has >> c & 1 ? 0 : -1;
+        p->claim[c] = p->owner[c] >= 0 || (wants >> c & 1) ? 0 : -1;
+    }
+    p->chosen = (uint8_t)wants;
     p->m[0].share = (uint8_t)mp_party_count(p, 0);
+}
+
+static int has_char(const MpParty *p, int u, int c) { return u >= 0 && u < p->n && (p->m[u].has >> c & 1); }
+static int settling(const MpParty *p, int u) { return u >= 0 && u < p->n && p->m[u].settling; }
+
+// A character held by another member than its claimant while the claimant's game has it: the story brought it back
+// to the claimant while the holder was in a battle (mp_party_has), and settling gives it back once that ends.
+static int claimed_back(const MpParty *p, int c) {
+    int u = p->claim[c];
+    return u >= 0 && u != p->owner[c] && has_char(p, u, c);
 }
 
 // ---- settling. A party has at most 7 characters and 7 members, so every assignment of the characters that may move
 // is tried and the cheapest kept. Avoid making a member spectate. Costs: a member off their share 100 a character, a character changing hands 2, an
-// Ouroboros pair held by two members 3, a member holding the character they control -8. A pair kept costs less than
-// one more move, so a joiner gets a whole pair where one is free; undoing a split someone chose by trade takes two
-// moves, so settling leaves it.
-enum { COST_SPECTATE = 1000, COST_SHARE = 100, COST_MOVE = 2, COST_SPLIT = 3, COST_CURRENT = -8 };
+// Ouroboros pair held by two members 3, a member holding the character they control -8, a character kept from the
+// claimant whose game has it again 20 (more than any choice among moves, less than a share: the shares already count
+// it as the claimant's). A pair kept costs less than one more move, so a joiner gets a whole pair where one is free;
+// undoing a split someone chose by trade takes two moves, so settling leaves it.
+enum { COST_SPECTATE = 1000, COST_SHARE = 100, COST_MOVE = 2, COST_SPLIT = 3, COST_CURRENT = -8, COST_CLAIM = 20 };
 
 typedef struct {
     const MpParty *p;
@@ -80,6 +110,7 @@ static int cost(const Search *s) {
         int pc = mp_partner(p->mode, c);
         if (p->owner[c] >= 0 && s->own[c] != p->owner[c]) k += COST_MOVE;
         if (pc > c && s->own[c] >= 0 && s->own[pc] >= 0 && s->own[c] != s->own[pc]) k += COST_SPLIT;
+        if (claimed_back(p, c) && s->own[c] != p->claim[c]) k += COST_CLAIM;
     }
     return k;
 }
@@ -135,41 +166,103 @@ static void balance_shares(MpParty *p) {
     }
 }
 
+// After settling, the claimant of every character in the party is its holder, except where the claimant's game lacks
+// the character (the holder only keeps it meanwhile) or the holder's battle keeps it from the claimant for now. So a
+// move of the share-out (a join, a leave, a fairer share) carries the claim along, and the story's moves do not.
+static void claims_follow(MpParty *p) {
+    for (int c = 0; c < mp_chars(p->mode); c++) {
+        int o = p->owner[c], u = p->claim[c];
+        if (o < 0 || u == o) continue;
+        if (u < 0 || u >= p->n || (has_char(p, u, c) && !p->m[o].busy)) {
+            p->claim[c] = (int8_t)o;
+            p->chosen &= (uint8_t)~(1u << c);   // the share-out's now
+        }
+    }
+}
+
+// Where the claims alone put the characters: every one with its claimant once the claimant's game has it, unless its
+// holder is in a battle. Returns 0, changing nothing, when that leaves a share unmet or a character in the party
+// unheld: a change of members (or a fairer share) is still to be made, which is the search's work.
+static int claims_fit(MpParty *p) {
+    int8_t own[MP_CHARS];
+    int count[MP_PLAYERS] = {0};
+    unsigned mask = party_has_mask(p);
+    for (int c = 0; c < MP_CHARS; c++) {
+        int o = p->owner[c], back = c < mp_chars(p->mode) && claimed_back(p, c);
+        own[c] = (int8_t)(back && !p->m[o].busy ? p->claim[c] : o);
+        if (c < mp_chars(p->mode) && (mask >> c & 1) && own[c] < 0) return 0;
+        if (own[c] >= 0) count[back ? p->claim[c] : own[c]]++;   // a battle's: counted as the claimant's, as the shares do
+    }
+    for (int u = 0; u < p->n; u++)
+        if (count[u] != p->m[u].share) return 0;
+    memcpy(p->owner, own, sizeof own);
+    return 1;
+}
+
 void mp_party_settle(MpParty *p) {
+    if (claims_fit(p)) {   // nothing to share out: no claim moves
+        claims_follow(p);
+        return;
+    }
     Search s = {.p = p, .best_cost = 1 << 30};
     memset(s.own, -1, sizeof s.own);
     memset(s.best, -1, sizeof s.best);
     unsigned mask = party_has_mask(p);
     int off = 0;
     for (int c = 0; c < mp_chars(p->mode); c++) {
-        int o = p->owner[c], someone = (int)(mask >> c & 1);
+        int o = p->owner[c], someone = (int)(mask >> c & 1), back = claimed_back(p, c);
         s.own[c] = (int8_t)o;
-        if (o >= 0 && (p->m[o].busy || c == p->m[o].current)) s.count[o]++;   // stays: in a battle, or in hand
-        else if (o >= 0 || someone) s.moving[s.nmoving++] = c, off |= o < 0;
+        // Stays: in a battle (one its claimant's game has again counts as the claimant's already, so nothing else
+        // moves to make up for it), or in hand unless its claimant's game has it again.
+        if (o >= 0 && p->m[o].busy) s.count[back ? p->claim[c] : o]++;
+        else if (o >= 0 && c == p->m[o].current && !back) s.count[o]++;
+        else if (o >= 0 || someone) s.moving[s.nmoving++] = c, off |= o < 0 || back;
     }
     for (int u = 0; u < p->n; u++) off |= mp_party_count(p, u) != p->m[u].share;
-    if (!off) return;   // every share met and every character held: nothing moves
-    for (s.capped = 1; s.capped >= 0 && s.best_cost == 1 << 30; s.capped--) search(&s, 0);   // over a share only
-    if (s.best_cost < 1 << 30) memcpy(p->owner, s.best, sizeof p->owner);                     // when nothing else fits
+    if (off) {   // else every share met and every character held: nothing moves
+        for (s.capped = 1; s.capped >= 0 && s.best_cost == 1 << 30; s.capped--) search(&s, 0);   // over a share only
+        if (s.best_cost < 1 << 30) memcpy(p->owner, s.best, sizeof p->owner);                     // when nothing else fits
+    }
+    claims_follow(p);
 }
 
+// A joiner who asked for characters before joining (MpMember.wants) claims each one no other member chose (by a trade,
+// a gift or a want of theirs) and takes, instead of a fair share, each of those in the party that their game has: its
+// holder's share passes to them, and settling hands it over as one move (claims_fit). The ones away stay claimed for
+// when the story brings them. So a party the tests form from XC3_MP_TRADE wants is dealt as wanted at once, without a
+// share-out that the wants' trades undo a moment later.
 int mp_party_join(MpParty *p, const MpMember *m) {
     if (p->n == MP_PLAYERS) return -1;
     int j = p->n++;
     p->m[j] = *m;
     p->m[j].has &= (uint8_t)mode_mask(p->mode);
     p->m[j].share = 0;
+    p->m[j].wants = 0;
+    unsigned wants = m->wants & mode_mask(p->mode);
+    for (int c = 0; c < mp_chars(p->mode); c++) {
+        int u = p->claim[c];
+        if (!(wants >> c & 1) || ((p->chosen >> c & 1) && u >= 0 && u < j)) continue;   // another member chose it
+        p->claim[c] = (int8_t)j;
+        p->chosen |= (uint8_t)(1u << c);
+    }
     for (int c = 0; c < mp_chars(p->mode); c++)
         if (p->owner[c] < 0 && p->m[j].has >> c & 1) p->m[j].share++;   // a character only the joiner has
-    int total = total_chars(p), cap_j = member_cap(p, j);
-    int target = total / p->n;
-    if (target > cap_j) target = cap_j;
-    while (p->m[j].share < target) {   // a fair share: the members holding most give one each in turn
-        int d = 0;
-        for (int i = 1; i < j; i++)
-            if (p->m[i].share >= p->m[d].share) d = i;   // the latest joined first, so the leader keeps any odd one
-        if (!p->m[d].share) break;
-        p->m[d].share--, p->m[j].share++;
+    if (wants) {
+        for (int c = 0; c < mp_chars(p->mode); c++) {
+            int o = p->owner[c];
+            if (p->claim[c] == j && o >= 0 && o < j && has_char(p, j, c) && p->m[o].share) p->m[o].share--, p->m[j].share++;
+        }
+    } else {
+        int total = total_chars(p), cap_j = member_cap(p, j);
+        int target = total / p->n;
+        if (target > cap_j) target = cap_j;
+        while (p->m[j].share < target) {   // a fair share: the members holding most give one each in turn
+            int d = 0;
+            for (int i = 1; i < j; i++)
+                if (p->m[i].share >= p->m[d].share) d = i;   // the latest joined first, so the leader keeps any odd one
+            if (!p->m[d].share) break;
+            p->m[d].share--, p->m[j].share++;
+        }
     }
     balance_shares(p);
     mp_party_settle(p);
@@ -178,36 +271,97 @@ int mp_party_join(MpParty *p, const MpMember *m) {
 
 void mp_party_leave(MpParty *p, int i) {
     if (i < 0 || i >= p->n) return;
-    for (int c = 0; c < mp_chars(p->mode); c++)
-        if (p->owner[c] == i) p->owner[c] = -1;   // settling hands them out
+    for (int c = 0; c < mp_chars(p->mode); c++) {
+        if (p->owner[c] == i) p->owner[c] = -1;   // settling hands them out, and their claims with them
         else if (p->owner[c] > i) p->owner[c]--;
+        if (p->claim[c] == i) p->claim[c] = -1, p->chosen &= (uint8_t)~(1u << c);   // claimed again when it is back
+        else if (p->claim[c] > i) p->claim[c]--;
+    }
     memmove(p->m + i, p->m + i + 1, (size_t)(p->n - i - 1) * sizeof *p->m);
     p->n--;
     balance_shares(p);
     mp_party_settle(p);
 }
 
-// The story adds a character to member i's game or takes one away. One that i held goes to the member who has it too
-// and holds fewest, or to nobody; one new to the party becomes i's.
+// The member who claims character c when it is new to the party: the claimant of its Ouroboros partner, so that a
+// pair stays with one player, else the member who claims the fewest of the characters in the party (`present`), the
+// leader first. Who claims it does not depend on which member's game reports it first.
+static int first_claimant(const MpParty *p, int c, unsigned present) {
+    int pc = mp_partner(p->mode, c);
+    if (pc >= 0 && p->claim[pc] >= 0 && p->claim[pc] < p->n) return p->claim[pc];
+    int best = -1, fewest = 0;
+    for (int u = 0; u < p->n; u++) {
+        int k = 0;
+        for (int d = 0; d < mp_chars(p->mode); d++) k += d != c && (present >> d & 1) && p->claim[d] == u;
+        if (best < 0 || k < fewest) best = u, fewest = k;
+    }
+    return best;
+}
+
+// A member to hold character c meanwhile, among those whose games have it (`steady`: and have settled): the holder of
+// its partner, else the member holding fewest (`held`), the leader first. -1 when there is none.
+static int meanwhile(const MpParty *p, int c, const int *held, int steady) {
+    int pc = mp_partner(p->mode, c), op = pc >= 0 ? p->owner[pc] : -1;
+    if (has_char(p, op, c) && (!steady || !settling(p, op))) return op;
+    int to = -1;
+    for (int u = 0; u < p->n; u++)
+        if (has_char(p, u, c) && (!steady || !settling(p, u)) && (to < 0 || held[u] < held[to])) to = u;
+    return to;
+}
+
+// Where the characters go after members' games gained or lost some (mp_party_has, mp_party_settling). Each character
+// in the party goes to its claimant whenever the claimant's game has it, also from another member's hand, and only
+// after the holder's battle when they are in one. A character new to the party gets its claimant first
+// (first_claimant), so where it goes does not depend on which game reports it first. One whose claimant's game lacks
+// it stays with its holder while the holder's game has it or is changing its party (held through a scene: the other
+// games' reports follow). One new to the party whose claimant's game is changing its party goes to the claimant at
+// once: their report is still to come, and passing it through another member's hand for those seconds would hand
+// control and the character's fade over twice. Any other goes to a member whose game has it, holding it meanwhile
+// without claiming it (meanwhile): first among the games that have settled; while every game that has it is still
+// changing its party, its holder keeps it. One that no member's game has goes to nobody and stays claimed. The shares
+// become what each member holds (one a battle keeps from its claimant counted as the claimant's), so settling moves
+// nothing else: a story change never moves a claim.
+static void place(MpParty *p) {
+    int n = mp_chars(p->mode);
+    unsigned present = party_has_mask(p);
+    for (int c = 0; c < n; c++)   // in index order, so a pair's first character is claimed before its partner
+        if ((present >> c & 1) && (p->claim[c] < 0 || p->claim[c] >= p->n)) {
+            p->claim[c] = (int8_t)first_claimant(p, c, present);
+            p->chosen &= (uint8_t)~(1u << c);
+        }
+    int8_t was[MP_CHARS];
+    memcpy(was, p->owner, sizeof was);
+    int held[MP_PLAYERS] = {0}, placing = 0;
+    for (int c = 0; c < n; c++) {
+        int o = p->owner[c], u = p->claim[c], kept = o >= 0 && o < p->n;
+        if (!(present >> c & 1)) p->owner[c] = -1;
+        else if (kept && p->m[o].busy && has_char(p, o, c)) {}   // a battle keeps it for now
+        else if (has_char(p, u, c)) p->owner[c] = (int8_t)u;
+        else if (kept && (has_char(p, o, c) || p->m[o].settling)) {}   // held, or held through its holder's change
+        else if (!kept && settling(p, u)) p->owner[c] = (int8_t)u;      // new: its claimant's report is still to come
+        else p->owner[c] = -2, placing = 1;                              // placed below
+        if (p->owner[c] >= 0) held[p->owner[c]]++;
+    }
+    for (int c = 0; placing && c < n; c++) {
+        if (p->owner[c] != -2) continue;
+        int to = meanwhile(p, c, held, 1);
+        if (to < 0) to = was[c] >= 0 && was[c] < p->n ? was[c] : meanwhile(p, c, held, 0);
+        p->owner[c] = (int8_t)to;   // some member's game has it: it is in the party
+        held[to]++;
+    }
+    for (int u = 0; u < p->n; u++) p->m[u].share = 0;
+    for (int c = 0; c < n; c++)
+        if (p->owner[c] >= 0) p->m[claimed_back(p, c) ? p->claim[c] : p->owner[c]].share++;
+}
+
+// The story adds characters to member i's game or takes them away; the other members' games follow within moments,
+// one report at a time (place). The one change of claims is a member whose save lacked characters the others have and
+// has more now: they take a fairer share as on joining, and the claims follow that move.
 void mp_party_has(MpParty *p, int i, unsigned has) {
     if (i < 0 || i >= p->n) return;
-    int n = mp_chars(p->mode);
     int old_cap = member_cap(p, i);
-    has &= mode_mask(p->mode);
-    for (int c = 0; c < n; c++) {
-        int now = (int)(has >> c & 1), to = -1;
-        if (now == (p->m[i].has >> c & 1)) continue;
-        for (int u = 0; u < p->n; u++)
-            if (u != i && p->m[u].has >> c & 1 && (to < 0 || p->m[u].share < p->m[to].share)) to = u;
-        if (now && to < 0) p->m[i].share++;
-        if (!now && p->owner[c] == i) {
-            p->owner[c] = -1;
-            if (p->m[i].share > 0) p->m[i].share--;
-            if (to >= 0) p->m[to].share++;
-        }
-    }
-    p->m[i].has = (uint8_t)has;
-    balance_shares(p);
+    p->m[i].has = (uint8_t)(has & mode_mask(p->mode));
+    place(p);
     int total = total_chars(p), fair = total / p->n, new_cap = member_cap(p, i);
     if (old_cap < fair && new_cap > old_cap) {
         int target = new_cap < fair ? new_cap : fair;
@@ -222,19 +376,117 @@ void mp_party_has(MpParty *p, int i, unsigned has) {
     mp_party_settle(p);
 }
 
+void mp_party_settling(MpParty *p, int i, int on) {
+    if (i < 0 || i >= p->n || p->m[i].settling == (on != 0)) return;
+    p->m[i].settling = (uint8_t)(on != 0);
+    MpParty t = *p;
+    place(&t);
+    // Nothing moves (the usual case): the shares stay as the share-out left them, also one a battle still holds back.
+    if (!memcmp(t.owner, p->owner, sizeof t.owner)) return;
+    *p = t;
+    mp_party_settle(p);
+}
+
 int mp_party_trade(MpParty *p, int a, int ca, int b, int cb) {
     int n = mp_chars(p->mode);
     if (a < 0 || b < 0 || a >= p->n || b >= p->n || a == b || p->m[a].busy || p->m[b].busy) return 0;
     if (ca < 0 || ca >= n || p->owner[ca] != a || !(p->m[b].has >> ca & 1)) return 0;
     if (cb < -1 || cb >= n || (cb >= 0 && (p->owner[cb] != b || !(p->m[a].has >> cb & 1)))) return 0;
-    p->owner[ca] = (int8_t)b;
-    if (cb >= 0) p->owner[cb] = (int8_t)a;
+    p->owner[ca] = p->claim[ca] = (int8_t)b;   // the claims go along: what the story takes away comes back to them
+    p->chosen |= (uint8_t)(1u << ca);
+    if (cb >= 0) p->owner[cb] = p->claim[cb] = (int8_t)a, p->chosen |= (uint8_t)(1u << cb);
     else if (p->m[a].share > 0) p->m[a].share--, p->m[b].share++;   // a gift: shares follow so settling does not undo it
     else if (p->m[b].share < mp_party_count(p, b)) {   // a held ca over share (capped=0): give b a share if needed
         for (int u = 0; u < p->n; u++)
             if (u != b && p->m[u].share > mp_party_count(p, u)) { p->m[u].share--, p->m[b].share++; break; }
     }
     return 1;
+}
+
+int mp_party_reserve(MpParty *p, int i, int c) {
+    if (i < 0 || i >= p->n || c < 0 || c >= mp_chars(p->mode) || p->owner[c] >= 0 || (party_has_mask(p) >> c & 1)) return 0;
+    if (p->claim[c] >= 0 && p->claim[c] < p->n && p->claim[c] != i) return 0;
+    p->claim[c] = (int8_t)i;
+    p->chosen |= (uint8_t)(1u << c);
+    return 1;
+}
+
+static const char *holder_of(const MpParty *p, int c) {
+    int o = p->owner[c];
+    return o >= 0 && o < p->n ? p->m[o].name : "";
+}
+
+static const char *claimant_of(const MpParty *p, int c) {
+    int u = p->claim[c];
+    return u >= 0 && u < p->n ? p->m[u].name : "";
+}
+
+int mp_party_change(const MpParty *before, const MpParty *after, int c, char *out, size_t cap) {
+    if (c < 0 || c >= mp_chars(after->mode)) return 0;
+    const char *was = holder_of(before, c), *now = holder_of(after, c), *claimed = claimant_of(before, c), *claims = claimant_of(after, c);
+    int moved = !mp_name_eq(was, now), reclaimed = !mp_name_eq(claimed, claims);
+    unsigned in_before = party_has_mask(before) >> c & 1, in_after = party_has_mask(after) >> c & 1;
+    int u = after->claim[c], pc = mp_partner(after->mode, c), o = after->owner[c];
+    // Held through a change: the holder's game left the character out just now and the holder keeps it (place). Said
+    // once, when their game leaves it out, so a character that comes back moments later costs one line, not two moves.
+    int through = !moved && !reclaimed && *now && in_after && !has_char(after, o, c) && has_char(before, mp_party_find(before, now), c);
+    if (!moved && !reclaimed && !through) return 0;
+    const char *late = "; theirs at once: their game is changing its party and reports it in a moment";
+    char why[192];
+    if (through)
+        snprintf(why, sizeof why, "%s's game left it out while changing its party (a scene, a map load or a story step): "
+                 "held through the change, as the other games follow", now);
+    else if (!in_after && reclaimed && *claims)
+        snprintf(why, sizeof why, "%s claims it while no member's game has it: theirs when the story brings it back", claims);
+    else if (!in_after && reclaimed)
+        snprintf(why, sizeof why, "%s, who claimed it, left the party: it is claimed again when the story brings it back", claimed);
+    else if (!in_after)
+        snprintf(why, sizeof why, "no member's game has it in its party now%s%s", *claims ? "; it stays claimed by " : "", claims);
+    else if (!in_before && reclaimed)
+        snprintf(why, sizeof why, "new to the party: %s claims it, as %s%s%s", claims,
+                 pc >= 0 && mp_name_eq(claimant_of(after, pc), claims) ? "they claim its partner " : "the member who claims the fewest characters",
+                 pc >= 0 && mp_name_eq(claimant_of(after, pc), claims) ? mp_char_name(after->mode, pc) : "",
+                 !mp_name_eq(now, claims) ? "; held meanwhile, until their game has it too" : has_char(after, u, c) ? "" : late);
+    else if (*claims && mp_name_eq(now, claims) && !has_char(after, u, c))
+        snprintf(why, sizeof why, "%s claims it%s", claims, late);
+    else if (*claims && !has_char(after, u, c))
+        snprintf(why, sizeof why, "%s claims it but their game does not have it now: held meanwhile", claims);
+    else if (*claims && !reclaimed && mp_name_eq(now, claims))
+        snprintf(why, sizeof why, "back with %s, who claims it", claims);
+    else if (*claims && !mp_name_eq(now, claims))
+        snprintf(why, sizeof why, "%s claims it and has it again: theirs when %s's battle ends", claims, now);
+    else
+        snprintf(why, sizeof why, "%s: %s claims it from now on", (after->chosen >> c & 1) ? "a trade, a gift or a want" : "the share-out", claims);
+    if (moved)
+        snprintf(out, cap, "%s goes from %s to %s: %s", mp_char_name(after->mode, c), *was ? was : "nobody", *now ? now : "nobody", why);
+    else
+        snprintf(out, cap, "%s stays with %s: %s", mp_char_name(after->mode, c), *now ? now : "nobody", why);
+    return 1;
+}
+
+// ---- whether a member's game is changing its party (mp.h, MpSettle). The first state report sets the party it
+// starts from: the hello's is the game's guess before it read its party, and no change of it.
+
+void mp_settle_has(MpSettle *s, unsigned has, uint64_t now_ns) {
+    if ((s->told & 1) && s->has != (uint8_t)has) s->changed_ns = now_ns | 1;
+    s->has = (uint8_t)has, s->told |= 1;
+}
+
+void mp_settle_pose(MpSettle *s, uint32_t map, uint16_t story, uint32_t event, uint64_t now_ns) {
+    if (map) {   // a pose without a map (a load) has no story point
+        if ((s->told & 2) && s->story != story) s->changed_ns = now_ns | 1;
+        s->story = story, s->told |= 2;
+    }
+    uint32_t scene = !map ? MP_SETTLE_LOADING : event;
+    if (scene == s->scene) return;
+    if (s->scene) s->changed_ns = now_ns | 1;   // one ended: its game reports what it changed in a moment
+    s->scene = scene;
+    s->scene_ns = scene ? now_ns | 1 : 0;
+}
+
+int mp_settling(const MpSettle *s, uint64_t now_ns) {
+    if (s->scene && now_ns < s->scene_ns + MP_SETTLE_SCENE_MS * 1000000ull) return 1;
+    return s->changed_ns && now_ns < s->changed_ns + MP_SETTLE_MS * 1000000ull;
 }
 
 int mp_party_pick(const MpParty *p, int i, unsigned avoid) {
@@ -246,6 +498,14 @@ int mp_party_pick(const MpParty *p, int i, unsigned avoid) {
     for (int c = 0; c < n; c++)
         if (p->owner[c] == i && !(avoid >> c & 1)) return c;
     return -1;
+}
+
+unsigned mp_lesson_waits(const MpParty *p, int mine) {
+    if (mine < 0 || mine >= p->n) return 0;
+    unsigned others = 0;
+    for (int u = 0; u < p->n; u++)
+        if (u != mine && mp_party_pick(p, u, 0) >= 0) others |= 1u << u;
+    return others ? others : mp_party_pick(p, mine, 0) >= 0 ? 1u << mine : 0;
 }
 
 unsigned mp_party_standing(const MpParty *p, int holder, const MpPose *pose) {

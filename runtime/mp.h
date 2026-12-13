@@ -14,19 +14,43 @@ const char *mp_char_name(int mode, int c);
 int mp_partner(int mode, int c);               // the Ouroboros interlink partner, -1 for none
 
 // ---- party rules (mp_party.c, pure: no locks, threads or I/O; the relay holds the lock). Every character that a
-// member's save has belongs to exactly one member, so no character is in a party twice. A member controls only their
-// own characters; one with none spectates.
+// member's game has in its party belongs to exactly one member, so no character is in a party twice. A member controls
+// only their own characters; one with none spectates.
+//
+// Each character also has a claimant: the member it goes to whenever it is in the party. The share-out at a join or a
+// leave and every trade set the claimant to the new holder; the story never does. A character the story takes out of
+// the party keeps its claimant, and when the story brings it back it goes to that member again, from whichever game
+// reports it first. A character new to the party is claimed by the claimant of its Ouroboros partner, else by the
+// member who claims the fewest characters in the party (the leader first). A member can claim a character that no
+// member's game has now (mp_party_reserve). While the claimant's own game lacks a character that another member's
+// game has, a member whose game has it holds it meanwhile.
+//
+// The story changes the party on every member's game, one game a moment after another, and a game reports its party
+// only between scenes. While a member's game is changing its party (MpMember.settling: in a scene, loading a map, or
+// moments after its party or story point changed), what it lacks counts as a report still to come: a character it
+// holds stays with it, and a character new to the party that it claims goes to it at once. Once its game has settled,
+// a character its game still lacks goes to a member whose game has it and has settled; while every game that has the
+// character is still changing its party, its holder keeps it.
+//
+// A player who asks for characters before joining (MpMember.wants; the tests' XC3_MP_TRADE) gets at the join each one
+// in the party that no other member chose, and a claim on each one away, instead of a share of the others.
 typedef struct {
     char name[MP_NAME];
-    uint8_t has;      // bit c: this player's save has character c
+    uint8_t has;      // bit c: this player's game has character c in its party now
     uint8_t share;    // how many characters this member should hold; allocation moves characters until they do
     uint8_t busy;     // in a battle: gives no character away until it ends
     int8_t current;   // the character they control, -1 unknown
+    uint8_t settling; // the relay's own (not on the wire): its game is changing its party now (mp_settling)
+    uint8_t wants;    // the relay's own: bit c, character c asked for before joining; mp_party_new and _join use it
 } MpMember;
 typedef struct {
     int mode, n;               // members in joining order; member 0 leads
     MpMember m[MP_PLAYERS];
-    int8_t owner[MP_CHARS];    // the member holding each character, -1 when no member's save has it
+    int8_t owner[MP_CHARS];    // the member holding each character, -1 when no member's game has it
+    int8_t claim[MP_CHARS];    // the member each character goes to whenever it is in the party, -1 none; the relay's
+                               // own (not on the wire: a roster received has -1 throughout)
+    uint8_t chosen;            // bit c: claim[c] came from a trade, a gift or a want, not from the share-out (the
+                               // relay's own, like claim)
 } MpParty;
 
 void mp_party_new(MpParty *p, int mode, const MpMember *leader);   // the leader holds every character they have
@@ -36,9 +60,39 @@ void mp_party_has(MpParty *p, int i, unsigned has);   // member i's game gained 
 void mp_party_settle(MpParty *p);                   // moves characters toward the shares; after `busy` cleared
 int mp_party_trade(MpParty *p, int a, int ca, int b, int cb);   // a gives ca to b, b gives cb to a (-1: nothing back);
                                                                 // 1 when done
+// Member i's game starts or stops changing its party (MpMember.settling). When it stops, a character held or claimed
+// through the change that its game still lacks is placed again; when nothing moves, the shares stay as they were.
+void mp_party_settling(MpParty *p, int i, int settling);
+// Member i claims character c, which no member's game has now: it goes to i whenever the story brings it to the
+// party. 1 when done or already i's claim; 0 when c is in the party now (ask its holder) or another member claims it.
+int mp_party_reserve(MpParty *p, int i, int c);
+// Character c's change of holder or claimant between two rosters of one party (members are matched by name: `before`
+// may have others) and why, as a line of the relay's log in `out`: 1 when there is one, 0 when nothing changed.
+int mp_party_change(const MpParty *before, const MpParty *after, int c, char *out, size_t cap);
 int mp_party_count(const MpParty *p, int i);        // characters member i holds
 int mp_party_pick(const MpParty *p, int i, unsigned avoid);   // the character member i should control: their current
                                                               // one unless in avoid (bit c), else one of theirs; -1 none
+// The members whose fight may still finish a battle lesson step that member `mine`'s game is on, one bit each. A
+// lesson counts the actions of one character, and which one is not known here: each other member who holds a playable
+// character may be the one. Bit `mine` alone: nobody else holds one, so the step is this member's to do. 0: nobody.
+unsigned mp_lesson_waits(const MpParty *p, int mine);
+// Whether a member's game is changing its party now, from its reports (mp_party.c, pure; the relay keeps one for each
+// player). A game is changing its party while it plays a story scene (up to MP_SETTLE_SCENE_MS of one scene) or loads a
+// map, and for MP_SETTLE_MS after that ends and after its party or story point changes: the other games follow a story
+// change within seconds, and a game reports its party only between scenes.
+enum { MP_SETTLE_MS = 3000, MP_SETTLE_SCENE_MS = 20000 };
+#define MP_SETTLE_LOADING 0xffffffffu
+typedef struct {
+    uint64_t changed_ns;   // when its party, story point or scene last changed; 0 never
+    uint64_t scene_ns;     // when the scene or map load it is in now began; 0 none
+    uint32_t scene;        // that scene's event id, MP_SETTLE_LOADING for a map load
+    uint16_t story;        // its story point, once a pose gave it (`told` bit 1)
+    uint8_t has, told;     // its party, once a state report gave it (`told` bit 0)
+} MpSettle;
+void mp_settle_has(MpSettle *s, unsigned has, uint64_t now_ns);   // a state report: the characters its game has
+// A pose: its map (0: loading one), story point and the story event it plays (0 none).
+void mp_settle_pose(MpSettle *s, uint32_t map, uint16_t story, uint32_t event, uint64_t now_ns);
+int mp_settling(const MpSettle *s, uint64_t now_ns);   // 1 while its game is changing its party
 int mp_party_find(const MpParty *p, const char *name);        // the member's index, -1 when not in the party
 int mp_name_cmp(const char *a, const char *b);                // ASCII case-insensitive order
 int mp_name_eq(const char *a, const char *b);                 // ASCII case-insensitive equality
@@ -70,6 +124,8 @@ enum {
     MP_UDP_PROBE, MP_MOTION, MP_PEER_MOTION, // UDP endpoint probe and client/relay motion snapshots
     MP_LOOT_SPAWN, MP_LOOT_TAKE, MP_LOOT_GONE, // resolved enemy drop, first pickup, expired local copy
     MP_TUTORIAL_ACTION, // native battle lesson action from the character's holder, for party members on any map
+    MP_TUTORIAL_STEP,   // client: u16 lesson, u16 the furthest step its battle lesson passed (MP_LESSON_ENDED: it ended);
+                        // relay: the sender's name and the same, for the other party members on any map
 };
 enum {
     MP_BUILDS = MP_CHARS, MP_BUILD_BYTES = 0x3100,
@@ -134,6 +190,19 @@ int mp_client_tutorial_kept(void);                  // lock-free: some are store
 int mp_client_tutorial_kept_take(MpTutorialAction *out, uint16_t tutorial, uint16_t step, uint32_t enemy,
                                  uint16_t accepted_art_step);   // 1 with the next one this run of the lesson has not heard
 void mp_client_tutorial_rewind(uint16_t tutorial);  // a new run of the lesson hears them all again
+// How far a party member's battle lesson has come: the furthest step it passed, MP_LESSON_ENDED once the lesson ended
+// on its own last steps. Each game keeps the furthest step of each member's lessons while it is in the party.
+enum { MP_LESSON_ENDED = 0xffff };
+typedef struct {
+    char from[MP_NAME];
+    uint16_t tutorial, step;
+} MpTutorialStep;
+void mp_tutorial_step_put(MpOut *out, const MpTutorialStep *passed);
+int mp_tutorial_step_get(MpTutorialStep *passed, MpIn *in);
+void mp_client_tutorial_step(uint16_t tutorial, uint16_t step);   // tells the party, while this game is in one
+// 1 when member `from` (NULL: any other member still in the party) passed `step` of lesson `tutorial` or ended it;
+// `who` (may be NULL) gets that member's name.
+int mp_client_tutorial_passed(uint16_t tutorial, uint16_t step, const char *from, char who[MP_NAME]);
 void mp_party_put(MpOut *o, const MpParty *p);
 int mp_party_get(MpParty *p, MpIn *in);   // 1 when well formed (n = 0: not in a party)
 

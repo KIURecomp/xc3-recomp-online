@@ -89,6 +89,9 @@ typedef struct {
 typedef struct {
     int invite_sent;
     uint64_t trade_asked;
+    int reserved;   // bit c: character c, away from every member's game, was asked for (party_test)
+    int wants_told;          // the wants went to the relay while in no party, on connection wants_gen (party_test)
+    uint32_t wants_gen;
     int lure_frame, lure_from;
 } TestState;
 
@@ -1669,8 +1672,16 @@ static int own_characters(Cpu *c, uint64_t g, const MpParty *party, const MpPose
     // MP_BUILD_SETTLE_MS: a watcher's game hands the character it controls to the member who holds it.
     int spectating = mp_watch_settled(&no_character_ns, want < 0, now);
     plat_mutex_lock(&ui_lock);
+    int was_spectating = ui.spectating;
     ui.spectating = spectating;
     plat_mutex_unlock(&ui_lock);
+    if (spectating != was_spectating) {
+        int o = party->owner[cur];
+        if (spectating)
+            rt_log("mp: this player holds no character in the party now: they watch %s (%s) and move nobody", mp_char_name(party->mode, cur),
+                   o >= 0 ? party->m[o].name : "no member's");
+        else rt_log("mp: this player holds a character in the party again (%s): no longer watching", mp_char_name(party->mode, want));
+    }
 
     if (party->owner[cur] == i && !displaced && ((!cur_down && !(avoid >> cur & 1)) || fallen >= 0)) return 0;
 
@@ -1705,6 +1716,12 @@ static int own_characters(Cpu *c, uint64_t g, const MpParty *party, const MpPose
     int reason = displaced ? MP_SW_INTERLINK : (cur_down && party->owner[cur] == i ? MP_SW_DOWN : MP_SW_OTHER);
     int was = displaced ? lead_f : cur;
     int holder = displaced ? party->owner[lead_f] : p.owner[cur];
+    // Once a switch: the party's roster is what moves this player's control (mp_relay.c logs why its holders change).
+    const char *was_name = mp_char_name(p.mode, was), *by = holder >= 0 ? p.m[holder].name : "";
+    if (reason == MP_SW_INTERLINK) rt_log("mp: this player controls %s now: %s's Interlink took %s", mp_char_name(p.mode, want), by, was_name);
+    else if (reason == MP_SW_DOWN) rt_log("mp: this player controls %s now: %s is down", mp_char_name(p.mode, want), was_name);
+    else if (holder >= 0) rt_log("mp: this player controls %s now, one of their own: %s is %s's", mp_char_name(p.mode, want), was_name, by);
+    else rt_log("mp: this player controls %s now, one of their own: no member holds %s", mp_char_name(p.mode, want), was_name);
     if (reason != MP_SW_DOWN && holder < 0) return spectating;
 
     MpSwitch sw = {.mode = p.mode, .reason = reason, .was = (int8_t)was, .now = (int8_t)want};
@@ -1723,11 +1740,35 @@ static int own_characters(Cpu *c, uint64_t g, const MpParty *party, const MpPose
 
 // ---- automated party and encounter setup
 
+// XC3_MP_TRADE lists this player's standing wants, "<want> <give>" pairs in order. While this player is in no party,
+// every want goes to the relay before they invite or accept, so the party they start or join gives them their wants at
+// once (mp_party_new, mp_party_join) rather than a share-out the trades below undo a moment later. In a party, a
+// wanted character that no member's game has now is asked for once while it is away, which makes it this player's
+// claim for when the story brings it back (mp_relay.c, ask_trade); the list goes on past it. One that another member
+// holds is asked of them, one offer at a time.
 static void party_test(const MpView *v) {
     const char *who = cfg_get("XC3_MP_INVITE"), *trade = cfg_get("XC3_MP_TRADE");
     int me = mp_me_in(&v->party);
+    uint32_t gen = mp_client_gen();
+    if (me < 0) tst.reserved = 0;
+    if (me >= 0) tst.wants_told = 0;   // told again after leaving
+    else if (trade && v->link == MP_LINK_UP && (!tst.wants_told || tst.wants_gen != gen)) {
+        int want, give, n;
+        for (const char *t = trade; sscanf(t, "%d %d%n", &want, &give, &n) == 2; t += n)
+            if (want >= 0 && want < MP_CHARS) mp_client_send_trade(MP_TRADE, NULL, want, -1);
+        tst.wants_told = 1, tst.wants_gen = gen;
+    }
     for (int want, give, n; trade && me >= 0 && sscanf(trade, "%d %d%n", &want, &give, &n) == 2; trade += n) {
-        if (want < 0 || want >= MP_CHARS || give < -1 || give >= MP_CHARS || v->party.owner[want] == me) continue;
+        if (want < 0 || want >= mp_chars(v->party.mode) || give < -1 || give >= MP_CHARS || v->party.owner[want] == me) continue;
+        if (v->party.owner[want] < 0) {
+            if (!(tst.reserved >> want & 1)) {
+                rt_log("mp: test: asking for %s, which no member's game has now", mp_char_name(v->party.mode, want));
+                mp_client_send_trade(MP_TRADE, NULL, want, -1);
+                tst.reserved |= 1 << want;
+            }
+            continue;
+        }
+        tst.reserved &= ~(1 << want);   // asked again the next time it is away
         if (!tst.trade_asked || mp_elapsed_ns(plat_now_ns(), tst.trade_asked) > SWITCH_WAIT) {
             mp_client_send_trade(MP_TRADE, NULL, want, give);
             tst.trade_asked = plat_now_ns();

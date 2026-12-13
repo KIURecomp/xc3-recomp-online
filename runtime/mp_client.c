@@ -39,6 +39,11 @@ static int encounter_head, tutorial_pending;
 enum { TUTORIAL_KEPT = 256, TUTORIAL_REPEATS = 64 };
 static struct { MpTutorialAction action; uint8_t count, fed; } kept[TUTORIAL_KEPT];
 static int kept_n, kept_next, tutorial_kept;
+// How far each party member's battle lessons came (MP_TUTORIAL_STEP): one entry per member and lesson, with the
+// furthest step reported. Kept like the reports above, for a member who reaches the lesson later.
+enum { TUTORIAL_PASSED = 64 };
+static MpTutorialStep passed[TUTORIAL_PASSED];
+static int passed_n, passed_next, tutorial_passed;
 static uint32_t action_version;
 static int dead, rejected, link_atomic;
 static int want_online, hosting_local, thread_started, req_gen;
@@ -113,6 +118,23 @@ static void clear_queue(MessageQueue *q) {
 static void clear_kept(void) {
     kept_n = kept_next = 0;
     __atomic_store_n(&tutorial_kept, 0, __ATOMIC_RELEASE);
+    passed_n = passed_next = 0;
+    __atomic_store_n(&tutorial_passed, 0, __ATOMIC_RELEASE);
+}
+
+// A member's lesson only goes forward: a lower step is the same lesson started over after a lost fight, and the
+// steps it had passed stay passed. The oldest entry gives way to a new one.
+static void keep_step(const MpTutorialStep *step) {
+    int i = 0;
+    while (i < passed_n && (passed[i].tutorial != step->tutorial || !mp_name_eq(passed[i].from, step->from))) i++;
+    if (i == passed_n) {
+        i = passed_next;
+        passed_next = (passed_next + 1) % TUTORIAL_PASSED;
+        if (passed_n < TUTORIAL_PASSED) passed_n++;
+        passed[i] = *step;
+    }
+    else if (step->step > passed[i].step) passed[i].step = step->step;
+    __atomic_store_n(&tutorial_passed, 1, __ATOMIC_RELEASE);
 }
 
 // The same report of the same lesson step from the same member. The enemy counts by type: a member who fights
@@ -366,6 +388,10 @@ static void take(int type, MpIn *in, uint64_t received_ns) {
             keep_report(&action);
             if (action.map == pose.map) push(&tutorials, type, &action, sizeof action);
         }
+    } else if (type == MP_TUTORIAL_STEP) {
+        MpTutorialStep step = {0};
+        mp_get_str(in, step.from);
+        if (mp_party_find(&view.party, step.from) >= 0 && mp_tutorial_step_get(&step, in)) keep_step(&step);
     } else if (type == MP_LOOT_SPAWN || type == MP_LOOT_TAKE || type == MP_LOOT_GONE) {
         while (in->p < in->end) {
             MpLoot drop;
@@ -1026,6 +1052,32 @@ void mp_client_tutorial_rewind(uint16_t tutorial) {
     for (int i = 0; i < kept_n; i++)
         if (kept[i].action.tutorial == tutorial) kept[i].fed = 0;
     plat_mutex_unlock(&lock);
+}
+
+void mp_client_tutorial_step(uint16_t tutorial, uint16_t step) {
+    MpOut out = {0};
+    mp_tutorial_step_put(&out, &(MpTutorialStep){.tutorial = tutorial, .step = step});
+    plat_mutex_lock(&lock);
+    if (tutorial && view.link == MP_LINK_UP && view.party.n > 1 && !dead) {
+        push(&outgoing, MP_TUTORIAL_STEP, out.b, out.n);
+        plat_cond_signal(&wake);
+    }
+    plat_mutex_unlock(&lock);
+}
+
+int mp_client_tutorial_passed(uint16_t tutorial, uint16_t step, const char *from, char who[MP_NAME]) {
+    if (!tutorial || !__atomic_load_n(&tutorial_passed, __ATOMIC_ACQUIRE)) return 0;
+    int found = 0;
+    plat_mutex_lock(&lock);
+    for (int i = 0; i < passed_n && !found; i++) {
+        const MpTutorialStep *p = &passed[i];
+        // The sender must still be in the party; the relay never sends a game its own steps.
+        found = p->tutorial == tutorial && p->step >= step && (!from || mp_name_eq(from, p->from)) &&
+                mp_party_find(&view.party, p->from) >= 0 && !mp_name_eq(p->from, name);
+        if (found && who) snprintf(who, MP_NAME, "%s", p->from);
+    }
+    plat_mutex_unlock(&lock);
+    return found;
 }
 
 int mp_client_tutorial_kept_take(MpTutorialAction *out, uint16_t tutorial, uint16_t step, uint32_t enemy, uint16_t accepted_art_step) {
