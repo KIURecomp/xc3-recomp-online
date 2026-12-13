@@ -51,7 +51,18 @@ walks it back.
 
 A member with no playable character watches another member's character and moves nobody. A player outside your party
 is one translucent figure of the character they control: it is in no party slot, battle or HUD of your game, has no
-collision and cannot be targeted. A player who only watches is not shown outside their party.
+collision and cannot be targeted. It only shows their place and motion: no hit, heal, buff or healing field ever comes
+from it or reaches it, and should the game ever try one, it is dropped and the log says so once per player and kind
+(`mp: <player>'s figure would give a heal here: dropped`). A player who only watches is not shown outside their party.
+Membership follows the party roster, held for 5 seconds when the roster lacks a member for a moment (a map load, the
+game's start), so a member is never drawn as an outsider.
+
+A member's character is opaque on every other member's game except during its own quarter-second fade. Opacity is set
+through the game, which hands it to the character's model only when told of a change; written straight into memory, a
+fade was drawn only when one of the game's own happened to run, and could stay half-way. Each frame checks every
+character another member holds: an opacity of ours left below 1 is put back, and a model or a game channel that keeps
+it part-faded for 2 seconds is put right. At most every 10 seconds a character's line says who and why, for example
+`mp: Eunie (slot 2, Bea's) is drawn at 0.45 opacity here: its model kept an opacity the game was not told had changed`.
 
 Each frame names one mover for every body. Should two ever claim one, the game refuses the second and writes
 `mp: character slot N driven by A and B` to the log, once a slot.

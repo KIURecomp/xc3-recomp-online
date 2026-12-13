@@ -122,6 +122,8 @@ typedef struct {
     // those in which this game's battle copy was below / above the holder's HP or had another maximum just before.
     struct { uint32_t frames, low, high, max, gap; uint8_t said, fights; } hp_seen[MP_CHARS];
     uint64_t wait_ns[MP_CHARS];        // since when a followed body stands waiting for its member's pose (mp_show_waits)
+    uint64_t fade_said_ns[MP_CHARS];   // fade_audit: when a slot's body was last logged as drawn translucent
+    uint64_t fade_held_ns[MP_CHARS];   // and since when a channel of the game's holds it part-faded
     uint32_t healed[MP_CHARS], revive_hp[MP_CHARS], revive_fix_hp[MP_CHARS];
     uint8_t revive_seq[MP_CHARS], revive_buff[MP_CHARS], revive_fix_ticks[MP_CHARS], cleanse_seq[MP_CHARS], grant_seq;
     uint8_t in_status_mirror;
@@ -441,7 +443,7 @@ static void forget_mate(Cpu *c, uint64_t g, int slot) {
 // a pause or the end of the session, which use the party's bodies themselves and must not find one half faded.
 static void show_end(Cpu *c, uint64_t g, int slot) {
     uint32_t body = combat.show_body[slot];
-    if (body && mp_alive(c, g, body)) mp_entity_fade(mp_entity(c, g, body), 1);
+    if (body && mp_alive(c, g, body)) mp_entity_fade(c, mp_entity(c, g, body), 1);
     combat.show[slot] = (MpShow){0};
     combat.show_body[slot] = 0;
     combat.blend_pending[slot] = 0;
@@ -529,7 +531,7 @@ void mp_combat_suspend(Cpu *c, uint64_t g) {
     mp_mates_release(c, g);
     for (uint32_t index = 0; index < combat.held_n; index++) {
         uint32_t handle = combat.held_foes[index].handle;
-        mp_entity_fade(mp_entity(c, g, handle), 1);
+        mp_entity_fade(c, mp_entity(c, g, handle), 1);
         mute_enemy_ai(c, g, &combat.held_foes[index], 0);
     }
     for (int index = 0; index < MP_FOES * 2; index++) {
@@ -676,6 +678,45 @@ const float *mp_game_lead(uint64_t body) {
     return NULL;
 }
 
+// ---- the figures of players shown as actors of their own (mp_game.c, avatar_place): a place, a pose and a clip,
+// nothing else. The game gives a figure no battle actor (its battler is of the base class), so no hit, heal, buff or
+// healing field should ever name one; should the game still do so, filter_hit and mp_game_field_hit drop it here, on
+// any game, in a party or not, and say so once per player and kind.
+enum { FIGURE_HIT, FIGURE_HEAL, FIGURE_SUPPORT, FIGURE_FIELD, FIGURE_KINDS };
+static const char *const figure_kinds[FIGURE_KINDS] = {"a hit", "a heal", "a revival, buff or cleanse", "a healing field's tick"};
+static struct { uint32_t handle; char name[MP_NAME]; } figures[MP_SEEN];
+static uint32_t figures_n;
+static struct { char name[MP_NAME]; uint8_t said; } figure_said[MP_SEEN];
+
+// The game thread publishes the figures each tick; the battle's worker threads read them (figure_of).
+void mp_figures_set(const uint32_t *handles, const char (*names)[MP_NAME], int n) {
+    if (n > MP_SEEN) n = MP_SEEN;
+    for (int i = 0; i < n; i++) {
+        snprintf(figures[i].name, MP_NAME, "%s", names[i]);
+        __atomic_store_n(&figures[i].handle, handles[i], __ATOMIC_RELEASE);
+    }
+    __atomic_store_n(&figures_n, (uint32_t)n, __ATOMIC_RELEASE);
+}
+
+static const char *figure_of(uint32_t handle) {
+    uint32_t n = __atomic_load_n(&figures_n, __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0; handle && i < n; i++)
+        if (__atomic_load_n(&figures[i].handle, __ATOMIC_ACQUIRE) == handle) return figures[i].name;
+    return NULL;
+}
+
+static void figure_dropped(const char *who, int kind, int takes) {
+    int at = -1;
+    for (int i = 0; i < MP_SEEN && at < 0; i++)
+        if (figure_said[i].name[0] && mp_name_eq(figure_said[i].name, who)) at = i;
+    for (int i = 0; i < MP_SEEN && at < 0; i++)
+        if (!figure_said[i].name[0]) snprintf(figure_said[at = i].name, MP_NAME, "%s", who);
+    uint8_t bit = (uint8_t)(1u << kind);
+    if (at < 0 || (__atomic_fetch_or(&figure_said[at].said, bit, __ATOMIC_RELAXED) & bit)) return;
+    rt_log("mp: %s's figure %s %s here: dropped (a figure is an actor of its own and takes no part in this game's battles)",
+           who, takes ? "would take" : "would give", figure_kinds[kind]);
+}
+
 // hit_hook (world.c, main+0x209064): enforces single-owner combat authority across party members, enemies, DoTs, Smash,
 // and enemy self-damage so every character, DoT, and reaction applies once regardless of party size.
 static int filter_hit(uint64_t target_actor, uint64_t hit) {
@@ -683,14 +724,20 @@ static int filter_hit(uint64_t target_actor, uint64_t hit) {
     uint32_t tgt = *(uint32_t *)(uintptr_t)(hit + 0x24);
     if (!tgt && target_actor) tgt = *(uint32_t *)(uintptr_t)(target_actor + 0xd0);
 
+    uint64_t hf = 0;
+    memcpy(&hf, (const void *)(uintptr_t)(hit + 0x5a), 7);
+    const char *figure_by = figure_of(by), *figure_tgt = figure_of(tgt);
+    if (figure_by || figure_tgt) {
+        int kind = (hf & HF_HEAL) ? FIGURE_HEAL : (hf & (HF_REVIVE | HF_DISPEL)) ? FIGURE_SUPPORT : FIGURE_HIT;
+        figure_dropped(figure_tgt ? figure_tgt : figure_by, kind, figure_tgt != NULL);
+        return 1;
+    }
+
     uint32_t wn = __atomic_load_n(&combat.watch_n, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < wn; i++)
         if ((target_actor && target_actor == combat.watch_actor[i]) || (by && by == combat.watch_handle[i])) return 1;
 
     if (in_chain_now() || !combat.in_party_multi) return 0;
-
-    uint64_t hf = 0;
-    memcpy(&hf, (const void *)(uintptr_t)(hit + 0x5a), 7);
     int by_slot = by ? slot_of_handle(by) : -1;
     int tgt_slot = tgt ? slot_of_handle(tgt) : -1;
     int by_remote = remote_fighter(by_slot);
@@ -886,6 +933,16 @@ void mp_game_field_hit(Cpu *c) {
     uint8_t flags = 0;
     uint32_t amount = 0;
     int rule = MP_FIELD_KEEP, slot = -1, sent = 0;
+    if (mp_on && request && plat_mem_read(request, &source, 8) && plat_mem_read(request + 8, &target, 8) && target) {
+        uint32_t source_handle = 0, target_handle = 0;
+        plat_mem_read(target + 0xd0, &target_handle, 4);
+        if (source) plat_mem_read(source + 0xd0, &source_handle, 4);
+        const char *figure_by = figure_of(source_handle), *figure_tgt = figure_of(target_handle);
+        if (figure_by || figure_tgt) {
+            figure_dropped(figure_tgt ? figure_tgt : figure_by, FIGURE_FIELD, figure_tgt != NULL);
+            return;
+        }
+    }
     if (mp_on && request && plat_mem_read(request, &source, 8) && plat_mem_read(request + 8, &target, 8) && target &&
         plat_mem_read(request + 0x2d, &flags, 1) && (flags & 1) && plat_mem_read(request + 0x1c, &amount, 4)) {
         uint32_t source_handle = 0, target_handle = 0;
@@ -1844,8 +1901,69 @@ static void vitals_seen(int mode, int slot, const char *holder, const MpMate *m,
     }
 }
 
+static const char *show_state_name(int state) {
+    static const char *const names[] = {"the AI's", "the AI's, fading out", "the member's, fading in", "the member's",
+                                        "the member's, fading out", "the AI's, fading in"};
+    return state >= 0 && state < (int)(sizeof names / sizeof *names) ? names[state] : "?";
+}
+
+// Another member's character is drawn at full opacity on this game, outside a hand-over fade (MpShow) of its body.
+// Each tick every slot another member holds is checked (mp_fade_why) and what is wrong is put right where it is ours to
+// put right: our channel left below 1 goes back to 1; a model that kept an older opacity is given the current one; a
+// channel of the game's that holds the body of a member's pose part-faded, with no fade running, for
+// MP_FADE_HELD_MS goes back to 1, as the member's own game decides whether the character shows. A fade the game runs and
+// a body the game hides (0) stay the game's. At most one line per slot every MP_FADE_LOG_MS says who is drawn
+// translucent, why and what was done. `skip`: slots this tick leaves to the game (a hidden Interlink half, a chain attack's stage).
+static void fade_audit(Cpu *c, uint64_t g, const MpView *v, int me_idx, uint8_t skip) {
+    if (me_idx < 0 || v->party.n < 2) return;
+    uint64_t now_ns = plat_now_ns();
+    for (int s = 0; s < mp_chars(v->party.mode); s++) {
+        int holder = v->party.owner[s];
+        uint32_t body = holder >= 0 && holder < v->party.n && holder != me_idx && !(skip >> s & 1) ? mp_body_of(g, s) : 0;
+        uint64_t e = body && mp_alive(c, g, body) ? mp_entity(c, g, body) : 0;
+        MpFadeRead f;
+        if (!e || !mp_entity_fade_read(c, e, &f)) {
+            combat.fade_held_ns[s] = 0;
+            continue;
+        }
+        const MpShow *show = &combat.show[s];
+        int ours = combat.show_body[s] == body, channel = -1;
+        int why = mp_fade_why(f.ch, f.flags, f.animating, f.model, ours && mp_show_fading(show), &channel);
+        // A model or a game channel that stays part-faded with no fade running is put right once that has lasted
+        // MP_FADE_HELD_MS, so a writer of the game's that this audit does not know of is never fought every frame.
+        int held = why == MP_FADE_LATCHED || (why == MP_FADE_GAME_HELD && ours && show->state == MP_SHOW_PEER && channel >= 0);
+        if (!held) combat.fade_held_ns[s] = 0;
+        else if (!combat.fade_held_ns[s]) combat.fade_held_ns[s] = now_ns | 1;
+        // A body the game hides (Interlink, a member it keeps out of the field) is not drawn translucent: no line.
+        if (why == MP_FADE_SOLID || why == MP_FADE_HANDOVER || why == MP_FADE_GAME_HIDES) continue;
+        if (held && mp_elapsed_ns(now_ns, combat.fade_held_ns[s]) < MP_FADE_HELD_MS * 1000000ull) continue;
+        const char *done = "left to the game";
+        if (why == MP_FADE_LEFT) {
+            mp_entity_fade_set(c, e, MP_FADE_OURS, 1.0f);
+            done = "our channel set back to 1";
+        }
+        else if (why == MP_FADE_LATCHED) {
+            mp_entity_fade_set(c, e, MP_FADE_OURS, f.ch[MP_FADE_OURS]);
+            done = "the game told again, which gives the model the opacity the channels have";
+        }
+        else if (held) {
+            mp_entity_fade_set(c, e, channel, 1.0f);
+            done = "that channel set back to 1: the member's game decides whether the character shows";
+        }
+        if (held) combat.fade_held_ns[s] = 0;
+        if (!mp_log_due(&combat.fade_said_ns[s], now_ns, MP_FADE_LOG_MS)) continue;
+        float drawn = f.model >= 0.0f ? f.model : mp_fade_alpha(f.ch, f.flags);
+        char at[16] = "";
+        if (channel >= 0) snprintf(at, sizeof at, " (channel %d)", channel);
+        rt_log("mp: %s (slot %d, %s's) is drawn at %.2f opacity here: %s%s; channels %.2f %.2f %.2f %.2f %.2f %.2f, "
+               "model %.2f, flags %#x, fading %#x, body %s; %s",
+               mp_char_name(v->party.mode, s), s, v->party.m[holder].name, drawn, mp_fade_why_text(why), at, f.ch[0], f.ch[1],
+               f.ch[2], f.ch[3], f.ch[4], f.ch[5], f.model, f.flags, f.animating, ours ? show_state_name(show->state) : "the AI's", done);
+    }
+}
+
 void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
-    uint8_t now[MP_CHARS] = {0};
+    uint8_t now[MP_CHARS] = {0}, skip = 0;
     uint8_t fighting_mates = 0, mates_up = 0;
     char next_holder[MP_CHARS][MP_NAME] = {0};
     int i = mp_me_in(&v->party);
@@ -1924,6 +2042,7 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
             alpha = mp_show_alpha(show, now_ns);
             }
             int hidden = v->party.mode == MP_MODE_BASE && !mp_link_pose_matches(m->slot, p);
+            if (hidden || chain || mp_pose_in_chain(p)) skip |= (uint8_t)(1u << m->slot);
             int same_holder = combat.mate_of[m->slot] && combat.mate_handle[m->slot] == h && combat.mate_body[m->slot] == body && mp_name_eq(combat.mate_holder[m->slot], peer_name);
             if (!same_holder) {
                 forget_mate(c, g, m->slot);
@@ -1947,7 +2066,7 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
                     if (!staged) mp_entity_place(c, g, body, combat.hold_pos[m->slot], combat.hold_yaw[m->slot], alpha, 1);
                 }
                 else place_mate_motion(c, g, body, &v->peers[k], m, now_ns, !staged, alpha);
-                if (staged && !ai_only) mp_entity_fade(mp_entity(c, g, body), alpha);
+                if (staged && !ai_only) mp_entity_fade(c, mp_entity(c, g, body), alpha);
                 if (!ai_only && !staged && mp_show_follows(&combat.show[m->slot])) mirror_drawn(c, g, m->slot, body, m->mot_flags & 1);
                 // Field encounters wait on the native party AI even while another player drives this body.
                 animate_mate(c, g, body, m, !ai_only && shown != MP_SHOW_AI_OUT && !peer_paused && !staged, joint || (p->flags & MP_POSE_BATTLE));
@@ -2004,7 +2123,7 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
                 combat.led[m->slot].comp = 0;
                 combat.mate_sm[m->slot].target_ns = 0;
                 mp_anim_release(c, g, body, &combat.mate_animation[m->slot]);
-                mp_entity_fade(mp_entity(c, g, body), 1);   // the game hides this body itself; no fade of ours stays on it
+                mp_entity_fade(c, mp_entity(c, g, body), 1);   // the game hides this body itself; no fade of ours stays on it
             }
             combat.mate_handle[m->slot] = h;
             combat.mate_body[m->slot] = body;
@@ -2027,7 +2146,7 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
             stepped[s] = now[s] = 1;
             combat.mate_sm[s].target_ns = 0;
             mp_anim_release(c, g, body, &combat.mate_animation[s]);
-            mp_entity_fade(mp_entity(c, g, body), mp_show_alpha(show, now_ns));
+            mp_entity_fade(c, mp_entity(c, g, body), mp_show_alpha(show, now_ns));
             snprintf(next_holder[s], MP_NAME, "%s", peer_name);
         }
     }
@@ -2075,14 +2194,15 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
         combat.blend_pending[s] = 0;
         combat.blend_ns[s] = 0;
         if (shown == MP_SHOW_AI_IN && before == MP_SHOW_PEER_OUT) show_return(c, g, s, body, me, alpha);
-        else if (shown == MP_SHOW_AI_IN || shown == MP_SHOW_AI_OUT) mp_entity_fade(mp_entity(c, g, body), alpha);
+        else if (shown == MP_SHOW_AI_IN || shown == MP_SHOW_AI_OUT) mp_entity_fade(c, mp_entity(c, g, body), alpha);
         else if (shown == MP_SHOW_AI) {
             if (before == MP_SHOW_PEER) rt_log("mp: %s's member is gone (%s): the local character walks back from %.1f m", who, gone_why(v, me, s), gap);
-            mp_entity_fade(mp_entity(c, g, body), 1);
+            mp_entity_fade(c, mp_entity(c, g, body), 1);
             combat.show_body[s] = 0;
         }
         else show_end(c, g, s);   // a hand-over that could not go on (no place read, a second mover): the AI's again
     }
+    if (!chain) fade_audit(c, g, v, i, skip);
     memcpy(combat.mate_of, now, sizeof now);
     combat.fighting_mates = fighting_mates;
     combat.mates_up = mates_up;
@@ -3943,7 +4063,7 @@ void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *al
                                   local_rc == 3 || local_rc == 4 || local_rc == 6);
                 if (!chain) {
                     if (!staged && !phys_react) mp_entity_place(c, g, matched.handle, pos_out, yaw_out, is_ally ? 1 : GHOST, 1);
-                    else mp_entity_fade(mp_entity(c, g, matched.handle), is_ally ? 1 : GHOST);
+                    else mp_entity_fade(c, mp_entity(c, g, matched.handle), is_ally ? 1 : GHOST);
                     mute_enemy_ai(c, g, &matched, !engage);
                     if (engage && local == me->foes_n && !(me->flags & MP_POSE_PAUSED) && !world_event() &&
                         (fights[i]->pose.flags & (MP_POSE_BATTLE | MP_POSE_PAUSED)) == MP_POSE_BATTLE &&
@@ -4001,7 +4121,7 @@ void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *al
         if (!in_my_foes(combat.held_foes[i].handle, me->foes_n) && mp_hp_get(c, g, combat.held_foes[i].handle))
             mp_entity_place(c, g, combat.held_foes[i].handle, combat.held_foes[i].home, 0, 1, 1);
         else
-            mp_entity_fade(mp_entity(c, g, combat.held_foes[i].handle), 1);
+            mp_entity_fade(c, mp_entity(c, g, combat.held_foes[i].handle), 1);
         mute_enemy_ai(c, g, &combat.held_foes[i], 0);
     }
     if (now_n) memcpy(combat.held_foes, now, now_n * sizeof *now);

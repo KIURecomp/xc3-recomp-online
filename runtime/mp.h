@@ -328,6 +328,39 @@ int mp_pose_watches(const MpPose *pose, int slot);
 enum { MP_SHOW_SCENE_MS = 30000 };
 int mp_show_waits(int scene, uint64_t waited_ms);
 static inline int mp_show_follows(const MpShow *s) { return s->state == MP_SHOW_PEER_IN || s->state == MP_SHOW_PEER; }
+static inline int mp_show_fading(const MpShow *s) { return s->state != MP_SHOW_AI && s->state != MP_SHOW_PEER; }
+
+// ---- why a party member's character is drawn translucent (mp_party.c, pure; mp_combat.c, fade_audit). XC3 draws an
+// entity at the product of its FadeComponent's six channels (main+0xb0db70; the second counts only with flag bit 2),
+// but only hands that product to the model when a channel is set through the game (main+0xbab228 tells the entity,
+// which gives the model the product: main+0xb1c24c, main+0xbb0410). A hand-over fade of ours uses MP_FADE_OURS.
+enum { MP_FADE_CHANNELS = 6, MP_FADE_OURS = 4, MP_FADE_HELD_MS = 2000, MP_FADE_LOG_MS = 10000 };
+enum {
+    MP_FADE_SOLID,       // drawn at full opacity
+    MP_FADE_HANDOVER,    // a hand-over fade of ours (MpShow) runs: translucent on purpose
+    MP_FADE_LEFT,        // our channel was left below 1 outside a hand-over
+    MP_FADE_LATCHED,     // the channels say opaque, the model kept an older opacity: the game was not told of a change
+    MP_FADE_GAME_ANIM,   // the game fades a channel of its own now
+    MP_FADE_GAME_HIDES,  // a channel of the game's is at 0: the game hides the body
+    MP_FADE_GAME_HELD,   // a channel of the game's holds a value between 0 and 1 without a fade running
+};
+float mp_fade_alpha(const float ch[MP_FADE_CHANNELS], uint32_t flags);
+// `model`: the opacity the model was last given, negative when unknown. `animating`: one bit per channel the game
+// fades now. `handover`: a hand-over of ours fades this body. *channel is the channel to blame, -1 for none.
+int mp_fade_why(const float ch[MP_FADE_CHANNELS], uint32_t flags, uint8_t animating, float model, int handover, int *channel);
+const char *mp_fade_why_text(int why);
+// At most one line per `period_ms` for a subject: 1 when one is due now, which *last_ns then records.
+int mp_log_due(uint64_t *last_ns, uint64_t now_ns, uint64_t period_ms);
+
+// ---- who counts as a member of this party, held over a short gap of the roster (mp_party.c, pure). The roster (an
+// MP_PARTY message) is empty or without a member for a moment while a map loads, the game starts or the party is sent
+// again; a player who was in it MP_MEMBER_HOLD_MS ago still counts as a member, so their figure is never drawn as an
+// outsider's (translucent, GHOST) in that gap, nor their enemies as watched ones.
+enum { MP_MEMBER_HOLD_MS = 5000 };
+typedef struct { char name[MP_PLAYERS][MP_NAME]; uint64_t seen_ns[MP_PLAYERS]; } MpMemberHold;
+void mp_member_hold_see(MpMemberHold *h, const MpParty *party, const char *me, uint64_t now_ns);   // once a tick
+// 1: `name` is in the roster now; 2: only held (it was within MP_MEMBER_HOLD_MS); 0: not a member.
+int mp_member_held(const MpMemberHold *h, const MpParty *party, const char *name, uint64_t now_ns);
 
 // The bodies moved in one frame and who moves each, to prove that no body has two movers (mp_party.c, pure).
 enum { MP_CLAIMS = 48 };

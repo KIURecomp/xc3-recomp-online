@@ -157,7 +157,10 @@
 #define BATTLER_TYPE     0x1b49e50ull   // component type: battler (v+0x80 -> side, v+0x38 -> stats: hp +0x14, max +0x98)
 #define ENEMY_AI_TYPE    0x1b49e60ull   // component type: EnemyAI (v+0x18/v+0x88 enable, v+0x108 -> behavior)
 #define MOTION_TYPE      0x1b4ac68ull   // component type: MotionComponent (ml::AnmController wrapper)
-#define FADE_VTABLE      0x1b03240ull   // fade component (alpha +0x60)
+#define FADE_VTABLE      0x1b03240ull   // fade component: six opacity channels at +0x50, flags +0xe0 (mp.h, MP_FADE_*)
+#define FN_FADE_SET      0xb0db60ull    // FadeComponent: channel w1 = s0, then tells its entity (main+0xbab228)
+#define MODEL_TYPE       0x1b492d0ull   // component type: model (v+0x90 gives it the entity's opacity)
+#define MODEL_ALPHA_SET  0xbb0410ull    // that v+0x90 of the model class: keeps the opacity at +0x58
 #define ENEMY_AI_VTABLE  0x1b04590ull   // enemy AI state machine (base set-enabled at v+0x18)
 #define PC_BEHAVIOR_VTABLE   0x1b05bb0ull   // a playable character's behaviour (motion state stack at +0x5f8)
 #define HERO_BEHAVIOR_VTABLE 0x1b061b8ull   // the same for the class derived from it (the Hero)
@@ -252,7 +255,17 @@ uint64_t mp_game_system(uint64_t g, uint64_t slot);
 uint64_t mp_entity(Cpu *c, uint64_t g, uint32_t handle);
 uint64_t mp_component(Cpu *c, uint64_t e, uint64_t type);
 uint64_t mp_entity_part(uint64_t e, uint64_t vtable);
-void mp_entity_fade(uint64_t e, float alpha);
+// Sets our opacity channel (MP_FADE_OURS) of an entity through the game, which hands the new opacity to its model.
+void mp_entity_fade(Cpu *c, uint64_t e, float alpha);
+// An entity's FadeComponent as it is: the channels, flags (+0xe0), one bit per channel the game fades now (a byte at
+// +0x78 + 0x14 * channel), and `model`, the opacity its model was last given (-1 when its model is of another class).
+typedef struct { float ch[MP_FADE_CHANNELS]; uint32_t flags; uint8_t animating; float model; } MpFadeRead;
+int mp_entity_fade_read(Cpu *c, uint64_t e, MpFadeRead *out);
+// Sets one channel through the game even when it has that value already, so the model is given the opacity again.
+void mp_entity_fade_set(Cpu *c, uint64_t e, int channel, float alpha);
+// The handles of the figures shown for other players (mp_game.c, avatar_place) and whose each is: no hit or healing
+// field that names one runs (mp_combat.c, filter_hit and mp_game_field_hit).
+void mp_figures_set(const uint32_t *handles, const char (*names)[MP_NAME], int n);
 int mp_alive(Cpu *c, uint64_t g, uint32_t handle);
 int mp_read_pos_yaw(Cpu *c, uint64_t g, uint32_t handle, float pos[3], float *yaw);
 uint64_t mp_battle_actor(Cpu *c, uint32_t handle);

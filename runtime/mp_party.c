@@ -329,6 +329,78 @@ int mp_pose_watches(const MpPose *pose, int slot) {
 
 int mp_show_waits(int scene, uint64_t waited_ms) { return !scene || waited_ms < MP_SHOW_SCENE_MS; }
 
+// ---- why a party member's character is drawn translucent (mp.h)
+
+float mp_fade_alpha(const float ch[MP_FADE_CHANNELS], uint32_t flags) {
+    float alpha = ch[0];
+    for (int i = 1; i < MP_FADE_CHANNELS; i++)
+        if (i != 1 || (flags & 4)) alpha *= ch[i];
+    return alpha;
+}
+
+int mp_fade_why(const float ch[MP_FADE_CHANNELS], uint32_t flags, uint8_t animating, float model, int handover, int *channel) {
+    const float solid = 0.995f, hidden = 0.005f;
+    float alpha = mp_fade_alpha(ch, flags), drawn = model >= 0.0f ? model : alpha;
+    *channel = -1;
+    if (drawn >= solid) return MP_FADE_SOLID;
+    if (handover) return *channel = MP_FADE_OURS, MP_FADE_HANDOVER;
+    if (ch[MP_FADE_OURS] < solid) return *channel = MP_FADE_OURS, MP_FADE_LEFT;
+    for (int i = 0; i < MP_FADE_CHANNELS; i++)
+        if (animating >> i & 1) return *channel = i, MP_FADE_GAME_ANIM;
+    if (alpha >= solid) return MP_FADE_LATCHED;
+    for (int i = 0; i < MP_FADE_CHANNELS; i++)
+        if ((i != 1 || (flags & 4)) && ch[i] <= hidden) return *channel = i, MP_FADE_GAME_HIDES;
+    for (int i = 0; i < MP_FADE_CHANNELS; i++)
+        if ((i != 1 || (flags & 4)) && ch[i] < solid) return *channel = i, MP_FADE_GAME_HELD;
+    return MP_FADE_GAME_HELD;
+}
+
+const char *mp_fade_why_text(int why) {
+    switch (why) {
+    case MP_FADE_SOLID: return "opaque";
+    case MP_FADE_HANDOVER: return "its hand-over fade";
+    case MP_FADE_LEFT: return "a hand-over fade of ours was left on it outside a hand-over";
+    case MP_FADE_LATCHED: return "its model kept an opacity the game was not told had changed";
+    case MP_FADE_GAME_ANIM: return "the game fades it now";
+    case MP_FADE_GAME_HIDES: return "the game hides it";
+    case MP_FADE_GAME_HELD: return "the game holds it part-faded with no fade running";
+    }
+    return "?";
+}
+
+int mp_log_due(uint64_t *last_ns, uint64_t now_ns, uint64_t period_ms) {
+    if (*last_ns && now_ns >= *last_ns && now_ns - *last_ns < period_ms * 1000000ull) return 0;
+    *last_ns = now_ns ? now_ns : 1;
+    return 1;
+}
+
+// ---- who counts as a member of this party, held over a short gap of the roster (mp.h)
+
+void mp_member_hold_see(MpMemberHold *h, const MpParty *party, const char *me, uint64_t now_ns) {
+    if (!me || !*me || mp_party_find(party, me) < 0) return;   // a roster without this player is no party of theirs
+    for (int i = 0; i < party->n; i++) {
+        int at = -1, oldest = 0;
+        for (int k = 0; k < MP_PLAYERS && at < 0; k++)
+            if (h->name[k][0] && mp_name_eq(h->name[k], party->m[i].name)) at = k;
+        for (int k = 1; k < MP_PLAYERS && at < 0; k++)
+            if (h->seen_ns[k] < h->seen_ns[oldest]) oldest = k;
+        if (at < 0) {
+            at = oldest;
+            strncpy(h->name[at], party->m[i].name, MP_NAME - 1);
+            h->name[at][MP_NAME - 1] = 0;
+        }
+        h->seen_ns[at] = now_ns ? now_ns : 1;
+    }
+}
+
+int mp_member_held(const MpMemberHold *h, const MpParty *party, const char *name, uint64_t now_ns) {
+    if (mp_party_find(party, name) >= 0) return 1;
+    for (int k = 0; k < MP_PLAYERS; k++)
+        if (h->seen_ns[k] && mp_name_eq(h->name[k], name))
+            return now_ns >= h->seen_ns[k] && now_ns - h->seen_ns[k] < MP_MEMBER_HOLD_MS * 1000000ull ? 2 : 0;
+    return 0;
+}
+
 const char *mp_claim(MpClaims *claims, uint32_t body, const char *who) {
     if (!body) return NULL;
     for (int i = 0; i < claims->n; i++)

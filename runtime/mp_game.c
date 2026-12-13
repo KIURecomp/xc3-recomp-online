@@ -59,6 +59,9 @@ typedef struct {
     uint8_t reported;    // its log line is written
     uint64_t since_ns;   // when it appeared: it fades in
     uint64_t gone_ns;    // when its player was last out of sight: it fades out, then goes
+    uint64_t audit_ns;   // when a member's figure was last logged as drawn translucent (avatar_motion)
+    uint64_t latched_ns; // since when its model keeps an opacity its channels no longer have
+    uint8_t battle_said; // its log line for a battle actor of its own is written
     MpSmooth sm;
 } Avatar;
 
@@ -496,13 +499,38 @@ uint64_t mp_entity_part(uint64_t e, uint64_t vtable) {
     return 0;
 }
 
-// Use FadeComponent channel 4 (+0x60), which XC3 never writes, so we never cancel XC3's channel-2 (+0x58)
-// fades used by FN_PC_SWAP (class/outfit swaps) and Interlink transitions.
-void mp_entity_fade(uint64_t e, float alpha) {
+void mp_entity_fade_set(Cpu *c, uint64_t e, int channel, float alpha) {
+    uint64_t comp = mp_entity_part(e, FADE_VTABLE);
+    if (!comp || channel < 0 || channel >= MP_FADE_CHANNELS) return;
+    c->v[0] = 0;
+    memcpy(&c->v[0], &alpha, sizeof alpha);
+    rt_call(c, MOD_MAIN_BASE + FN_FADE_SET, 2, comp, (uint64_t)channel);
+}
+
+// Our hand-over fades use FadeComponent channel 4 (MP_FADE_OURS, +0x60), so they never cancel XC3's channel-2 (+0x58)
+// fades used by FN_PC_SWAP (class/outfit swaps) and Interlink transitions. The channel is set through the game's own
+// setter: the model only takes an entity's opacity when the game is told of a change (main+0xbab228), so a value
+// written to the channel directly was drawn only once a fade of the game's happened to run, and the model then kept
+// whatever our channel had at that moment, a half-faded body included, until the game's next fade.
+void mp_entity_fade(Cpu *c, uint64_t e, float alpha) {
     uint64_t comp = mp_entity_part(e, FADE_VTABLE);
     float cur = 1.0f;
-    if (!comp || (plat_mem_read(comp + 0x60, &cur, 4) && cur == alpha)) return;
-    memcpy((void *)(uintptr_t)(comp + 0x60), &alpha, 4);
+    if (!comp || (plat_mem_read(comp + 0x50 + 4 * MP_FADE_OURS, &cur, 4) && cur == alpha)) return;
+    mp_entity_fade_set(c, e, MP_FADE_OURS, alpha);
+}
+
+int mp_entity_fade_read(Cpu *c, uint64_t e, MpFadeRead *out) {
+    uint64_t comp = mp_entity_part(e, FADE_VTABLE);
+    memset(out, 0, sizeof *out);
+    out->model = -1.0f;
+    if (!comp || !plat_mem_read(comp + 0x50, out->ch, sizeof out->ch) || !plat_mem_read(comp + 0xe0, &out->flags, 4)) return 0;
+    for (int i = 0; i < MP_FADE_CHANNELS; i++) {
+        uint8_t on = 0;
+        if (plat_mem_read(comp + 0x78 + 0x14 * i, &on, 1) && on) out->animating |= (uint8_t)(1u << i);
+    }
+    uint64_t model = mp_component(c, e, MODEL_TYPE);
+    if (model && world_rd64(world_rd64(model) + 0x90) == MOD_MAIN_BASE + MODEL_ALPHA_SET) plat_mem_read(model + 0x58, &out->model, 4);
+    return 1;
 }
 
 int mp_alive(Cpu *c, uint64_t g, uint32_t handle) {
@@ -741,7 +769,7 @@ void mp_entity_place(Cpu *c, uint64_t g, uint32_t handle, const float pos[3], fl
         memcpy((void *)(uintptr_t)(t + 0x130), pos, 12);
         memcpy((void *)(uintptr_t)(t + 0x140), rot, 16);
     }
-    if (alpha >= 0.0f) mp_entity_fade(e, alpha);
+    if (alpha >= 0.0f) mp_entity_fade(c, e, alpha);
 }
 
 static uint64_t field_animation_driver(Cpu* c, uint64_t e) {
@@ -1352,6 +1380,19 @@ static void avatar_remove(Cpu *c, uint64_t g, Avatar *a) {
     memset(a, 0, sizeof *a);
 }
 
+// The figures' handles, for the battle's filters (mp_figures_set): after any change of the figures.
+static void publish_figures(void) {
+    uint32_t handles[MP_SEEN];
+    char names[MP_SEEN][MP_NAME];
+    int n = 0;
+    for (int i = 0; i < MP_SEEN; i++) {
+        if (!avatars[i].handle) continue;
+        handles[n] = avatars[i].handle;
+        memcpy(names[n++], avatars[i].name, MP_NAME);
+    }
+    mp_figures_set(handles, (const char (*)[MP_NAME])names, n);
+}
+
 static Avatar *avatar_for(const char *name) {
     Avatar *free_slot = NULL;
     for (int i = 0; i < MP_SEEN; i++) {
@@ -1416,14 +1457,40 @@ static void avatar_motion(Cpu *c, uint64_t g, Avatar *a, const MpPeer *peer) {
     mp_smooth_step(&a->sm, p->pos, p->yaw, p->mot_hash, p->baseline, p->sample_ms, peer->sample_ns, peer->ns, now_ns);
     mp_entity_place(c, g, a->handle, a->sm.pos, a->sm.yaw, avatar_alpha(a, now_ns), 1);
     mp_anim_apply(c, g, a->handle, p->mot_hash, p->mot_time_q, p->move_speed_q, -1, &a->sm, &a->animation);
+    int faded_in = mp_elapsed_ns(now_ns, a->since_ns) >= AVATAR_FADE_MS * 1000000ull;
     // Once it has faded in, when the game has added all its components: what this actor is, for the run's log.
-    if (!a->reported && mp_elapsed_ns(now_ns, a->since_ns) >= AVATAR_FADE_MS * 1000000ull) {
+    if (!a->reported && faded_in) {
         a->reported = 1;
         rt_log("mp: %s is shown as an actor of their own (entity %#x, %s, %s, in no party slot)", a->name, a->handle,
                !mp_entity_part(mp_entity(c, g, a->handle), FADE_VTABLE) ? "NOT translucent: no fade component"
                : a->member ? "solid: a member of this party" : "translucent",
                collided ? "its collision switched off" : "no collision component");
     }
+    // A figure is no battle actor, so nothing of a battle reaches it (mp_combat.c, figure_of); should the game ever
+    // make it one, the log says so.
+    if (!a->battle_said && mp_in_battle_now(g) && mp_battle_actor(c, a->handle)) {
+        a->battle_said = 1;
+        rt_log("mp: %s's figure (entity %#x) is a battle actor here: its hits and heals are dropped (mp_combat.c, filter_hit)", a->name, a->handle);
+    }
+    // A member's figure is drawn at full opacity once it has faded in: what else holds it translucent, and the fix where
+    // the channel is ours (mp_combat.c, fade_audit, does the same for the party's bodies).
+    MpFadeRead f;
+    uint64_t e = a->member && faded_in ? mp_entity(c, g, a->handle) : 0;
+    int channel = -1, why = e && mp_entity_fade_read(c, e, &f) ? mp_fade_why(f.ch, f.flags, f.animating, f.model, 0, &channel) : MP_FADE_SOLID;
+    // A latched model is told again once that has lasted MP_FADE_HELD_MS, as fade_audit does.
+    if (why != MP_FADE_LATCHED) a->latched_ns = 0;
+    else if (!a->latched_ns) a->latched_ns = now_ns | 1;
+    if (why == MP_FADE_LATCHED && mp_elapsed_ns(now_ns, a->latched_ns) < MP_FADE_HELD_MS * 1000000ull) why = MP_FADE_SOLID;
+    if (why == MP_FADE_LEFT || why == MP_FADE_LATCHED) {
+        mp_entity_fade_set(c, e, MP_FADE_OURS, 1.0f);
+        a->latched_ns = 0;
+    }
+    if (why != MP_FADE_SOLID && mp_log_due(&a->audit_ns, now_ns, MP_FADE_LOG_MS))
+        rt_log("mp: %s's figure (a member of this party, entity %#x) is drawn at %.2f opacity here: %s (channel %d); "
+               "channels %.2f %.2f %.2f %.2f %.2f %.2f, model %.2f, fading %#x%s", a->name, a->handle,
+               f.model >= 0.0f ? f.model : mp_fade_alpha(f.ch, f.flags), mp_fade_why_text(why), channel, f.ch[0], f.ch[1],
+               f.ch[2], f.ch[3], f.ch[4], f.ch[5], f.model, f.animating,
+               why == MP_FADE_LEFT || why == MP_FADE_LATCHED ? "; our channel set to 1" : "; left to the game");
 }
 
 // Whether the player still counts as in sight: MP_SHOW_ENTER_M to appear, MP_SHOW_LEAVE_M to go (mp_show_near), so
@@ -1441,6 +1508,9 @@ static uint32_t avatar_place(Cpu *c, uint64_t g, const MpPeer *peer, int member)
     if (a->handle && (a->chr != p->chr || !mp_alive(c, g, a->handle))) avatar_remove(c, g, a);
     snprintf(a->name, sizeof a->name, "%s", name);
     a->seen = 1;
+    if (a->handle && a->member != (uint8_t)member)
+        rt_log("mp: %s's figure (entity %#x) is %s from now", name, a->handle,
+               member ? "solid: they are a member of this party" : "translucent: they are no member of this party");
     a->member = (uint8_t)member;
     if (!a->handle) {
         a->handle = spawn_avatar(c, g, p);
@@ -1932,9 +2002,16 @@ static void peers_update(Cpu *c, uint64_t self, MpPose *me) {
     int np_show = np_ok && !world_event() && !ui_mouse_menu_open() && !mp_in_chain();
     for (int i = 0; i < MP_SEEN; i++) np.slot[i].seen = 0;
 
+    // Who is a member: the roster, held over a short gap of it (MpMemberHold), so a member is never shown as an
+    // outsider (a translucent figure, their enemies watched ones) while the roster is empty or lacks them for a moment.
+    static MpMemberHold members;
+    static uint64_t held_said_ns;
+    uint64_t tick_ns = plat_now_ns();
+    mp_member_hold_see(&members, &v->party, mp_client_name(), tick_ns);
     for (int i = 0; i < v->peers_n; i++) {
         const MpPose *p = &v->peers[i].pose;
         int in = mp_party_find(&v->party, v->peers[i].name);
+        int member = mp_member_held(&members, &v->party, v->peers[i].name, tick_ns);
         if (p->map != me->map || !mp_in_range(me->pos, p->pos)) continue;
         sky_follow(c, self, &v->party, v->peers[i].name, p, me->map);
         if (in >= 0 && mp_party_pick(&v->party, in, 0) < 0) continue;
@@ -1945,6 +2022,14 @@ static void peers_update(Cpu *c, uint64_t self, MpPose *me) {
             // (mp_mates_show): until then this game's AI has it somewhere else, and it carries no name.
             handle = mp_mate_follows(s) ? mp_body_of(self, s) : 0;
         }
+        else if (member == 2 && s >= 0 && mp_member_of(self, s)) {
+            // A member the roster lacks for a moment: their character is a body of this game's party, which shows them
+            // again once the roster has them (mp_mates_show). No figure of theirs meanwhile, translucent or not.
+            if (mp_log_due(&held_said_ns, tick_ns, MP_FADE_LOG_MS))
+                rt_log("mp: %s is not in the party roster this moment (%d members): still a member here for up to %d s, "
+                       "shown by no figure of their own", v->peers[i].name, v->party.n, MP_MEMBER_HOLD_MS / 1000);
+            handle = 0;
+        }
         else if (mp_pose_watches(p, s)) {
             // A player who only watches controls no character: the one they watch is its holder's, shown once. A
             // figure made before their pose said so fades out and goes (the loop at the end).
@@ -1954,11 +2039,11 @@ static void peers_update(Cpu *c, uint64_t self, MpPose *me) {
             handle = 0;
         }
         else if (!world_event() && !p->event[0] && avatar_near(v->peers[i].name, me->pos, p->pos)) {
-            handle = avatar_place(c, self, &v->peers[i], in >= 0);
+            handle = avatar_place(c, self, &v->peers[i], member != 0);
         }
         else handle = 0;
         if (p->foes_n && !p->event[0] && !(p->flags & MP_POSE_PAUSED)) {
-            ally[fights_n] = in >= 0;
+            ally[fights_n] = member != 0;
             fights[fights_n++] = &v->peers[i];
         }
         if (np_ok) {
@@ -1980,10 +2065,11 @@ static void peers_update(Cpu *c, uint64_t self, MpPose *me) {
             if (!a->gone_ns) a->gone_ns = now_ns | 1;
             float alpha = avatar_alpha(a, now_ns);
             if (alpha <= 0.0f || !a->handle || !mp_alive(c, self, a->handle)) avatar_remove(c, self, a);
-            else mp_entity_fade(mp_entity(c, self, a->handle), alpha);
+            else mp_entity_fade(c, mp_entity(c, self, a->handle), alpha);
         }
         a->seen = 0;
     }
+    publish_figures();
 }
 
 static uint32_t motion_leader(Cpu *c, uint64_t g, uint64_t transform, MpPose *pose) {
@@ -2074,6 +2160,7 @@ void mp_game_tick(Cpu *c, uint64_t self) {
                 if (loaded_r) avatar_remove(c, self, &avatars[i]);
                 else memset(&avatars[i], 0, sizeof avatars[i]);
             }
+        publish_figures();
         nameplates_clear(c, self);
         ui_reset();
         nav_stop();
@@ -2119,6 +2206,7 @@ void mp_game_tick(Cpu *c, uint64_t self) {
         input_take(0, 0);
         __atomic_store_n(&mp_party_fight, 0, __ATOMIC_RELAXED);
         memset(avatars, 0, sizeof avatars);
+        publish_figures();
         memset(&sky, 0, sizeof sky);
         memset(model_rows, 0, sizeof model_rows);
         own_st = (OwnState){.asked_cur = -1, .asked_want = -1};
@@ -2178,6 +2266,7 @@ void mp_game_tick(Cpu *c, uint64_t self) {
         for (int index = 0; index < MP_SEEN; index++) {
             if (avatars[index].name[0]) avatar_remove(c, self, &avatars[index]);
         }
+        publish_figures();
     }
     if (!pose_read(c, self, &me, staged)) {
         if (staged && sLastPose.map) {

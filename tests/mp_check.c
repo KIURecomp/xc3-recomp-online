@@ -2086,6 +2086,73 @@ static void show(void) {
     CHECK(!mp_claim(&claims, 0x4a, "Dee"));
 }
 
+// Ann's game draws Bea's Eunie: never translucent outside a hand-over fade, and why when it is (mp_fade_why). In the
+// five-game run Eunie stayed translucent on Ann's game while Lanz was opaque.
+static void fade(void) {
+    const float solid[MP_FADE_CHANNELS] = {1, 1, 1, 1, 1, 1};
+    int channel = 0;
+    CHECK(mp_fade_alpha(solid, 0) == 1.0f && mp_fade_why(solid, 0, 0, 1.0f, 0, &channel) == MP_FADE_SOLID && channel == -1);
+    CHECK(mp_fade_why(solid, 0, 0, -1.0f, 0, &channel) == MP_FADE_SOLID);       // a model of another class: the channels tell
+    // Channel 1 counts only with flag bit 2 (main+0xb0db70).
+    float second[MP_FADE_CHANNELS] = {1, 0, 1, 1, 1, 1};
+    CHECK(mp_fade_alpha(second, 0) == 1.0f && mp_fade_alpha(second, 4) == 0.0f);
+    // Our hand-over fade (channel 4) half-way: translucent on purpose while it runs ...
+    float half[MP_FADE_CHANNELS] = {1, 1, 1, 1, 0.5f, 1};
+    CHECK(mp_fade_alpha(half, 0) == 0.5f && mp_fade_why(half, 0, 0, 0.5f, 1, &channel) == MP_FADE_HANDOVER && channel == MP_FADE_OURS);
+    // ... and a fault of ours once no hand-over runs: the audit sets the channel back to 1.
+    CHECK(mp_fade_why(half, 0, 0, 0.5f, 0, &channel) == MP_FADE_LEFT && channel == MP_FADE_OURS);
+    // The run's case: all channels at 1 again, written without telling the game, and the model kept the half-way
+    // opacity of a moment a fade of the game's handed it over.
+    CHECK(mp_fade_why(solid, 0, 0, 0.45f, 0, &channel) == MP_FADE_LATCHED && channel == -1);
+    // The game's own fades and hides stay the game's; a part-faded game channel with no fade running is named.
+    float game[MP_FADE_CHANNELS] = {1, 1, 0.6f, 1, 1, 1};
+    CHECK(mp_fade_why(game, 0, 1 << 2, 0.6f, 0, &channel) == MP_FADE_GAME_ANIM && channel == 2);
+    CHECK(mp_fade_why(game, 0, 0, 0.6f, 0, &channel) == MP_FADE_GAME_HELD && channel == 2);
+    CHECK(mp_fade_why(game, 0, 0, -1.0f, 0, &channel) == MP_FADE_GAME_HELD && channel == 2);
+    game[3] = 0;
+    CHECK(mp_fade_why(game, 0, 0, 0.0f, 0, &channel) == MP_FADE_GAME_HIDES && channel == 3);
+    // A model given 1 is drawn opaque whatever the channels say this moment (the next notice gives it the product).
+    CHECK(mp_fade_why(half, 0, 0, 1.0f, 0, &channel) == MP_FADE_SOLID);
+    for (int why = MP_FADE_SOLID; why <= MP_FADE_GAME_HELD; why++) CHECK(strcmp(mp_fade_why_text(why), "?") != 0);
+
+    // One line a subject every 10 s.
+    const uint64_t ms = 1000000;
+    uint64_t said = 0, t = 7000 * ms;
+    CHECK(mp_log_due(&said, t, MP_FADE_LOG_MS) && !mp_log_due(&said, t + 9999 * ms, MP_FADE_LOG_MS));
+    CHECK(mp_log_due(&said, t + 10000 * ms, MP_FADE_LOG_MS) && !mp_log_due(&said, t + 10001 * ms, MP_FADE_LOG_MS));
+
+    // Ann's game: the roster has Ann, Bea, Cal and Dee; Eve plays alone. A map load sends an empty roster for a
+    // moment: Bea stays a member for MP_MEMBER_HOLD_MS (her figure is never an outsider's translucent one), Eve never is.
+    MpParty p;
+    MpMember ann = member("Ann", ALL, NOAH), bea = member("Bea", ALL, EUNIE), cal = member("Cal", ALL, LANZ), dee = member("Dee", 1 << HERO, LANZ);
+    mp_party_new(&p, MP_MODE_BASE, &ann);
+    mp_party_join(&p, &bea), mp_party_join(&p, &cal), mp_party_join(&p, &dee);
+    MpMemberHold hold = {0};
+    mp_member_hold_see(&hold, &p, "Ann", t);
+    CHECK(mp_member_held(&hold, &p, "Bea", t) == 1 && mp_member_held(&hold, &p, "dee", t) == 1 && !mp_member_held(&hold, &p, "Eve", t));
+    MpParty none = {.mode = MP_MODE_BASE};
+    mp_member_hold_see(&hold, &none, "Ann", t + 100 * ms);       // an empty roster records nobody
+    CHECK(mp_member_held(&hold, &none, "Bea", t + 100 * ms) == 2 && mp_member_held(&hold, &none, "Cal", t + 4999 * ms) == 2);
+    CHECK(!mp_member_held(&hold, &none, "Bea", t + MP_MEMBER_HOLD_MS * ms) && !mp_member_held(&hold, &none, "Eve", t + 100 * ms));
+    mp_member_hold_see(&hold, &p, "Ann", t + 6000 * ms);         // the roster is back
+    CHECK(mp_member_held(&hold, &p, "Bea", t + 6000 * ms) == 1);
+    // A roster this player is not in is no party of theirs: Eve's game holds nobody from it.
+    MpMemberHold eve = {0};
+    mp_member_hold_see(&eve, &p, "Eve", t);
+    CHECK(!mp_member_held(&eve, &none, "Ann", t + ms));
+    // More players than seats over time: the oldest seat is reused, the members just seen stay held.
+    for (int i = 0; i < 3 * MP_PLAYERS; i++) {
+        MpParty q;
+        char name[MP_NAME];
+        snprintf(name, sizeof name, "P%d", i);
+        MpMember m = member(name, ALL, NOAH);
+        mp_party_new(&q, MP_MODE_BASE, &ann);
+        mp_party_join(&q, &m);
+        mp_member_hold_see(&hold, &q, "Ann", t + (7000 + (uint64_t)i) * ms);
+    }
+    CHECK(mp_member_held(&hold, &none, "P20", t + 7100 * ms) == 2 && mp_member_held(&hold, &none, "Ann", t + 7100 * ms) == 2);
+}
+
 // A party that forms in steps, as in the five-game run: Ann (Noah) and Bea (Eunie), then Dee, whose game is at Lanz,
 // then Cal, whose game is at Lanz too. Lanz passes through Ann's, Dee's and Cal's hands within a second or two.
 static void builds(void) {
@@ -2209,6 +2276,7 @@ int main(void) {
     standing();
     field_heal();
     show();
+    fade();
     wire();
     motion_wire();
     pending_motion_wire();

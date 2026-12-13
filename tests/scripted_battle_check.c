@@ -10,7 +10,7 @@ static uint32_t live_handle = 57;
 static uint64_t time_ns = 1;
 static int lesson_handoff;
 static int lock_depth;
-static int can_swap, warnings;
+static int can_swap, warnings, field_ticks, fade_sets;
 const char* cfg_get(const char* name) { return NULL; }
 void plat_mutex_lock(PlatMutex* mutex) { assert(!lock_depth++); }
 void plat_mutex_unlock(PlatMutex* mutex) { assert(--lock_depth == 0); }
@@ -24,6 +24,7 @@ const char *mp_client_name(void) { return "Guest"; }
 int mp_tutorial_handoff(uint32_t map) { return lesson_handoff && map == 1; }
 int mp_client_tutorial_defeat(const MpEncounter *event, uint16_t *point) { *point = 1005; return event->id == 449; }
 void rt_log(const char *format, ...) {}
+void mp_client_support(uint32_t map, void (*read_support)(MpPose *)) { assert(!"no tick here is another member's"); }
 
 int plat_mem_read(uint64_t at, void* out, size_t size) {
     if (at == MOD_MAIN_BASE + SYS_ENTITIES) at = address(0x20);
@@ -88,6 +89,16 @@ uint64_t rt_call(Cpu* c, uint64_t fn, int count, ...) {
     if (fn == 5) {
         assert(first == address(0x3800));
         *word(0x3830) = (uint32_t)second;
+        return 0;
+    }
+    if (fn == MOD_MAIN_BASE + FN_FADE_SET) {   // FadeComponent: set channel `second`, then tell the entity
+        assert(second < MP_FADE_CHANNELS);
+        memcpy((void *)(uintptr_t)(first + 0x50 + 4 * second), &c->v[0], 4);
+        fade_sets++;
+        return 0;
+    }
+    if (fn == MOD_MAIN_BASE + 0x2095f8) {   // a healing field's tick the game runs (mp_game_field_hit)
+        field_ticks++;
         return 0;
     }
     assert(fn == MOD_MAIN_BASE + 0x2e5698 && first == address(0x2400));
@@ -402,6 +413,89 @@ static void Check_Suspend(void) {
     assert(!combat.foe_hit_n && !combat.remote_foe_act_n && !combat.watch_n && !mp_game_hit(0, (uintptr_t)hit));
 }
 
+// Another player's figure (mp_game.c, avatar_place) is an actor of its own and takes no part in a battle here, on any
+// game, in a party or not: a hit by it or on it, and a healing field's tick that names it, never run.
+static void Check_Figures(void) {
+    Cpu cpu = {0};
+    uint32_t hit[32] = {0}, eve = 90, none = 0;
+    const char names[1][MP_NAME] = {"Eve"};
+    mp_on = 1;
+    combat.in_party_multi = 0;   // Eve's own game, or any game outside a party
+    combat.watch_n = 0;
+    sCombatWorld = address(0);
+    mp_combat_actions_open(1);
+    hit[0x20 / 4] = eve;
+    hit[0x24 / 4] = 91;
+    assert(!mp_game_hit(0, (uintptr_t)hit));   // not a figure yet: the game's own rules
+    mp_figures_set(&eve, names, 1);
+    assert(mp_game_hit(0, (uintptr_t)hit));    // a hit by Eve's figure
+    hit[0x20 / 4] = 91;
+    hit[0x24 / 4] = eve;
+    hit[0x5a / 4] = 1u << 16;                  // a heal, the kind named once in the log
+    assert(mp_game_hit(0, (uintptr_t)hit));    // a heal on it
+    hit[0x24 / 4] = 92;
+    assert(!mp_game_hit(0, (uintptr_t)hit));   // neither is a figure
+    // A healing field's tick on the figure, or from it, is dropped; on anyone else it runs as the game has it.
+    pointer(0x5000, 0x5100);
+    pointer(0x5008, 0x5200);
+    *word(0x5100 + 0xd0) = 93;
+    *word(0x5200 + 0xd0) = eve;
+    *word(0x5000 + 0x1c) = 40;
+    *((uint8_t *)(uintptr_t)address(0x5000 + 0x2d)) = 1;
+    cpu.x[1] = address(0x5000);
+    field_ticks = 0;
+    mp_game_field_hit(&cpu);
+    assert(!field_ticks);
+    *word(0x5200 + 0xd0) = 94;
+    *word(0x5100 + 0xd0) = eve;
+    mp_game_field_hit(&cpu);
+    assert(!field_ticks);
+    *word(0x5100 + 0xd0) = 93;
+    mp_game_field_hit(&cpu);
+    assert(field_ticks == 1);
+    mp_figures_set(&none, names, 0);           // Eve is out of sight: her figure is gone
+    *word(0x5200 + 0xd0) = eve;
+    mp_game_field_hit(&cpu);
+    assert(field_ticks == 2);
+    hit[0x24 / 4] = eve;
+    assert(!mp_game_hit(0, (uintptr_t)hit));
+    mp_combat_actions_open(0);
+    sCombatWorld = 0;
+    memset(memory + 0x5000 / 8, 0, 0x300);
+}
+
+// Our opacity channel is set through the game's setter, which tells the entity: XC3 gives its model the opacity only
+// then. Written straight into the channel, a hand-over fade was drawn only when a fade of the game's ran by chance, and
+// the model kept the half-way opacity of that moment.
+static void Check_Fade(void) {
+    Cpu cpu = {0};
+    const unsigned e = 0x5400, comp = 0x5480;
+    pointer(e + 0x20, 0x5440);
+    pointer(e + 0x28, 0x5450);
+    pointer(0x5440, comp);
+    memory[comp / 8] = MOD_MAIN_BASE + FADE_VTABLE;
+    const float solid[MP_FADE_CHANNELS] = {1, 1, 1, 1, 1, 1};
+    memcpy((void *)(uintptr_t)address(comp + 0x50), solid, sizeof solid);
+    fade_sets = 0;
+    mp_entity_fade(&cpu, address(e), 0.5f);
+    float ours = 0;
+    memcpy(&ours, (void *)(uintptr_t)address(comp + 0x50 + 4 * MP_FADE_OURS), 4);
+    assert(fade_sets == 1 && ours == 0.5f);
+    mp_entity_fade(&cpu, address(e), 0.5f);    // the value it has: nothing to tell
+    assert(fade_sets == 1);
+    *(uint8_t *)(uintptr_t)address(comp + 0x78 + 0x14 * 2) = 1;   // a fade of the game's runs on channel 2
+    MpFadeRead f;
+    assert(mp_entity_fade_read(&cpu, address(e), &f) && f.ch[MP_FADE_OURS] == 0.5f && f.ch[0] == 1.0f && f.animating == 1 << 2 && f.model < 0);
+    int channel = -1;
+    assert(mp_fade_why(f.ch, f.flags, f.animating, f.model, 0, &channel) == MP_FADE_LEFT && channel == MP_FADE_OURS);
+    mp_entity_fade_set(&cpu, address(e), MP_FADE_OURS, 1.0f);    // fade_audit's fix
+    assert(fade_sets == 2 && mp_entity_fade_read(&cpu, address(e), &f) && mp_fade_alpha(f.ch, f.flags) == 1.0f);
+    mp_entity_fade_set(&cpu, address(e), MP_FADE_OURS, 1.0f);    // told again though unchanged: a latched model's fix
+    assert(fade_sets == 3);
+    assert(!mp_entity_fade_read(&cpu, address(0x5500), &f) && f.model < 0);   // no fade component
+    memset(memory + 0x5400 / 8, 0, 0x200);
+}
+
 static void Check_Staging(void) {
     uint8_t state[0xec] = {0};
     pointer(0x38, 0x120);
@@ -592,6 +686,8 @@ int main(void) {
     Check_Pending_Defeats();
     Check_Enemies();
     Check_Suspend();
+    Check_Figures();
+    Check_Fade();
     Check_Staging();
     Check_Enemy_AI();
     Check_Link_Forms();
