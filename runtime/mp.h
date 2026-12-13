@@ -178,11 +178,12 @@ typedef struct {
 enum { MP_ORDERS = 0x41, MP_PICKS = 16, MP_STORY_RING = 8 };   // offered orders (+0x9e..+0xde), chain picks, story press ring
 enum { MP_PICK_SECONDS = 50 };
 enum { MP_FOES = 16 };   // at most this many enemies of a battle are sent
-// A character of the party that a player holds: party slot, pose, HP, motion/incapacitate flags, battle art, statuses.
+// A character of the party that a player holds: party slot, pose, HP and maximum HP as that player's game has them
+// (the other games show these, mp_mates_show), motion/incapacitate flags, battle art, statuses.
 typedef struct {
     int8_t slot;
     float pos[3], yaw;
-    uint32_t hp, mot_hash;
+    uint32_t hp, max_hp, mot_hash;
     uint16_t mot_time_q, move_speed_q;
     uint8_t mot_flags;   // drawn, downed, Incapacitate, native hit reaction
     MpBattleAction action;
@@ -365,6 +366,19 @@ int mp_palette_check(const uint16_t *arts, int n, const uint16_t live[MP_PALETTE
 enum { MP_EMPTY_LEAVE, MP_EMPTY_WATCH, MP_EMPTY_BUILD };
 #define MP_PALETTE_GRACE_MS 500
 int mp_palette_empty(int set_up, int drawn, uint64_t *since_ns, uint64_t now_ns);
+// The HP floor of a character another member holds. The game's own HP step never takes a character below the
+// floor kept next to its HP (a script's "cannot fall below" value). While a member's pose gives the character's HP
+// here, the floor is that HP, so a hit this game's own battle lands on its copy takes nothing off: the holder's
+// game alone decides what the character loses and when it falls. mp_hp_hold returns the floor to write, given the
+// floor read now and the holder's HP; a floor read that is not the one written last is the game's own (a lesson set
+// or lifted it) and is remembered, never lowered, and given back by mp_hp_release (1 with the value to write back
+// when the floor is still ours, 0 when there is nothing to undo).
+typedef struct {
+    int32_t ours, games;
+    uint8_t held;
+} MpHpHold;
+int32_t mp_hp_hold(MpHpHold *h, int32_t floor_read, uint32_t holder_hp);
+int mp_hp_release(MpHpHold *h, int32_t floor_read, int32_t *restore);
 
 static inline int mp_pose_form(int slot, const MpPose *pose) {
     if ((unsigned)slot >= 6) return 0;

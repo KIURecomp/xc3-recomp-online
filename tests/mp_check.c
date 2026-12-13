@@ -294,7 +294,7 @@ static void wire(void) {
                                     {.row = 44, .applier = 0xff, .rem_q = 420, .init_q = 600, .param0 = 0x3e99999au,
                                      .param1 = 0x3f000000u, .param2 = 0x3e99999au}}}},
                    .mates_n = 1,
-                   .mates = {{.slot = LANZ, .pos = {4, 5, 6}, .yaw = 1, .hp = 13442, .mot_hash = 0x55aa1122u,
+                   .mates = {{.slot = LANZ, .pos = {4, 5, 6}, .yaw = 1, .hp = 13442, .max_hp = 15001, .mot_hash = 0x55aa1122u,
                               .mot_time_q = 18, .move_speed_q = 65, .mot_flags = 5, .action.seq = 9, .action.kind = 1,
                               .action.slot = 2, .action.fusion = 5, .action.target = 1, .st_n = 2,
                               .st = {{.row = 4, .applier = 2, .rem_q = 0xffffu, .init_q = 0, .param0 = 2400},
@@ -355,7 +355,7 @@ static void wire(void) {
           !back.foes[1].enraged && back.foes[1].calm_q == 185 && back.foes[1].dispel_seq == 2 && back.foes[1].wake_seq == 1 &&
           back.foes[1].st_n == 1 && back.foes[1].st[0].row == 30 && back.foes[1].st[0].param0 == 4 && !back.foes[0].react &&
           back.mates_n == 1 && back.mates[0].slot == LANZ && back.mates[0].pos[1] == 5 && back.mates[0].yaw == 1 &&
-          back.mates[0].hp == 13442 && back.mates[0].mot_hash == 0x55aa1122u && back.mates[0].mot_time_q == 18 &&
+          back.mates[0].hp == 13442 && back.mates[0].max_hp == 15001 && back.mates[0].mot_hash == 0x55aa1122u && back.mates[0].mot_time_q == 18 &&
           back.mates[0].move_speed_q == 65 && back.mates[0].mot_flags == 5 && back.mates[0].action.seq == 9 &&
           back.mates[0].action.kind == 1 && back.mates[0].action.slot == 2 && back.mates[0].action.fusion == 5 &&
           back.mates[0].action.target == 1 && back.mates[0].st_n == 2 && back.mates[0].st[0].rem_q == 0xffffu &&
@@ -591,6 +591,8 @@ static void motion_wire(void) {
     next = base, next.foes[0].hp--;
     CHECK(mp_pose_needs_keyframe(&base, &next));
     next = base, next.mates[0].action.seq++;
+    CHECK(mp_pose_needs_keyframe(&base, &next));
+    next = base, next.mates[0].max_hp += 52;   // a level gained in the battle: the other games need the new maximum
     CHECK(mp_pose_needs_keyframe(&base, &next));
     next = base, next.healed[MIO]++;
     CHECK(mp_pose_needs_keyframe(&base, &next));
@@ -2177,6 +2179,21 @@ static void builds(void) {
     // The game set the character up and the palette is still empty at the next look: built from the record.
     CHECK(mp_palette_empty(1, 0, &empty, t) == MP_EMPTY_WATCH && mp_palette_empty(1, 0, &empty, t + grace - ms) == MP_EMPTY_WATCH);
     CHECK(mp_palette_empty(1, 0, &empty, t + grace + ms) == MP_EMPTY_BUILD);
+    // The HP floor of a character another member holds (Lanz, Cal's, on Bea's game: the pose said 753, the copy 455).
+    // The floor is the holder's HP, so the game's own step (HP + delta, never below min(HP, floor)) takes nothing
+    // off for a hit that lands here, and follows the holder down and to a knock-out.
+    MpHpHold hold = {0};
+    int32_t restore = -1;
+    CHECK(mp_hp_hold(&hold, 0, 753) == 753 && mp_hp_hold(&hold, 753, 753) == 753 && mp_hp_hold(&hold, 753, 455) == 455);
+    CHECK(mp_hp_hold(&hold, 455, 0) == 0 && mp_hp_hold(&hold, 0, 300) == 300);
+    CHECK(mp_hp_release(&hold, 300, &restore) && restore == 0 && !hold.held && !mp_hp_release(&hold, 0, &restore));
+    // A lesson's own floor on this game (1) is kept under the hold, seen again when the lesson changes it (to 200,
+    // then lifted) and given back at the end; a floor the game wrote meanwhile is not written over at the release.
+    CHECK(mp_hp_hold(&hold, 1, 500) == 500 && mp_hp_hold(&hold, 500, 0) == 1 && mp_hp_hold(&hold, 200, 150) == 200);
+    CHECK(mp_hp_hold(&hold, 200, 150) == 200 && mp_hp_hold(&hold, 0, 150) == 150 && mp_hp_hold(&hold, 150, 90) == 90);
+    CHECK(mp_hp_hold(&hold, 7, 90) == 90 && mp_hp_release(&hold, 90, &restore) && restore == 7);
+    CHECK(mp_hp_hold(&hold, 0, 90) == 90 && !mp_hp_release(&hold, 40, &restore) && restore == 7 && !hold.held);
+    CHECK(mp_hp_hold(&hold, 0, UINT32_MAX) == INT32_MAX);
     // Cal's Lanz in Dee's game: the member's pose has the weapon out, the game never set the character up.
     empty = 0;
     CHECK(mp_palette_empty(0, 1, &empty, t) == MP_EMPTY_WATCH && mp_palette_empty(0, 1, &empty, t + 1000 * ms) == MP_EMPTY_BUILD);

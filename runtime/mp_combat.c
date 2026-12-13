@@ -116,6 +116,11 @@ typedef struct {
     uint64_t blend_ns[MP_CHARS];
     uint8_t mate_drawn[MP_CHARS];      // a followed body's weapon as its member's pose has it: 1 sheathed, 2 drawn, 0 not followed
     uint64_t drawn_ns[MP_CHARS];       // when mirror_drawn last set it
+    MpHpHold hp_hold[MP_CHARS];        // the HP floor of each character whose health a member's pose gives (mp_mate_vitals_set)
+    uint32_t hp_held[MP_CHARS];        // and the party handle it was written to
+    // The proof that the holder's health is written every frame: per character and battle, the frames written and
+    // those in which this game's battle copy was below / above the holder's HP or had another maximum just before.
+    struct { uint32_t frames, low, high, max, gap; uint8_t said, fights; } hp_seen[MP_CHARS];
     uint64_t wait_ns[MP_CHARS];        // since when a followed body stands waiting for its member's pose (mp_show_waits)
     uint32_t healed[MP_CHARS], revive_hp[MP_CHARS], revive_fix_hp[MP_CHARS];
     uint8_t revive_seq[MP_CHARS], revive_buff[MP_CHARS], revive_fix_ticks[MP_CHARS], cleanse_seq[MP_CHARS], grant_seq;
@@ -454,6 +459,10 @@ void mp_mates_release(Cpu *c, uint64_t g) {
         }
         combat.led[slot].comp = 0;
         show_end(c, g, slot);
+        // No pose gives this character's health while nothing is shown (a scene, a suspended battle): the HP floor
+        // is the game's own again (mp_mate_vitals_set).
+        if (combat.hp_held[slot]) mp_mate_vitals_release(c, g, combat.hp_held[slot], &combat.hp_hold[slot]);
+        combat.hp_held[slot] = 0;
     }
 }
 
@@ -1542,6 +1551,8 @@ void mp_mates_read(Cpu *c, uint64_t g, const MpParty *party, MpPose *me) {
         if (!body || !mp_read_pos_yaw(c, g, body, m->pos, &m->yaw)) continue;
         m->slot = (int8_t)s;
         m->hp = mp_hp_get(c, g, h);
+        uint64_t stats = mp_stats(c, g, h);
+        if (!stats || !plat_mem_read(stats + HP_MAX, &m->max_hp, 4)) m->max_hp = 0;
         int drawn = 0;
         mp_anim_read(c, g, body, &m->mot_hash, &m->mot_time_q, &m->move_speed_q, &drawn);
         m->mot_flags = (uint8_t)((drawn ? 1 : 0) | (m->hp == 0 ? 2 : 0));
@@ -1807,6 +1818,32 @@ static const char *gone_why(const MpView *v, const MpPose *me, int s) {
     return "its player is not on this map or offline";
 }
 
+// Counts what mp_mate_vitals_set found before its write and says it twice a battle: at the first frame in which this
+// game's values were not the holder's, and as a sum when the battle ends. A sum with as many differing frames as
+// frames means the game writes its own values back every frame; a few mean hits or poses between two frames.
+static void vitals_seen(int mode, int slot, const char *holder, const MpMate *m, const MpVitalsWas *was, int fights) {
+    __typeof__(combat.hp_seen[0]) *s = &combat.hp_seen[slot];
+    const char *who = mp_char_name(mode, slot);
+    if (s->fights && !fights && s->frames)
+        rt_log("mp: health: %s (held by %s) in that battle: written in %u frames; before the write this game's battle copy was lower in %u, "
+               "higher in %u (largest gap %u HP) and had another maximum in %u", who, holder, s->frames, s->low, s->high, s->gap, s->max);
+    if (s->fights != (fights != 0)) memset(s, 0, sizeof *s);
+    s->fights = fights != 0;
+    if (!fights || !was->read) return;
+    uint32_t hp = was->copy ? was->copy_hp : was->hp, max = was->copy ? was->copy_max : was->max;
+    uint32_t gap = hp > m->hp ? hp - m->hp : m->hp - hp;
+    s->frames++;
+    s->low += hp < m->hp;
+    s->high += hp > m->hp;
+    s->max += m->max_hp && max != m->max_hp;
+    if (gap > s->gap) s->gap = gap;
+    if (!s->said && (gap || (m->max_hp && max != m->max_hp))) {
+        s->said = 1;
+        rt_log("mp: health: %s had %u of %u HP here (the party's stats %u of %u, %s) and %u of %u on the game of %s, in frame %u of this battle: "
+               "the holder's written", who, hp, max, was->hp, was->max, was->copy ? "the battle copy read" : "no battle copy", m->hp, m->max_hp, holder, s->frames);
+    }
+}
+
 void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
     uint8_t now[MP_CHARS] = {0};
     uint8_t fighting_mates = 0, mates_up = 0;
@@ -1819,7 +1856,7 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
     int none = mp_watch_settled(&no_character_ns, i >= 0 && mp_party_pick(&v->party, i, 0) < 0, now_ns);
     int spectating = i >= 0 && (watch || none);
     int fights = (me->flags & MP_POSE_BATTLE) != 0, chain = mp_in_chain(), my_slot = mp_slot_of(me->chr);
-    uint8_t stepped[MP_CHARS] = {0};
+    uint8_t stepped[MP_CHARS] = {0}, vitals[MP_CHARS] = {0};
     memset(combat.mate_drawn, 0, sizeof combat.mate_drawn);
     trail_step(me);
     for (int k = 0; k < v->peers_n; k++) {
@@ -1840,6 +1877,14 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
             if (v->party.owner[m->slot] != holder || (!spectating && m->slot == my_slot)) continue;
             uint32_t h = mp_member_of(g, m->slot);
             if (!h) continue;
+            // The member's game alone decides the health of the characters it holds, whatever this game shows of
+            // them: also while the body is still this game's AI's (the hand-over below), hidden or only waiting.
+            if (combat.hp_held[m->slot] && combat.hp_held[m->slot] != h) mp_mate_vitals_release(c, g, combat.hp_held[m->slot], &combat.hp_hold[m->slot]);
+            MpVitalsWas was;
+            mp_mate_vitals_set(c, g, h, m->hp, m->max_hp, &combat.hp_hold[m->slot], &was);
+            vitals_seen(v->party.mode, m->slot, peer_name, m, &was, fights);
+            combat.hp_held[m->slot] = h;
+            vitals[m->slot] = 1;
             uint32_t body = mp_body_of(g, m->slot);
             // The Hero and a watcher's characters stay this game's AI's: the pose gives their health, statuses and
             // battle actions as before, and never a place, a clip or a fade.
@@ -1961,7 +2006,6 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
                 mp_anim_release(c, g, body, &combat.mate_animation[m->slot]);
                 mp_entity_fade(mp_entity(c, g, body), 1);   // the game hides this body itself; no fade of ours stays on it
             }
-            mp_mate_hp_set(c, g, h, m->hp);
             combat.mate_handle[m->slot] = h;
             combat.mate_body[m->slot] = body;
             now[m->slot] = 1;
@@ -1986,6 +2030,12 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
             mp_entity_fade(mp_entity(c, g, body), mp_show_alpha(show, now_ns));
             snprintf(next_holder[s], MP_NAME, "%s", peer_name);
         }
+    }
+    // A character no member's pose gave health to this tick has this game's own HP floor again.
+    for (int s = 0; s < MP_CHARS; s++) {
+        if (vitals[s] || !combat.hp_held[s]) continue;
+        mp_mate_vitals_release(c, g, combat.hp_held[s], &combat.hp_hold[s]);
+        combat.hp_held[s] = 0;
     }
     // The slots no member's pose holds this tick: the AI's, or on their way back to it.
     for (int s = 0; s < MP_CHARS; s++) {

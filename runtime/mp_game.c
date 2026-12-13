@@ -657,6 +657,62 @@ uint32_t mp_mate_hp_set(Cpu *c, uint64_t g, uint32_t handle, uint32_t hp) {
     return hp;
 }
 
+// The battle actor's own copy of a character's stats (see mp_mate_hp_set), 0 when it has none or it is `stats`.
+static uint64_t stats_copy(Cpu *c, uint32_t handle, uint64_t stats) {
+    uint64_t actor = mp_battle_actor(c, handle);
+    uint64_t status = actor ? world_rd64(actor + 0x38) : 0;
+    uint64_t mirror = status ? rt_call(c, world_rd64(world_rd64(status) + 0x70), 1, status) : 0;
+    return mirror != stats ? mirror : 0;
+}
+
+// Gives a character another member holds that member's maximum HP and HP, and makes that HP the floor of this
+// game's own HP step (main+0x2e56ac never goes below stats +0x18; mp_hp_hold), so an enemy's hit in this game's
+// battle no longer lowers the copy between two poses or fells a character that stands on its holder's game. The
+// maximum goes into both copies first: each game works it out from its own record, and the holder's character
+// gains levels during a battle that the copy of its build here (mp_builds_share, sent outside battles) has not got
+// yet, which capped the HP shown here below the holder's.
+uint32_t mp_mate_vitals_set(Cpu *c, uint64_t g, uint32_t handle, uint32_t hp, uint32_t max_hp, MpHpHold *hold, MpVitalsWas *was) {
+    uint64_t stats = mp_stats(c, g, handle);
+    uint32_t max = 0;
+    int32_t floor = 0;
+    memset(was, 0, sizeof *was);
+    if (!stats || !plat_mem_read(stats + HP_MAX, &max, 4)) return 0;
+    uint64_t copy = stats_copy(c, handle, stats);
+    // What this game had before the write: mp_mates_show counts the frames in which it was not the holder's.
+    was->read = 1;
+    was->max = max;
+    plat_mem_read(stats + HP, &was->hp, 4);
+    was->copy = copy && plat_mem_read(copy + HP, &was->copy_hp, 4) && plat_mem_read(copy + HP_MAX, &was->copy_max, 4);
+    if (max_hp && hp <= max_hp) {
+        uint32_t copy_max = 0;
+        if (max != max_hp) {
+            static uint64_t logged;
+            uint64_t now = plat_now_ns();
+            if (mp_elapsed_ns(now, logged) >= 10 * SEC_NS) {
+                rt_log("mp: health: character %#x has at most %u HP here and %u on its holder's game: the holder's is shown", handle, max, max_hp);
+                logged = now;
+            }
+            memcpy((void *)(uintptr_t)(stats + HP_MAX), &max_hp, 4);
+        }
+        if (copy && plat_mem_read(copy + HP_MAX, &copy_max, 4) && copy_max != max_hp) memcpy((void *)(uintptr_t)(copy + HP_MAX), &max_hp, 4);
+    }
+    if (plat_mem_read(stats + HP + 4, &floor, 4)) {
+        int32_t want = mp_hp_hold(hold, floor, hp);
+        if (want != floor) memcpy((void *)(uintptr_t)(stats + HP + 4), &want, 4);
+    }
+    return mp_mate_hp_set(c, g, handle, hp);
+}
+
+// Ends mp_mate_vitals_set's hold on a character: the HP floor is the game's own again.
+void mp_mate_vitals_release(Cpu *c, uint64_t g, uint32_t handle, MpHpHold *hold) {
+    uint64_t stats = hold->held && handle ? mp_stats(c, g, handle) : 0;
+    int32_t floor = 0, restore = 0;
+    if (stats && plat_mem_read(stats + HP + 4, &floor, 4)) {
+        if (mp_hp_release(hold, floor, &restore)) memcpy((void *)(uintptr_t)(stats + HP + 4), &restore, 4);
+    }
+    memset(hold, 0, sizeof *hold);
+}
+
 uint64_t mp_statuses(Cpu *c, uint32_t handle) {
     uint64_t a = mp_battle_actor(c, handle);
     return a ? world_rd64(a + 0x38) : 0;

@@ -303,7 +303,7 @@ void mp_pose_put(MpOut *o, const MpPose *p) {
         if (m->st_n > MP_STATUS_MAX) { o->bad = 1; return; }
         mp_put_u8(o, m->slot);
         for (int k = 0; k < 3; k++) put_f32(o, m->pos[k]);
-        put_f32(o, m->yaw), mp_put_u32(o, m->hp);
+        put_f32(o, m->yaw), mp_put_u32(o, m->hp), mp_put_u32(o, m->max_hp);
         mp_put_u32(o, m->mot_hash), put_u16(o, m->mot_time_q), put_u16(o, m->move_speed_q), mp_put_u8(o, m->mot_flags);
         mp_put_u8(o, m->action.seq), mp_put_u8(o, m->action.kind), mp_put_u8(o, m->action.slot), mp_put_u8(o, m->action.fusion),
             mp_put_u8(o, m->action.target);
@@ -438,7 +438,7 @@ int mp_pose_get(MpPose *p, MpIn *in) {
         MpMate *m = &p->mates[i];
         m->slot = (int8_t)mp_get_i8(in);
         for (int k = 0; k < 3; k++) m->pos[k] = get_f32(in);
-        m->yaw = get_f32(in), m->hp = mp_get_u32(in);
+        m->yaw = get_f32(in), m->hp = mp_get_u32(in), m->max_hp = mp_get_u32(in);
         m->mot_hash = mp_get_u32(in), m->mot_time_q = get_u16(in);
         m->move_speed_q = get_u16(in), m->mot_flags = (uint8_t)mp_get_u8(in);
         m->action.seq = (uint8_t)mp_get_u8(in), m->action.kind = (uint8_t)mp_get_u8(in), m->action.slot = (uint8_t)mp_get_u8(in);
@@ -676,7 +676,7 @@ int mp_pose_needs_keyframe(const MpPose *a, const MpPose *b) {
     }
     for (int index = 0; index < b->mates_n; index++) {
         const MpMate *x = &a->mates[index], *y = &b->mates[index];
-        if (x->hp != y->hp || ((x->mot_flags ^ y->mot_flags) & ~1u) || x->action.seq != y->action.seq ||
+        if (x->hp != y->hp || x->max_hp != y->max_hp || ((x->mot_flags ^ y->mot_flags) & ~1u) || x->action.seq != y->action.seq ||
             x->action.kind != y->action.kind || x->action.slot != y->action.slot || x->action.fusion != y->action.fusion || x->action.target != y->action.target ||
             x->st_n != y->st_n || y->st_n > MP_STATUS_MAX || effects_changed(x->st, y->st, y->st_n)) return 1;
     }

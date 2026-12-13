@@ -269,6 +269,14 @@ uint64_t mp_stats(Cpu *c, uint64_t g, uint32_t handle);
 uint32_t mp_hp_get(Cpu *c, uint64_t g, uint32_t handle);
 uint32_t mp_hp_set(Cpu *c, uint64_t g, uint32_t handle, uint32_t hp);
 uint32_t mp_mate_hp_set(Cpu *c, uint64_t g, uint32_t handle, uint32_t hp);
+// The HP and maximum a game had for a held character before mp_mate_vitals_set wrote the holder's: the party's stats
+// and, when `copy`, the battle actor's copy of them.
+typedef struct {
+    uint8_t read, copy;
+    uint32_t hp, max, copy_hp, copy_max;
+} MpVitalsWas;
+uint32_t mp_mate_vitals_set(Cpu *c, uint64_t g, uint32_t handle, uint32_t hp, uint32_t max_hp, MpHpHold *hold, MpVitalsWas *was);
+void mp_mate_vitals_release(Cpu *c, uint64_t g, uint32_t handle, MpHpHold *hold);
 uint64_t mp_statuses(Cpu *c, uint32_t handle);
 void mp_entity_place(Cpu *c, uint64_t g, uint32_t handle, const float pos[3], float yaw, float alpha, int move);   // negative alpha preserves the native fade
 int mp_enemies(uint64_t g, Enemy *out, int max);

@@ -394,3 +394,18 @@ int mp_palette_empty(int set_up, int drawn, uint64_t *since_ns, uint64_t now_ns)
     if (!*since_ns) *since_ns = now_ns | 1;
     return now_ns > *since_ns && now_ns - *since_ns >= MP_PALETTE_GRACE_MS * 1000000ull ? MP_EMPTY_BUILD : MP_EMPTY_WATCH;
 }
+
+int32_t mp_hp_hold(MpHpHold *h, int32_t floor_read, uint32_t holder_hp) {
+    if (!h->held || floor_read != h->ours) h->games = floor_read;
+    int32_t hp = holder_hp > INT32_MAX ? INT32_MAX : (int32_t)holder_hp;
+    h->held = 1;
+    h->ours = hp > h->games ? hp : h->games;
+    return h->ours;
+}
+
+int mp_hp_release(MpHpHold *h, int32_t floor_read, int32_t *restore) {
+    int ours = h->held && floor_read == h->ours && h->games != h->ours;
+    if (ours) *restore = h->games;
+    memset(h, 0, sizeof *h);
+    return ours;
+}

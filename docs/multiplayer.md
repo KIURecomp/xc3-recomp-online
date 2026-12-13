@@ -70,6 +70,13 @@ own money.
 - Party members within 35 metres join a battle. The encounter owner runs the enemies, applies damage and reactions,
   and reports defeats. Each player controls their characters' attacks. Players outside the party can watch
   translucent enemies. Retrying a Named Grave respawns it for party members on the same map.
+- An enemy has one HP for the party: the encounter owner's. The other members' games report the damage their
+  characters dealt, the owner takes it off, and no other game defeats the enemy before the owner does. Each game
+  still gives its own copy of an enemy its level and maximum HP.
+- A character's HP and maximum HP are those of the game of the player who holds it. The other games show them
+  every frame, including a level gained during the battle, and a hit an enemy lands on their copy takes nothing
+  off: the character loses HP and falls only when it does on its holder's game. Heals and revives by other members
+  are sent to the holder, who applies them.
 - A member whose characters are all down stays in the battle while another member's character stands there, and
   stays with their own fallen character: they do not switch to watching someone else. A
   healer's player revives them as in the single-player game, and they get up when the party wins. The battle is lost
