@@ -20,6 +20,7 @@
 #define SKIP_PULSE_NS 2000000000ull     // one press of the skip button for a starter who left the scene: a release...
 #define SKIP_GAP_NS 250000000ull        // ...this long, then the button held for the rest
 #define SKIP_FOLLOW_NS 20000000000ull   // a scene still playing after this many presses is the local player's again
+#define LEFT_REPORT_NS 20000000000ull   // a followed scene still playing this long after its starter left it unskipped
 
 typedef struct {
     uint8_t ask[0x400];
@@ -28,6 +29,9 @@ typedef struct {
     uint8_t join_asked;            // this join already finished the follower's quest step
     uint8_t skip_over;             // the skip presses for this event are used up: its controls stay the local player's
     uint64_t skip_at;              // since when this game presses the skip button for a starter who left the event
+    uint64_t left_at;              // since when the member this game follows is out of the event, which they did not skip
+    uint8_t left_told;             // that was reported for this event
+    uint32_t together_id;          // the event this game last played together with the member it follows
     struct { char name[MP_NAME]; uint32_t event; uint16_t level; } seen[MP_SEEN];   // level: the story point this game last shared with them
     uint16_t level_point;          // this game's story point when the levels were last carried
     uint64_t catch_at;             // the last attempt to catch up with a member who went on
@@ -1211,6 +1215,20 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         if (ev) snprintf(me->event, sizeof me->event, "%s", ev);
         break;
     }
+    // A gimmick's own scene can play with no named event in that queue: the party opening quest 133's supply drop
+    // (gev_tbox_coop_01, started with A at the crate) went out as "#17665" in run cont63, which the other members take
+    // for a name still to come (mp_field_event, MP_EV_LATER), so none of them joined it. The event system's player
+    // that plays it has the name (world_event_players).
+    if (playing && !me->event[0]) {
+        WorldEventPlayer players[WORLD_EVENT_PLAYERS];
+        int count = world_event_players(g, players, WORLD_EVENT_PLAYERS);
+        for (int k = 0; k < count; k++) {
+            if (players[k].primary && !players[k].standby && players[k].name[0]) {
+                snprintf(me->event, sizeof me->event, "%s", players[k].name);
+                break;
+            }
+        }
+    }
     if (playing && !me->event[0]) {
         if (!new_event && story.last[0]) snprintf(me->event, sizeof me->event, "%s", story.last);
         else snprintf(me->event, sizeof me->event, "#%u", ev_id);
@@ -1232,7 +1250,8 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         story.last_id = ev_id;
         story.presses = story.done = 0;
         story.replay_buttons = story.skipping = story.skip_over = 0;
-        story.skip_at = 0;
+        story.skip_at = story.left_at = 0;
+        story.left_told = 0;
         memset(story.ring, 0, sizeof story.ring);
     }
     // This game's own talk is the local player's alone: it follows nobody in it, takes nobody's presses or skip, and
@@ -1313,6 +1332,14 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         int peer_talk = p->event_id ? story_talk(event, p->event_id) : 0;
         int starts = can_join && !*story.with && mate && !p->event_follower && p->event_id && p->event_id != story.last_id &&
                      (idx < 0 || story.seen[idx].event != p->event_id);
+        // A member who only watches starts nothing for the party: their game's leader is the watched character, which
+        // its holder moves, so the watcher's A reaches whatever that character stands at. In run cont63 Dee's game,
+        // watching Noah, opened quest 133's supply crate where Ann stood (gev_tbox_coop_01), and Ann's game was moved
+        // into Dee's scene. The watcher's own game plays such an event alone.
+        if (starts && p->watching) {
+            rt_log("mp: %s only watches and plays the story event %s on their own game; nobody joins it", name, event);
+            starts = 0;
+        }
         MpFieldEvent kind = {0};
         if (starts) kind = field_event(c, g, event, p->event_id, p->story == story.point);
         int rule = starts ? mp_field_event(&kind) : MP_EV_OWN;
@@ -1368,6 +1395,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                 edge = 0;
                 story.join_active = 0;
                 story.with_joined = 1;
+                story.together_id = ev_id;
                 story.skipping = (p->event_held & (1u << B_X)) != 0;
                 uint64_t held = input_guest_held();
                 if (story.replay_buttons && (held & story.replay_buttons) == story.replay_buttons) {
@@ -1389,6 +1417,19 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             } else if (playing && story.skipping) {
                 // The starter can finish the hold before this client's next movie frame.
                 ending = 1;
+            } else if (playing && story.together_id == ev_id && !story.left_told) {
+                // The starter's copy of this scene ended without a skip and this game's still plays. In run cont63
+                // fev03105010 (scene 15064, 8 s on the starter's game) played 297 s on the two games that followed
+                // Ann, and ended two seconds after Ann's game ended the next scene (ev03110100), which she watched to its
+                // end; ev02165100 held so in runs cont49 and cont52 (mp_game.c, the event player report). Every guest
+                // fiber's call chain is logged once, to show what the scene waits for.
+                if (!story.left_at) story.left_at = now_ns;
+                else if (mp_elapsed_ns(now_ns, story.left_at) >= LEFT_REPORT_NS) {
+                    story.left_told = 1;
+                    rt_log("mp: the story event %u still plays here %u s after %s's game ended it unskipped (%s plays event %u); "
+                           "the guest fibers follow", ev_id, (unsigned)(LEFT_REPORT_NS / SEC_NS), name, name, p->event_id);
+                    kern_fiber_dump();
+                }
             } else if (!playing && story.join_active && *event && can_join && mp_body_of(g, my_slot) == story.join_body) {
                 // Keep the native Talk prompt available. A blind interact can open an unrelated camp or container.
                 if (held || (story.join_at != now_ns && mp_dist2(me->pos, story.join_pos) > 0.25f)) story.join_restore = 0;
@@ -1421,7 +1462,8 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         wait |= mate && field && !talk && story.last_id && p->event_id == story.last_id && p->story == story.last_point;
         if (idx >= 0) {
             snprintf(story.seen[idx].name, MP_NAME, "%s", name);
-            story.seen[idx].event = mate && (playing || can_join) && peer_talk >= 0 ? p->event_id : 0;   // unnamed: look again
+            // unnamed: look again (a watcher's event is not joined whatever its name: logged once)
+            story.seen[idx].event = mate && (playing || can_join) && (peer_talk >= 0 || p->watching) ? p->event_id : 0;
         }
     }
     // The starter skipped the scene and is out of it; this game still plays it (it started the scene later, or its

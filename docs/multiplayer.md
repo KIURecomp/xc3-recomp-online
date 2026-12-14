@@ -197,7 +197,10 @@ own money.
   a member's game still plays it (that game started it later), the member's game presses the skip button itself,
   as repeated presses: the game does not take a button held since the scene's first frames for a press. If the
   scene still plays after 20 seconds of that, its controls return to the member, who skips or answers it
-  themselves. A member who is spectating joins too. A skip also ends the scenes the game chains after the skipped
+  themselves. A member who is spectating joins too, but nobody joins a scene that a spectator's game plays: the
+  spectator's game leads with the watched character, so their A reaches whatever that character stands at, and
+  their game plays such an event alone. A game that still plays a joined scene 20 seconds after its starter's game
+  ended it without a skip logs every guest fiber's call chain, to show what the scene waits for. A skip also ends the scenes the game chains after the skipped
   one, each in a tenth of a second (after Moebius K a skip of 10076 ends 10077 to 10080 as well): the party's
   skip is the starter's, so every member's game ends the same chain. Each game logs every scene's end with its
   length and the buttons held (`mp: story event 10077 ended here after 0.1 s; ...`). A game whose own
@@ -244,7 +247,10 @@ event's name:
 A game at another story point never joins. To join, the game moves its leader to where the member started the
 event and plays its own copy of the event there, with the starter's presses and skip. For a quest step, the game's
 quest code first finishes the step. For a gimmick event, the game's own gimmick starts the event. For any other
-scene, the story's own trigger starts it. Each game's event writes that game's flags, gimmick states, moved map parts
+scene, the story's own trigger starts it: a treasure box that plays a party scene, such as quest 133's supply
+drop (`gev_tbox_coop_01`), opens when the moved member presses A at their own box. Such a scene has no named entry in
+the game's event queue, so the starter's game reports the name of the event player that plays it (`mp_story_share` in
+`runtime/mp_sync.c`); a bare id would make the others wait for a name. Each game's event writes that game's flags, gimmick states, moved map parts
 and party places, so nothing is copied from one game to another: the game changes them only as the event's commands
 say. A member who played an event in an earlier session has a gimmick that no longer waits, or a quest past the
 step, and stays where they are. A member who arrives later finds their own gimmick still waiting and plays the event
