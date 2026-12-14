@@ -4150,7 +4150,7 @@ void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *al
     Enemy e[ENEMY_MAX], now[ENEMY_MAX];
     uint32_t now_n = 0, wn = 0;
     int count = n ? mp_enemies(g, e, ENEMY_MAX) : 0;
-    int chain = mp_in_chain();
+    int chain = mp_in_chain(), spectating = mp_game_spectating();
     uint64_t now_ns = plat_now_ns();
 
     for (int i = 0; i < combat.spawned_n; i++) combat.spawned[i].seen = 0;
@@ -4288,7 +4288,13 @@ void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *al
                         yaw_out = fsm->sm.yaw;
                     }
                 }
-                int engage = is_ally && (shared || mp_dist2(me->pos, f->pos) <= JOIN_FIGHT_RANGE * JOIN_FIGHT_RANGE);
+                // A player with no character in the party only watches: the enemies of the members' battles are shown
+                // on its game, not joined to a battle of its own. Its game cannot fight them, and a battle there ended
+                // only once every enemy in it had left: in run cont96 the members' next fights joined before the last
+                // defeated ones had gone (two to seven minutes on the watcher's game, seconds on theirs), the watcher's
+                // game stayed in battle for over half an hour, and the battle kept its clock stopped and its queued
+                // quest scene from playing (quest_queue_watch), so its story stayed behind the party's.
+                int engage = is_ally && !spectating && (shared || mp_dist2(me->pos, f->pos) <= JOIN_FIGHT_RANGE * JOIN_FIGHT_RANGE);
                 uint8_t local_ak = 2, local_rf = 0, local_rc = 0;
                 uint64_t actor = mp_battle_actor(c, matched.handle);
                 int read_action = foe_action_read(c, actor, &local_ak, &local_rf, &local_rc);

@@ -1318,8 +1318,70 @@ void mp_story_cancel_join(void) {
     }
 }
 
+#define QUEUE_HELD_NS (20ull * SEC_NS)   // a queued quest event refused this long is logged with each check
+#define QUEUE_SAY_NS  (30ull * SEC_NS)   // and again after this long while it still waits
+
+// Bit 0 of the game state `id` (main+0x6761f8(document, id, 0) reads it from the menu manager's state list).
+static int game_state_on(uint64_t g, uint32_t id) {
+    uint64_t list = world_rd64(mp_game_system(g, SYS_MENU) + 0x38);
+    uint32_t word = 0;
+    return list && plat_mem_read(list + 0x10 + 4ull * id, &word, 4) ? (int)(word & 1) : -1;
+}
+
+// One of the checks main+0x1a08d8 makes, called as it calls it: the object behind `slot`, then 0 when `args` is 2.
+static int screen_check(Cpu *c, uint64_t slot, uint64_t fn, int args) {
+    uint64_t obj = world_rd64(world_rd64(MOD_MAIN_BASE + slot));
+    return obj ? (int)(rt_call(c, MOD_MAIN_BASE + fn, args, obj, (uint64_t)0) & 1) : -1;
+}
+
+// The quest manager plays a queued CallEvent (the deque at +0x2a0, its count at +0x2d0) from main+0xce1604 once three
+// checks let it: the world state byte +0xe9 (bits 0, 2, 3), main+0xd6896c (no battle and no menu: game states 0x29,
+// 0x0a, 0x27, 0x25 (set at a battle's start by main+0x9c8360) and 0x26, lock bit 11 of the world state, bit 9 of the
+// word at +0x88 of system 0x1b517e8, system 0x1b515b8's +0x18 and +0x58c, state +0xea bit 0) and main+0x1a08d8 (no
+// screen of the field's own up, the time manager's +0x4a0 not above 0, and main+0xbfff70). While one refuses, the
+// manager holds the world with its own hold at +0x4c0 (mask 0x3d) and asks again the next frame. A queued event held
+// for QUEUE_HELD_NS is logged with every check, for a game whose story stays behind its party's: in run cont96 the
+// watcher's ev03125100 waited 40 minutes, most of it in a battle its game never ended.
+static void quest_queue_watch(Cpu *c, uint64_t g, uint64_t now_ns) {
+    static uint64_t held_since, said_at;
+    uint64_t qm = mp_game_system(g, SYS_QUEST);
+    uint8_t on = 0;
+    if (!qm || !world_rd64(qm + 0x2d0) || !plat_mem_read(qm + 0x4c0 + 0xc, &on, 1) || !on) {
+        held_since = 0;
+        return;
+    }
+    if (!held_since) held_since = now_ns ? now_ns : 1;
+    if (mp_elapsed_ns(now_ns, held_since) < QUEUE_HELD_NS || (said_at && mp_elapsed_ns(now_ns, said_at) < QUEUE_SAY_NS)) return;
+    said_at = now_ns;
+    uint64_t start = world_rd64(qm + 0x2c8), block = world_rd64(world_rd64(qm + 0x2a8) + start / 0x30 * 8);
+    char name[0x41] = {0};
+    if (block) plat_mem_read(block + start % 0x30 * 0x54 + 4, name, 0x40);
+    const uint8_t *st = world_state(c, g);
+    uint32_t lock = 0, sys_a = 0;
+    int32_t sys_b_count = 0;
+    if (st) memcpy(&lock, st + 0xe4, 4);
+    uint64_t a = mp_game_system(g, 0x1b517e8ull), b = mp_game_system(g, 0x1b515b8ull);
+    if (a) plat_mem_read(a + 0x88, &sys_a, 4);
+    if (b) plat_mem_read(b + 0x58c, &sys_b_count, 4);
+    uint64_t document = world_rd64(qm + 8), clock_mgr = world_rd64(world_rd64(MOD_MAIN_BASE + 0x1b4c820ull));
+    float wait = 0;
+    if (clock_mgr) plat_mem_read(clock_mgr + 0x4a0, &wait, 4);
+    int whole2 = document ? (int)(rt_call(c, MOD_MAIN_BASE + 0xd6896cull, 1, document) & 1) : -1;
+    int whole3 = (int)(rt_call(c, MOD_MAIN_BASE + 0x1a08d8ull, 0) & 1);
+    rt_log("mp: quest event %s has waited %u s in the quest manager's queue (%llu queued): world state e9 %02x ea %02x lock %08x; "
+           "battle and menu check %d (states 29:%d 0a:%d 27:%d 25:%d 26:%d, system a %08x, system b %llx/%d); "
+           "screen check %d (%d %d %d %d %d, time %.2f)", name, (unsigned)(mp_elapsed_ns(now_ns, held_since) / SEC_NS),
+           (unsigned long long)world_rd64(qm + 0x2d0), st ? st[0xe9] : 0, st ? st[0xea] : 0, lock, whole2,
+           game_state_on(g, 0x29), game_state_on(g, 0x0a), game_state_on(g, 0x27), game_state_on(g, 0x25), game_state_on(g, 0x26),
+           sys_a, (unsigned long long)(b ? world_rd64(b + 0x18) : 0), sys_b_count, whole3,
+           screen_check(c, 0x1b4c858ull, 0x1a2f98ull, 2), screen_check(c, 0x1b4aa60ull, 0x1aff2cull, 2),
+           screen_check(c, 0x1b4c878ull, 0x22e2c4ull, 1), screen_check(c, 0x1b4c860ull, 0x233df4ull, 1),
+           screen_check(c, 0x1b4c868ull, 0x223724ull, 1), (double)wait);
+}
+
 void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_on, uint64_t *take_buttons) {
     uint64_t now_ns = plat_now_ns();
+    quest_queue_watch(c, g, now_ns);
     const char *test = cfg_get("XC3_MP_EVENT"), *play = ++story.ticks == 900 ? test : NULL;
     uint64_t arg = (uint64_t)(uintptr_t)rt_patch_page() + ARGS, world = g + 0x208;
     memcpy((void *)(uintptr_t)arg, &world, 8);
