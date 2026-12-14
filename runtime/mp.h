@@ -133,6 +133,8 @@ enum {
     MP_TUTORIAL_ACTION, // native battle lesson action from the character's holder, for party members on any map
     MP_TUTORIAL_STEP,   // client: u16 lesson, u16 the furthest step its battle lesson passed (MP_LESSON_ENDED: it ended);
                         // relay: the sender's name and the same, for the other party members on any map
+    MP_QUESTS,          // client: the quests its game has finished (mp_quests_put); relay: the sender's name and the
+                        // same, for the other party members on any map
 };
 enum {
     MP_BUILDS = MP_CHARS, MP_BUILD_BYTES = 0x3100,
@@ -210,6 +212,23 @@ void mp_client_tutorial_step(uint16_t tutorial, uint16_t step);   // tells the p
 // 1 when member `from` (NULL: any other member still in the party) passed `step` of lesson `tutorial` or ended it;
 // `who` (may be NULL) gets that member's name.
 int mp_client_tutorial_passed(uint16_t tutorial, uint16_t step, const char *from, char who[MP_NAME]);
+// The quests a game has finished (quest state 2), one bit per quest id from 1 (bit 0 of done[0] is quest 1); n ids.
+// On the wire: u16 n, then the bytes of the first n bits.
+enum { MP_QUESTS_MAX = 1024 };
+typedef struct {
+    char from[MP_NAME];
+    uint16_t n;
+    uint8_t done[MP_QUESTS_MAX / 8];
+} MpQuests;
+void mp_quests_put(MpOut *out, const MpQuests *quests);
+int mp_quests_get(MpQuests *quests, MpIn *in);
+static inline int mp_quest_done(const MpQuests *quests, uint32_t quest) {
+    return quest && quest <= quests->n && (quests->done[(quest - 1) / 8] >> ((quest - 1) % 8) & 1);
+}
+// Tells the party this game's finished quests: at once when they changed, else every 30 s while in a party (a member
+// who joins later hears them then).
+void mp_client_quests(const MpQuests *mine);
+int mp_client_quests_of(const char *name, MpQuests *out);   // 1 with the last finished quests member `name` sent
 void mp_party_put(MpOut *o, const MpParty *p);
 int mp_party_get(MpParty *p, MpIn *in);   // 1 when well formed (n = 0: not in a party)
 

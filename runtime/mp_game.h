@@ -194,6 +194,8 @@
 enum {
     ENEMY_KIND = 5, ENEMY_MAX = 128, MODEL_TABLE = 0x5a, TABLES = 0x23a000, TABLES_MAX = 2048,
     FLAGS_1BIT = 0x1708, FLAG_VISITED = 17720, FLAGS_END = 0xf320,
+    FLAGS_2BIT = 0x3700,   // the 2-bit game flags: a quest's state (0 not begun, 1 active, 2 done) at its QST_List FlagPrt
+    QST_LIST_FLAG = 0x13,  // QST_List +0x13 FlagPrt (u16, unaligned), read by main+0x2c0df8
     ARGS = 0x7c0, ENTITY_OUT = 0x7e0, PLAY_REQ = 0x800, SPAWN_SPEC = 0xa00, REBUILD_PARAM = 0xb00,   // patch page scratch buffers
     NP_SCR_RES = 0xd00, NP_SCR_OBJ = 0xd10, NP_SCR_REF = 0xd20, NP_SCR_POS = 0xd40, NP_SCR_STR = 0xd60,
     HP = 0x14, HP_MAX = 0x98, REACT = 0x478, ACTOR_IDX = 0x164,

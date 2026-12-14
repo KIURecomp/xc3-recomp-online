@@ -226,6 +226,20 @@ int mp_tutorial_step_get(MpTutorialStep *passed, MpIn *in) {
     return passed->tutorial && mp_get_done(in);
 }
 
+void mp_quests_put(MpOut *out, const MpQuests *quests) {
+    uint16_t n = quests->n > MP_QUESTS_MAX ? MP_QUESTS_MAX : quests->n;
+    put_u16(out, n);
+    for (int i = 0; i < (n + 7) / 8; i++) mp_put_u8(out, quests->done[i]);
+}
+
+int mp_quests_get(MpQuests *quests, MpIn *in) {
+    quests->n = get_u16(in);
+    if (quests->n > MP_QUESTS_MAX) return 0;
+    memset(quests->done, 0, sizeof quests->done);
+    for (int i = 0; i < (quests->n + 7) / 8; i++) quests->done[i] = (uint8_t)mp_get_u8(in);
+    return mp_get_done(in);
+}
+
 static void status_put(MpOut *o, const MpEffect *s) {
     uint8_t app = s->applier < MP_CHARS ? s->applier : 0x0fu;
     uint8_t meta = app | (s->param1 ? 0x10u : 0u) | (s->param2 ? 0x20u : 0u);

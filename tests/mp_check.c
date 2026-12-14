@@ -1404,6 +1404,31 @@ static void tutorial_actions(PlatSock peer, const MpParty *party) {
     CHECK(mp_client_tutorial_passed(5, 25, "Alice", NULL) && !mp_client_tutorial_passed(5, 31, NULL, NULL));
     CHECK(!mp_client_tutorial_passed(5, 25, "Dana", NULL) && !mp_client_tutorial_passed(5, MP_LESSON_ENDED, NULL, NULL));
     CHECK(mp_client_tutorial_passed(7, 3, "Alice", NULL) && !mp_client_tutorial_passed(6, 0, NULL, NULL) && !mp_client_tutorial_passed(0, 0, NULL, NULL));
+
+    // Finished quests: Dana's go to the party with her name; Alice's are kept by name.
+    MpQuests mine = {.n = 300};
+    mine.done[0] = 0x05, mine.done[36] = 0x01;   // quests 1, 3 and 289
+    mp_client_quests(&mine);
+    CHECK(expect(peer, MP_QUESTS));
+    in = (MpIn){rbuf, rbuf + rn, 0};
+    MpQuests heard = {0};
+    mp_get_str(&in, heard.from);
+    CHECK(mp_quests_get(&heard, &in) && heard.n == 300 && !strcmp(heard.from, "Dana"));
+    CHECK(mp_quest_done(&heard, 1) && !mp_quest_done(&heard, 2) && mp_quest_done(&heard, 3) && mp_quest_done(&heard, 289) &&
+          !mp_quest_done(&heard, 290) && !mp_quest_done(&heard, 0) && !mp_quest_done(&heard, 301));
+    MpQuests alices = {.n = 120};
+    alices.done[14] = 0x80;   // quest 120
+    out.n = 0;
+    mp_quests_put(&out, &alices);
+    CHECK(send_out(peer, MP_QUESTS, &out));
+    MpQuests got = {0};
+    int have = 0;
+    for (int wait = 0; !have && wait < 500; wait++, plat_sleep_ms(2)) have = mp_client_quests_of("Alice", &got);
+    CHECK(have && got.n == 120 && mp_quest_done(&got, 120) && !mp_quest_done(&got, 119) && !mp_client_quests_of("Dana", &got));
+    out.n = 0;
+    mp_put_u8(&out, (MP_QUESTS_MAX + 1) & 0xff), mp_put_u8(&out, (MP_QUESTS_MAX + 1) >> 8);   // more quests than any game has
+    in = (MpIn){out.b, out.b + out.n, 0};
+    CHECK(!mp_quests_get(&got, &in));
 }
 
 static void client(uint16_t port, PlatSock a) {

@@ -203,9 +203,10 @@ own money.
   own: use the local Talk prompt. A member's talk or shop visit moves nobody, and your own takes only your input.
   In a joined scene the starter's dialogue choices and skip input are shared. When the starter skips and is out of the scene while
   a member's game still plays it (that game started it later), the member's game presses the skip button itself,
-  as repeated presses of a quarter-second release and a hold of almost five seconds: the game does not take a button
-  held since the scene's first frames for a press, and a field event's skip wants a longer hold than a movie's (in
-  run cont64 holds of 1.75 s left `fev03105010` playing for 20 s, where an unbroken hold ended it in 6 s). If the
+  as repeated presses of a quarter-second release and a hold of almost twelve seconds: the game does not take a button
+  held since the scene's first frames for a press, and a field event's skip wants a longer hold than a movie's (holds
+  of 1.75 s in run cont64 and of 5 s in run cont69 left `fev03105010` playing for 20 to 29 s, where unbroken holds
+  ended it after 5.7 to 7.8 s). If the
   scene still plays after 20 seconds of that, its controls return to the member, who skips or answers it
   themselves. A member who is spectating joins too, but nobody joins a scene that a spectator's game plays: the
   spectator's game leads with the watched character, so their A reaches whatever that character stands at, and
@@ -235,7 +236,12 @@ own money.
   own games but could not equip the gem, as Noah is his holder's to equip, and the catch-up looked past quest 122
   to Chapter 2's next scene. Now it finishes "Equip the crafted gem." on their games once the leader has gone on,
   and they play sq000305f and the scene of point 1089 (fev02100020) that follows it.
-  A step whose task is not one to force, such as fetching an item, stays the player's to do. A spectator's game has
+  A step whose task is not one to force, such as fetching an item, stays the player's to do. At the same story point a
+  member's game follows the leader's main-story steps 20 seconds after the leader went on, through the tasks safe to
+  force only (a battle, a place, a scene, a condition): in run cont69 Ann rested at the Colony 4 Barracks and
+  announced the party's departure, and the games of Bea and Cal, who went with her, still asked them to rest there
+  nine minutes later (`mp: Ann leads the party at purpose 63 ...; this player goes with the party, so 2 of its
+  purposes are finished here`). A spectator's game has
   no steps of its own to do: it follows the party leader's quest steps, also at the same story point (every pose
   carries its game's main-story purpose, and the one that purpose waits for), and every task type is finished for it,
   a crate to open or a person to talk to included. In run cont64 the spectator's game stayed at quest 133's supply
@@ -244,7 +250,14 @@ own money.
   behind by such scenes does not get them back: in run cont66 the catch-up took the game of cont64's spectator from
   quest 133's crate to the leader's purpose, while its story point stayed six scenes behind. Each save then keeps
   its own state: a member's has quest 122 done with its rewards, and the meal and the gem only if that player made
-  them. After a scene it followed, a game logs any difference
+  them. Side quests follow the party leader too. Every two seconds in the field, each game sends the party the
+  quests it has finished, as the game's conditions read them (two bits per quest from its `QST_List` flag: 0 not
+  begun, 1 active, 2 done). A member's game that still has active a quest the leader's game finished completes its
+  remaining steps through every task type, up to the next scene, and plays that scene. The next attempt goes on
+  after it, until the quest ends with its rewards. The main story's own quests stay with the catch-up above. Quests
+  120 and 121 ("Preparing for Battle", "The Hillside Hulk") stayed active on the members' games through every run
+  since the Chapter 2 saves (cont70: Bea, Cal and Dee at purposes 719 and 729), as the catch-up had finished the
+  main-story steps that waited for them. After a scene it followed, a game logs any difference
   from the starter's story point or flag changes. Event Theater replays stay local. If the story moves the
   leader to another map, **Follow** offers travel to a landmark on that map once you have visited it.
 - Nearby party members share the leader's clock and weather. Opening a menu out of combat pauses your own game

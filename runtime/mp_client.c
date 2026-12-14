@@ -44,6 +44,10 @@ static int kept_n, kept_next, tutorial_kept;
 enum { TUTORIAL_PASSED = 64 };
 static MpTutorialStep passed[TUTORIAL_PASSED];
 static int passed_n, passed_next, tutorial_passed;
+// The finished quests each party member last sent (MP_QUESTS), and this game's own as last sent.
+static MpQuests quests_of[MP_PLAYERS], quests_sent;
+static int quests_of_n;
+static uint64_t quests_sent_ns;
 static uint32_t action_version;
 static int dead, rejected, link_atomic;
 static int want_online, hosting_local, thread_started, req_gen;
@@ -392,6 +396,23 @@ static void take(int type, MpIn *in, uint64_t received_ns) {
         MpTutorialStep step = {0};
         mp_get_str(in, step.from);
         if (mp_party_find(&view.party, step.from) >= 0 && mp_tutorial_step_get(&step, in)) keep_step(&step);
+    } else if (type == MP_QUESTS) {
+        static MpQuests got;
+        memset(got.from, 0, sizeof got.from);
+        mp_get_str(in, got.from);
+        if (mp_party_find(&view.party, got.from) >= 0 && mp_quests_get(&got, in)) {
+            int i = 0;
+            while (i < quests_of_n && !mp_name_eq(quests_of[i].from, got.from)) i++;
+            if (i == quests_of_n) {
+                // A member who left gives way: names not in the party any more are dropped first.
+                int kept = 0;
+                for (int k = 0; k < quests_of_n; k++)
+                    if (mp_party_find(&view.party, quests_of[k].from) >= 0) quests_of[kept++] = quests_of[k];
+                quests_of_n = kept;
+                i = quests_of_n < MP_PLAYERS ? quests_of_n++ : MP_PLAYERS - 1;
+            }
+            quests_of[i] = got;
+        }
     } else if (type == MP_LOOT_SPAWN || type == MP_LOOT_TAKE || type == MP_LOOT_GONE) {
         while (in->p < in->end) {
             MpLoot drop;
@@ -1063,6 +1084,31 @@ void mp_client_tutorial_step(uint16_t tutorial, uint16_t step) {
         plat_cond_signal(&wake);
     }
     plat_mutex_unlock(&lock);
+}
+
+void mp_client_quests(const MpQuests *mine) {
+    uint64_t now = plat_now_ns();
+    plat_mutex_lock(&lock);
+    int changed = mine->n != quests_sent.n || memcmp(mine->done, quests_sent.done, sizeof mine->done);
+    if (view.link == MP_LINK_UP && view.party.n > 1 && !dead && mine->n &&
+        (changed || !quests_sent_ns || now - quests_sent_ns >= 30 * 1000000000ull)) {
+        MpOut out = {0};
+        mp_quests_put(&out, mine);
+        push(&outgoing, MP_QUESTS, out.b, out.n);
+        plat_cond_signal(&wake);
+        quests_sent = *mine;
+        quests_sent_ns = now ? now : 1;
+    }
+    plat_mutex_unlock(&lock);
+}
+
+int mp_client_quests_of(const char *name, MpQuests *out) {
+    int found = 0;
+    plat_mutex_lock(&lock);
+    for (int i = 0; i < quests_of_n && !found; i++)
+        if (mp_name_eq(quests_of[i].from, name) && mp_party_find(&view.party, name) >= 0) *out = quests_of[i], found = 1;
+    plat_mutex_unlock(&lock);
+    return found;
 }
 
 int mp_client_tutorial_passed(uint16_t tutorial, uint16_t step, const char *from, char who[MP_NAME]) {

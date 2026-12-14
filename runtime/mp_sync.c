@@ -16,12 +16,15 @@
 #define BUILD_HELD_NS   500000000ull    // no build tick for this long: a menu or a scene held the game
 #define JOIN_TIMEOUT_NS 5000000000ull   // max wait for a peer's event to start in our story before reverting
 #define CATCH_UP_NS 3000000000ull       // between attempts to catch up with a party member who went on
+#define STEPS_GRACE_NS 20000000000ull   // how long the leader's main-story purpose is ahead before a member's game follows it
+#define QUESTS_NS 2000000000ull         // between reads of this game's finished quests (mp_client_quests)
 #define JOIN_ASK_NS 500000000ull        // after this long the follower's quest step is finished for it
 // One press of the skip button for a starter who left the scene: a release of SKIP_GAP_NS, then the button held for the
 // rest of SKIP_PULSE_NS. A field event's skip wants a longer hold than a movie's: in run cont64 holds of 1.75 s ended
-// ev03110100 in 3.9 s but left fev03105010 (scene 15064) playing for all 20 s of them, where the starter's unbroken hold
-// ended it 6.2 s after its start.
-#define SKIP_PULSE_NS 5000000000ull
+// ev03110100 in 3.9 s but left fev03105010 (scene 15064) playing for all 20 s of them, and in run cont69 holds of 5 s
+// left it playing for 29 s, where an unbroken hold ended it after 5.7 to 7.8 s (runs cont64 and cont69, the starter's
+// and the solo player's games).
+#define SKIP_PULSE_NS 12000000000ull
 #define SKIP_GAP_NS 250000000ull
 #define SKIP_FOLLOW_NS 20000000000ull   // a scene still playing after this many presses is the local player's again
 #define LEFT_REPORT_NS 20000000000ull   // a followed scene still playing this long after its starter left it unskipped
@@ -37,6 +40,8 @@ typedef struct {
     uint8_t left_told;             // that was reported for this event
     uint32_t together_id;          // the event this game last played together with the member it follows
     uint32_t purpose[2];           // this game's main-story purposes, as quest_main last read them in the field
+    uint64_t steps_at;             // since when the leader's purposes differ from this game's at the same story point
+    uint64_t quests_at;            // the last read of this game's finished quests
     struct { char name[MP_NAME]; uint32_t event; uint16_t level; } seen[MP_SEEN];   // level: the story point this game last shared with them
     uint16_t level_point;          // this game's story point when the levels were last carried
     uint64_t catch_at;             // the last attempt to catch up with a member who went on
@@ -772,6 +777,73 @@ static int quest_calls(uint64_t data, const char *event) {
 
 static const char *quest_why;   // why quest_step_complete last stopped, NULL before any stop
 
+static int quest_path_finish(Cpu *c, uint64_t qm, uint64_t data, uint64_t entry, const uint32_t *path, int steps,
+                             int watcher, const char *event, int *whole);
+
+// A quest's state as the game's conditions read it (main+0x301e90): 0 not begun, 1 active, 2 done; -1 without a row.
+static int quest_state(uint64_t data, uint32_t quest) {
+    uint64_t row = quest_row(data, TAB_QST_LIST, quest, NULL);
+    uint32_t flag = row ? quest_u(row + QST_LIST_FLAG, 2) : 0;
+    return flag ? (int)(quest_u(data + FLAGS_2BIT + (flag >> 4) * 4ull, 4) >> ((flag & 15) * 2) & 3) : -1;
+}
+
+// This game's finished quests, for the party (mp_client_quests).
+static void quests_read(uint64_t data, MpQuests *out) {
+    uint64_t obj = world_rd64(data + 0x23a000 + 0x1480 + 8ull * TAB_QST_LIST), t = obj ? world_rd64(obj + 0x18) : 0;
+    uint32_t rows = quest_u(t ? t + 0xc : 0, 4), first = quest_u(t ? t + 0x10 : 0, 4);
+    memset(out->done, 0, sizeof out->done);
+    out->n = 0;
+    if (!rows || !first) return;
+    uint32_t last = first + rows - 1;
+    out->n = (uint16_t)(last > MP_QUESTS_MAX ? MP_QUESTS_MAX : last);
+    for (uint32_t q = first; q <= out->n; q++)
+        if (quest_state(data, q) == 2) out->done[(q - 1) / 8] |= (uint8_t)(1u << ((q - 1) % 8));
+}
+
+// A quest the party leader's game has finished and this member's game still has active (state 1) is finished here
+// too: the party played it together, or the leader did and the party's log is the leader's. The story's own quests
+// (category 0, and a quest a main-story purpose of this game waits for) are the catch-up's (quest_step_complete).
+// Its purposes are completed from the current one through every task type, a scene at a time: a purpose that calls a
+// scene ends where the game plays it, and the next attempt goes on after it. Quests 120 and 121 ("Preparing for
+// Battle", "The Hillside Hulk") stayed active on the members' games of every run since the chapter 2 saves: the
+// catch-up had finished the main-story steps that waited for them, and the leader's game had played their last
+// scenes alone. One quest per call; returns the purposes completed.
+static int quests_follow(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *own, const MpQuests *lead, const char *leader) {
+    uint64_t main_row = quest_row(data, TAB_QST_PURPOSE, story.purpose[1], NULL);
+    uint32_t main_via = main_row ? quest_u(main_row + 4, 2) : 0;   // QST_Purpose +4 QuestID
+    for (uint64_t node = world_rd64(qm + 0x70), guard = 0; node && guard < 1024; node = world_rd64(node), guard++) {
+        uint64_t entry = node + 0x18;
+        uint32_t quest = quest_u(entry, 4), at = quest_u(entry + 8, 4);
+        uint64_t row = quest_row(data, TAB_QST_LIST, quest, NULL);
+        if (!row || quest_u(row + 6, 1) == 0 || quest == main_via) continue;
+        if (!mp_quest_done(lead, quest) || mp_quest_done(own, quest) || quest_state(data, quest) != 1) continue;
+        uint32_t path[QUEST_STEPS_MAX];
+        int steps = 0;
+        uint64_t strings = 0;
+        const char *scene = "";
+        for (uint32_t p = at; p && p < 0x7530 && steps < QUEST_STEPS_MAX;) {
+            uint64_t prow = quest_row(data, TAB_QST_PURPOSE, p, &strings);
+            if (!prow) break;
+            path[steps++] = p;
+            uint32_t name = quest_u(prow + 0xa, 4);
+            if (name) {
+                scene = (const char *)(uintptr_t)(strings + quest_u(strings + 0x28, 4) + name);
+                break;
+            }
+            p = quest_u(prow + 8, 2);
+        }
+        if (!steps) continue;
+        char what[64];
+        snprintf(what, sizeof what, "quest %u, which %s finished", quest, leader);
+        int whole = 0, done = quest_path_finish(c, qm, data, entry, path, steps, 1, what, &whole);
+        if (done)
+            rt_log("mp: %s finished quest %u and this game still had it at purpose %u: %d of its purposes are finished here%s%s",
+                   leader, quest, at, done, *scene ? ", up to its scene " : "", scene);
+        return done;
+    }
+    return 0;
+}
+
 static int quest_stop(const char *why, const char *event, int done) {
     if (why != quest_why) rt_log("mp: quest step for %s: %s (%d purposes completed)", event, why, done);
     quest_why = why;
@@ -797,9 +869,6 @@ static int quest_stop(const char *why, const char *event, int done) {
 // the Hillside Ferronis Hulk, Noah's class change, the Bodom Grebels battle) and played ev02078100 (point 1082) while
 // Ann's game was in the scenes of points 1077 to 1081 and had the class lesson and that battle still ahead.
 static int quest_step_complete(Cpu *c, uint64_t g, const char *event, uint32_t upto, const uint32_t *member, int watcher) {
-    static uint8_t list[0x28];      // main+0xce519c: u16 quest ids[16], u64 count at +0x20
-    static uint32_t done_value;     // main+0xcef23c reads a u32 through its second argument
-    static const uint8_t again[6] = {0, 0, 1, 2, 1, 2};   // main+0x14e0554, the action for a re-checked purpose
     uint64_t qm = mp_game_system(g, SYS_QUEST), data = mp_game_system(g, SYS_DATA);
     const char *wanted = event;
     if (!event) event = "the next scene";
@@ -819,6 +888,23 @@ static int quest_step_complete(Cpu *c, uint64_t g, const char *event, uint32_t u
         uint32_t sets = upto ? mp_event_story_set(g, event) : 0;
         if (sets > upto) return quest_stop("its scene sets a later story point than the member's: they have not played it yet", event, 0);
     }
+    int whole = 0, done = quest_path_finish(c, qm, data, entry, path, steps, watcher, event, &whole);
+    if (whole)
+        rt_log("mp: completed %d purposes of quest %u (the main story's way) so this game's quest starts %s", done, quest_u(entry, 4), event);
+    return done;
+}
+
+// Completes the purposes `path` (`steps` of them) of the active quest `entry`, from its current one: every task of a
+// purpose is finished through branch A with the game's own quest code, and the game then moves the quest on as after
+// the player's own play (the last purpose's CallEventA, when it has one, is queued for the game to play). Without
+// `watcher`, only the task types safe to force (quest_type_forced) are finished. `*whole` is set when every purpose
+// was completed; the return is how many were.
+static int quest_path_finish(Cpu *c, uint64_t qm, uint64_t data, uint64_t entry, const uint32_t *path, int steps,
+                             int watcher, const char *event, int *whole) {
+    static uint8_t list[0x28];      // main+0xce519c: u16 quest ids[16], u64 count at +0x20
+    static uint32_t done_value;     // main+0xcef23c reads a u32 through its second argument
+    static const uint8_t again[6] = {0, 0, 1, 2, 1, 2};   // main+0x14e0554, the action for a re-checked purpose
+    *whole = 0;
     // u64 counts of queued CallEvents (+0x2d0) and undelivered task messages (+0x1f8), the byte "an event the purpose
     // waits for is playing" (+0x374), and bit 1 of the word at +0x488, set while messages are being delivered.
     if (world_rd64(qm + 0x2d0) || world_rd64(qm + 0x1f8) || quest_u(qm + 0x374, 1) || (quest_u(qm + 0x488, 4) & 2))
@@ -896,7 +982,7 @@ static int quest_step_complete(Cpu *c, uint64_t g, const char *event, uint32_t u
         }
         if (code > 2 && i + 1 < steps) return quest_stop("the purpose waits for its event", event, done);
     }
-    rt_log("mp: completed %d purposes of quest %u (the main story's way) so this game's quest starts %s", done, quest_u(entry, 4), event);
+    *whole = 1;
     return done;
 }
 
@@ -1246,6 +1332,19 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
     me->event_id = ev_id;
     if (!playing) quest_main(mp_game_system(g, SYS_QUEST), mp_game_system(g, SYS_DATA), story.purpose);
     memcpy(me->purpose, story.purpose, sizeof me->purpose);
+    // The party's finished quests: each game tells the others its own, and a member's game finishes those of the
+    // leader's that it still has active (quests_follow), in the field between scenes.
+    uint64_t quest_sys = mp_game_system(g, SYS_QUEST);
+    if (field && data && quest_sys && mine >= 0 && v->party.n > 1 && !*story.with &&
+        mp_elapsed_ns(now_ns, story.quests_at) >= QUESTS_NS) {
+        static MpQuests own, lead;
+        uint64_t qm = quest_sys;
+        story.quests_at = now_ns ? now_ns : 1;
+        quests_read(data, &own);
+        mp_client_quests(&own);
+        if (mine > 0 && mp_client_quests_of(v->party.m[0].name, &lead))
+            quests_follow(c, qm, data, &own, &lead, v->party.m[0].name);
+    }
     if (!playing) {
         story.point = now;
         if (!(me->flags & MP_POSE_PAUSED)) {
@@ -1445,20 +1544,26 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         // member's story point (quest_step_complete, `upto`). Level means this game saw the member on this map
         // at its own story point or an earlier one: a friend who arrives far ahead in the story pulls nobody along.
         // A member who only watches has no story of its own to play: its game follows the party's wherever it is, the
-        // party leader's quest steps included, at the same story point too (quest_reach, `member`).
+        // party leader's quest steps included, at the same story point too (quest_reach, `member`). A member who plays
+        // follows the leader's steps at the same story point after STEPS_GRACE_NS, through the task types safe to
+        // force only (a battle, a place, a scene, a condition): in run cont69 Ann rested at the Colony 4 Barracks and
+        // announced the departure, and Bea's and Cal's games, which went with her, still asked them to rest there.
         int watcher = mp_game_spectating(), leader = v->party.n && mp_name_eq(v->party.m[0].name, name);
-        int steps_on = watcher && leader && p->story == now && p->purpose[1] && me->purpose[1] && p->purpose[1] != me->purpose[1];
+        int steps_differ = leader && p->story == now && p->purpose[1] && me->purpose[1] && p->purpose[1] != me->purpose[1];
+        if (leader && !steps_differ) story.steps_at = 0;
+        else if (steps_differ && !story.steps_at) story.steps_at = now_ns ? now_ns : 1;
+        int steps_on = steps_differ && (watcher || mp_elapsed_ns(now_ns, story.steps_at) >= STEPS_GRACE_NS);
         if (idx >= 0 && mine >= 0 && mp_party_find(&v->party, name) >= 0 && p->story && p->story <= now && !steps_on) story.seen[idx].level = now;
         else if (idx >= 0 && mine >= 0 && mp_party_find(&v->party, name) >= 0 && can_join && !*story.with &&
                  (p->story > now || steps_on) && (story.seen[idx].level == now || watcher) &&
                  mp_elapsed_ns(now_ns, story.catch_at) >= CATCH_UP_NS) {
             story.catch_at = now_ns;
-            const uint32_t *member = watcher && leader && p->purpose[1] ? p->purpose : NULL;
+            const uint32_t *member = (watcher || steps_on) && leader && p->purpose[1] ? p->purpose : NULL;
             int done = quest_step_complete(c, g, NULL, p->story, member, watcher && member);
             if (done && member)
                 rt_log("mp: %s leads the party at purpose %u (quest purpose %u) and this game's quest was at %u (%u); this player "
-                       "only watches, so %d of its purposes are finished here", name, p->purpose[1], p->purpose[0], me->purpose[1],
-                       me->purpose[0], done);
+                       "%s, so %d of its purposes are finished here", name, p->purpose[1], p->purpose[0], me->purpose[1],
+                       me->purpose[0], watcher ? "only watches" : "goes with the party", done);
             else if (done)
                 rt_log("mp: %s went on from point %u of the story without this game; its step is finished so it plays the next scene", name, now);
         }

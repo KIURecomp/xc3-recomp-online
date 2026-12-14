@@ -39,6 +39,15 @@ void plat_mutex_lock(PlatMutex *lock) {}
 void plat_mutex_unlock(PlatMutex *lock) {}
 void rt_log(const char *format, ...) { logged = format; }
 void kern_fiber_dump(void) {}
+// mp_client_quests: what this game last told the party; mp_client_quests_of: the leader's finished quests, once given.
+static MpQuests quests_told, quests_of_leader;
+static int quests_told_n, quests_of_leader_given;
+void mp_client_quests(const MpQuests *mine) { quests_told = *mine, quests_told_n++; }
+int mp_client_quests_of(const char *name, MpQuests *out) {
+    if (!quests_of_leader_given || strcmp(name, "Starter")) return 0;
+    *out = quests_of_leader;
+    return 1;
+}
 uint32_t world_event(void) { return event_id; }
 uint64_t world_rd64(uint64_t at) {
     if (at == MOD_MAIN_BASE + 0x1b64a90) return (uintptr_t)&theater_registered;
@@ -728,10 +737,72 @@ static void Check_Watcher_Catch_Up(void) {
         Tick(0, 0);
         assert(story.purpose[1] == 100);
         assert(watch ? story.catch_at && quest_why && strstr(quest_why, "busy") : !story.catch_at);
+        if (!watch) {   // a member who plays follows the leader's steps once STEPS_GRACE_NS has passed
+            assert(story.steps_at);
+            clock_ns += STEPS_GRACE_NS;
+            quest_why = NULL;
+            Tick(0, 0);
+            assert(story.catch_at && quest_why && strstr(quest_why, "busy"));
+            peer->purpose[0] = peer->purpose[1] = 100;   // level again: the grace starts over
+            clock_ns += 2 * CATCH_UP_NS;
+            Tick(0, 0);
+            assert(!story.steps_at);
+        }
     }
     spectating = 0;
     quest_manager = NULL;
     *peer = before;
+    memset(&story, 0, sizeof story);
+    Tick(0, 0);
+}
+
+// The party's finished quests (mp_sync.c quests_read, quests_follow): this game tells the party the quests it has
+// finished (state 2 at the quest's FlagPrt among the 2-bit game flags), and a member's game finishes a quest the
+// leader's game has finished and it still has active, never a main-story one (the catch-up's). Quest 7 (main story,
+// FlagPrt 4) and quest 8 (category 1, FlagPrt 5) are active; quest 8 is at purpose 101, which starts sq000106f. The
+// manager is busy, so an attempt stops there and says so.
+static void Check_Quest_Sync(void) {
+    uint32_t *entry = Quest_Setup();
+    static uint8_t list[0x40 + 2 * 0x20];
+    static uint64_t list_object[4], node2[8];
+    uint64_t *slots = (uint64_t *)(game_data + 0x23a000 + 0x1480), *node = (uint64_t *)entry - 3;
+    uint64_t list_before = slots[TAB_QST_LIST];
+    memcpy(list + 0xc, (uint32_t[]){2, 7}, 8);                                // rows 7 and 8
+    memcpy(list + 0x20, (uint32_t[]){0x40, 0x20}, 8);                         // row data, row size
+    list[0x40 + 6] = 0, list[0x60 + 6] = 1;                                   // QuestCategory
+    memcpy(list + 0x40 + QST_LIST_FLAG, (uint16_t[]){4}, 2);
+    memcpy(list + 0x60 + QST_LIST_FLAG, (uint16_t[]){5}, 2);
+    list_object[3] = (uintptr_t)list;
+    slots[TAB_QST_LIST] = (uintptr_t)list_object;
+    uint32_t *entry2 = (uint32_t *)&node2[3];
+    node2[2] = entry2[0] = 8, entry2[2] = 101;
+    node[0] = (uintptr_t)node2;
+    entry[2] = 100;
+    uint32_t *states = (uint32_t *)(game_data + FLAGS_2BIT);
+    static const struct { uint32_t states; uint8_t leader_done; int given, tried; } cases[] = {
+        {1u << 8 | 1u << 10, 0, 0, 0},          // the leader's quests not heard yet
+        {1u << 8 | 1u << 10, 1u << 7, 1, 1},    // the leader finished quest 8, active here: it is finished here
+        {1u << 8 | 1u << 10, 1u << 6, 1, 0},    // the leader finished quest 7 only: the story's, not this
+        {1u << 8 | 2u << 10, 1u << 7, 1, 0},    // finished here as well
+    };
+    for (unsigned k = 0; k < sizeof cases / sizeof *cases; k++) {
+        memset(&story, 0, sizeof story);
+        states[0] = cases[k].states;
+        quests_of_leader = (MpQuests){.n = 8, .done = {cases[k].leader_done}};
+        quests_of_leader_given = cases[k].given;
+        int told = quests_told_n;
+        quest_why = NULL;
+        clock_ns += 2 * QUESTS_NS;
+        Tick(0, 0);
+        assert(quests_told_n == told + 1 && quests_told.n == 8);
+        assert(mp_quest_done(&quests_told, 8) == (cases[k].states >> 10 == 2) && !mp_quest_done(&quests_told, 7));
+        assert(cases[k].tried ? quest_why && strstr(quest_why, "busy") : !quest_why);
+    }
+    quests_of_leader_given = 0;
+    states[0] = 0;
+    node[0] = 0;
+    slots[TAB_QST_LIST] = list_before;
+    quest_manager = NULL;
     memset(&story, 0, sizeof story);
     Tick(0, 0);
 }
@@ -1017,6 +1088,7 @@ int main(void) {
     Check_Catch_Up_Bound();
     Check_Catch_Up_After_Menu();
     Check_Watcher_Catch_Up();
+    Check_Quest_Sync();
     Check_Gimmick_Events();
     Check_Access_Gate();
     Check_Story_Hero();
