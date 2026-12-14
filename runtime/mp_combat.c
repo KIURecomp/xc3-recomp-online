@@ -173,6 +173,9 @@ typedef struct {
     uint64_t pending_at, shown_at, barrier_at, replay_at, finisher_at, roster_at;
     uint64_t picked_at;   // the round's start or its last choice on this game: chain_round_picker's limit for a remote picker
     uint64_t left_at;     // when the remote picker's game was first seen past CHAIN_END this round (chain_round_picker)
+    uint64_t behind_at;   // since when this joined game is behind the starter's and stands still (round, choice, phase)
+    uint32_t behind_key;  // this game's round << 16 | choices << 8 | phase then
+    uint8_t behind_said;  // the state was logged after 10 s of it
     uint8_t finisher_ready;
     uint8_t roster_set;
     char starter[MP_NAME], picker[MP_NAME];
@@ -3460,8 +3463,40 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             ch.aborted = 1;
             ch.ended = 1;
             ch.checked = ch.picks;
-            if (choosing) state[CHAIN_BITS + 2] |= 0x10; // XC3 must finish the intro or current Art before aborting.
         }
+        // A joined game that stands still (the same round, choice and phase) for CHAIN_STALL_NS while the starter's has
+        // gone past it does not catch up: the starter's pose carries only its latest choices and scores, so the one
+        // this game waits for never comes. In run cont67 Bea's game stayed at round 1's first choice (phase 105, all
+        // seven fighters free) for 11 minutes while the starter's went to round 3, and each of the starter's choices
+        // waited CHAIN_STALL_NS for her game. It leaves the Chain Attack as for a starter who is gone; aborted, it no
+        // longer waits for a shared choice or score.
+        uint32_t behind_key = (uint32_t)ch.round << 16 | (uint32_t)ch.picks << 8 | *phase;
+        if (starter && ch.joined == CHAIN_ACTIVE && (starter->round > ch.round || (starter->round == ch.round && starter->picks > ch.picks))) {
+            if (!ch.behind_at || ch.behind_key != behind_key) ch.behind_at = now ? now : 1, ch.behind_key = behind_key, ch.behind_said = 0;
+            if (mp_elapsed_ns(now, ch.behind_at) >= 10 * SEC_NS && !ch.behind_said) {
+                // What this game waits for: the starter's record of this choice, which chain_pick_for takes only when
+                // its menu is this game's phase.
+                const MpPick *pk = &starter->pick[ch.picks % MP_PICKS];
+                ch.behind_said = 1;
+                rt_log("mp: chain attack: this game has stood at round %u choice %u (phase %u, picker %s, choosing %d) for 10 s; "
+                       "%s's game is at round %u choice %u (phase %u); its record of choice %u: menu %u cursor %u buttons %#x art %u",
+                       ch.round, ch.picks, *phase, ch.picker, choosing, ch.starter, starter->round, starter->picks,
+                       starter->chain_phase, ch.picks, pk->menu, pk->cursor[0], pk->buttons, pk->art);
+            }
+            if (mp_elapsed_ns(now, ch.behind_at) >= CHAIN_STALL_NS) {
+                if (!ch.aborted)
+                    rt_log("mp: chain attack: %s's game is at round %u choice %u and this one has stood at round %u choice %u "
+                           "(phase %u) for %u s: this game leaves the Chain Attack", ch.starter, starter->round, starter->picks,
+                           ch.round, ch.picks, *phase, (unsigned)(CHAIN_STALL_NS / SEC_NS));
+                ch.aborted = 1;
+                ch.ended = 1;
+                ch.checked = ch.picks;
+            }
+        } else {
+            ch.behind_at = 0;
+        }
+        // Every menu an aborted Chain Attack reaches closes. XC3 must finish the intro or current Art before aborting.
+        if (ch.aborted && choosing) state[CHAIN_BITS + 2] |= 0x10;
         // The active picker owns native TP and fighter reactivation rolls for this order.
         uint8_t used_mask = (1u << MP_CHARS) - 1, alive_mask = 0;
         int settled = (*phase == CHAIN_NEXT || *phase == CHAIN_FINISH) && same_pick && committed;
@@ -3656,7 +3691,8 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         ch.roster_at = 0;
         ch.held_face = ch.auto_face = 0;
         ch.last = MP_CHARS;
-        ch.shown_at = ch.barrier_at = ch.replay_at = ch.picked_at = ch.left_at = 0;
+        ch.shown_at = ch.barrier_at = ch.replay_at = ch.picked_at = ch.left_at = ch.behind_at = 0;
+        ch.behind_said = 0;
         chain_hud_set(0, 0, 0, "");
     }
 
@@ -4140,8 +4176,12 @@ void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *al
                             }
                         }
                     if (sp_unready) continue;
-                } else if (is_ally && f->type > 0 && f->type < 0x10000 && !dead_recent(f, now_ns) &&
+                } else if (is_ally && f->runs && f->type > 0 && f->type < 0x10000 && !dead_recent(f, now_ns) &&
                            mp_dist2(me->pos, f->pos) <= FOE_RANGE * FOE_RANGE) {
+                    // Only the game that runs an enemy says it still lives. A game that follows another for it can
+                    // list it after its runner has defeated it: in run cont67 Ann defeated enemy 988 while Bea's game
+                    // was held in a Chain Attack for 11 minutes, her list kept the enemy at full HP, and the other
+                    // games spawned it again eleven times (dead_recent takes a full-HP enemy for a rematch).
                     SpawnedFoe *spawn = NULL;
                     for (int s = 0; s < combat.spawned_n; s++) {
                         SpawnedFoe *candidate = &combat.spawned[s];
@@ -4867,6 +4907,9 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
     if (me->foes_n) memcpy(combat.last, now, (size_t)me->foes_n * sizeof *now);
     combat.last_n = me->foes_n;
     if (combat.pending_n && !chain_now) retry_defeats(c, g, v, me, now_ns);
+    // A defeat waits out this game's Chain Attack; its time limit counts from the Chain Attack's end, or a defeat that
+    // came early in a long Chain Attack would lapse unapplied (retry_defeats).
+    for (int i = 0; chain_now && i < combat.pending_n; i++) combat.pending[i].received = now_ns;
     sCombatWorld = g;
     combat.map = me->map;
 }

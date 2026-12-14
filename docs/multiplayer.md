@@ -132,6 +132,10 @@ own money.
   late were run by Dee's game, which only watched, and never reached Bea's and Cal's battles. The log says
   `mp: enemy 612/0 of Ann's battle (their game runs it), 12 m from this player: it joins this game's battle` and
   `mp: enemy 612/0: Dee's game ran it, and Dee only watches; this game's member plays, so this game runs it ...`.
+- A game makes its own copy of a member's enemy that it lacks only from the list of the game that runs the enemy. A
+  game that follows another for an enemy can still list it after the defeat: in run cont67 Bea's game was held in a
+  Chain Attack when Ann defeated enemy 988, and the other games made eleven copies of it from Bea's list. A defeat
+  that comes during this game's Chain Attack is applied after it, however long the Chain Attack lasts.
 - An enemy has one HP for the party: the encounter owner's. The other members' games report the damage their
   characters dealt, the owner takes it off, and no other game defeats the enemy before the owner does. Each game
   still gives its own copy of an enemy its level and maximum HP.
@@ -160,6 +164,10 @@ own money.
   the previous order. The HUD displays the picker and their 50-second limit. When the picker's game has been out
   of the Chain Attack for 5 seconds, or makes no choice for 140 seconds, the initiator's game picks the rest of
   that round: `mp: chain attack: Dee has left the Chain Attack in round 3: this game picks the rest of the round`.
+  Each choice waits up to 60 seconds for every member's game to play the previous one. A member's game that has
+  stood at one choice for 60 seconds while the initiator's went past it leaves the Chain Attack, since the choice it
+  waits for is no longer in the initiator's pose (run cont67: Bea's game stayed at round 1's first choice for 11
+  minutes while the others were in round 3). After 10 seconds of that, the game logs what it waits for.
   Click an order card to select it.
   In MMO controls, select a fighter and use its displayed Art 1–3 binding. The picker supplies TP, score,
   damage ratio and reactivation. The result includes each participant's damage and overkill.
