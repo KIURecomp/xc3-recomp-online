@@ -164,6 +164,11 @@ own money.
   player to stand in the field counts them as inside while those heals arrive.
 - The encounter owner rolls enemy drops. Collecting an orb removes it for everyone and gives every party member
   the collector's item and quantity, including bonuses. World items, gold and Ether Cylinders are also shared.
+  Info that a game grants itself (a conversation heard, a person who tells it) stays with that game. Some of
+  these grants count toward a game flag that a step waits for, and only while that Info is new to the game. Chapter
+  3's "Gather up info in Colony 30." waits for four. When every Info was shared, whichever party game finished a
+  conversation first gave it to the others, and those games' own hearing counted nothing. In run cont94 the leader's
+  count stood at 1 after seven conversations.
 - The player who starts an Interlink controls both forms until release. Their partner's player switches to another
   available character or spectates. Both forms share the owner's heat gauge, warning and overheat. The other games
   show the Interlink without moving their own player's control: the native steps that hand control to the fused body,

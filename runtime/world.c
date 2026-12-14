@@ -361,22 +361,28 @@ static void hero_lock_hook(Cpu *c) {
     if (mp_game_hero_locked()) c->x[0] = 1;
 }
 
-// The game's own item grant at a hooked call, told to the party. shared: the item may come from a party orb
-// (object, or the orb being created when 0), whose pickup the relay decides instead.
-static void item_hook(Cpu *c, int shared, uint64_t object) {
+// The game's own item grant at a hooked call, told to the party when `tell`. shared: the item may come from a party
+// orb (object, or the orb being created when 0), whose pickup the relay decides instead.
+static void item_hook(Cpu *c, int shared, uint64_t object, int tell) {
     uint16_t id = (uint16_t)c->x[1], cnt = (uint16_t)c->x[2];
     if (shared && mp_loot_pick(object, cnt)) {
         c->x[0] = 1;
         return;
     }
     uint64_t res = rt_call(c, MOD_MAIN_BASE + FN_ADD_ITEM, 5, c->x[0], c->x[1], c->x[2], c->x[3], c->x[4]);
-    if (res && cnt) mp_game_item_picked(0, id, cnt);
+    if (tell && res && cnt) mp_game_item_picked(0, id, cnt);
     c->x[0] = res;
 }
 
-static void drop_item_hook(Cpu *c) { item_hook(c, 1, c->x[19]); }
-static void drop_info_hook(Cpu *c) { item_hook(c, 1, 0); }
-static void ether_base_hook(Cpu *c) { item_hook(c, 0, 0); }
+static void drop_item_hook(Cpu *c) { item_hook(c, 1, c->x[19], 1); }
+// An Info item the game grants directly (the item grant at main+0xbd7e5c, its Info branch: a conversation heard, a
+// person who tells it) stays this game's own. The game counts some of them in a game flag as it grants them (the 4-bit
+// flag 32 that Chapter 3's "Gather up info in Colony 30." waits for at 4), and only when the Info is new to it: in
+// run cont94 each of the party's four games owned every Info any of them had heard, and the leader's count stood at 1
+// after seven conversations, while the solo player's game, hearing the same ones alone, reached 4. An Info orb of the
+// party's loot still goes through the relay.
+static void drop_info_hook(Cpu *c) { item_hook(c, 1, 0, 0); }
+static void ether_base_hook(Cpu *c) { item_hook(c, 0, 0, 1); }
 
 static void drop_gold_hook(Cpu *c) {
     uint32_t amount = (uint32_t)c->x[1];
