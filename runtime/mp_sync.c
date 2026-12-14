@@ -2405,13 +2405,16 @@ static void builds_edits_dropped(const char *who, const char *holder, const uint
 #define FN_ADD_EXP 0x312b04ull
 
 // A player with no playable character (the guest, whose Hero the base game lets nobody control) watches, and its
-// game fights no battle of the party's (mp_combat.c mp_foes_show), so the characters it holds gain nothing there: in
+// game joins no battle of the party's (mp_combat.c mp_foes_show), so the characters it holds gain little there: in
 // run cont96 the party's Valdi stayed at level 22 while the others reached 24 (in the solo game alongside them he kept
-// within 700 experience of Noah). Every party character gains the same experience from a fight, so such a game gives
-// each character it holds the experience the leader's first character gained, read from the leader's build here
-// (it comes after each battle). The new level then reaches every game with this player's build.
+// within 700 experience of Noah). Such a game gives each character it holds the experience the leader's first
+// character gained, read from the leader's build here (it comes after each battle), less what the character gained
+// meanwhile from this game's own rewards: an enemy that comes for the watched body fights this game too, and its
+// defeat rewards the characters here (in run cont98 Valdi got 177 from a fight that gave Noah 145, as the game gives
+// a character below the enemy's level more). The new level then reaches every game with this player's build.
 static void watcher_exp_follow(Cpu *c, uint64_t g, const MpView *v, int i, uint64_t data, const int *local_chr) {
     static struct { int chr; char holder[MP_NAME]; uint32_t exp; } ref;
+    static struct { int chr; uint32_t exp, own; } held[MP_BUILDS];   // own: this game's rewards not yet set against the leader's
     static uint8_t request[0x90] __attribute__((aligned(8)));
     int s = -1;
     for (int k = 0; i > 0 && k < MP_BUILDS && s < 0; k++)
@@ -2419,7 +2422,22 @@ static void watcher_exp_follow(Cpu *c, uint64_t g, const MpView *v, int i, uint6
     const uint8_t *rec = s >= 0 && mp_game_spectating() ? build_rec_ptr(data, local_chr[s]) : NULL;
     if (!rec) {
         ref.chr = 0;
+        memset(held, 0, sizeof held);
         return;
+    }
+    // What this game's own rewards gave the characters this player holds since the last look.
+    for (int k = 0; k < MP_BUILDS; k++) {
+        const uint8_t *own_rec = v->party.owner[k] == i ? build_rec_ptr(data, local_chr[k]) : NULL;
+        uint32_t now_exp = 0;
+        if (own_rec) memcpy(&now_exp, own_rec + REC_EXP, 4);
+        if (!own_rec || held[k].chr != local_chr[k] || now_exp < held[k].exp) {
+            held[k].chr = own_rec ? local_chr[k] : 0;
+            held[k].exp = now_exp;
+            held[k].own = 0;
+            continue;
+        }
+        held[k].own += now_exp - held[k].exp;
+        held[k].exp = now_exp;
     }
     uint32_t exp;
     memcpy(&exp, rec + REC_EXP, 4);
@@ -2435,20 +2453,25 @@ static void watcher_exp_follow(Cpu *c, uint64_t g, const MpView *v, int i, uint6
     uint64_t qm = mp_game_system(g, SYS_QUEST), document = qm ? world_rd64(qm + 8) : 0;
     if (!document) return;
     for (int k = 0; k < MP_BUILDS; k++) {
-        uint8_t *own_rec = v->party.owner[k] == i ? build_rec_ptr(data, local_chr[k]) : NULL;
+        uint8_t *own_rec = held[k].chr ? build_rec_ptr(data, held[k].chr) : NULL;
         if (!own_rec) continue;
-        uint32_t level = 0, before = 0, after = 0;
-        memcpy(&before, own_rec + REC_EXP, 4);
-        memset(request, 0, sizeof request);
-        uint32_t chr = (uint32_t)local_chr[k];
-        memcpy(request, &chr, 4);
-        memcpy(request + 4, &gained, 4);
-        rt_call(c, MOD_MAIN_BASE + FN_ADD_EXP, 2, document, (uint64_t)(uintptr_t)request);
-        memcpy(&after, own_rec + REC_EXP, 4);
+        uint32_t own = held[k].own < gained ? held[k].own : gained, add = gained - own;
+        held[k].own -= own;
+        uint32_t level = 0, before = held[k].exp, after = before;
+        if (add) {
+            memset(request, 0, sizeof request);
+            uint32_t chr = (uint32_t)held[k].chr;
+            memcpy(request, &chr, 4);
+            memcpy(request + 4, &add, 4);
+            rt_call(c, MOD_MAIN_BASE + FN_ADD_EXP, 2, document, (uint64_t)(uintptr_t)request);
+            memcpy(&after, own_rec + REC_EXP, 4);
+            held[k].exp = after;
+        }
         memcpy(&level, own_rec + REC_LEVEL, 4);
-        rt_log("mp: this player only watches and its game fights no battle: %s gained %u experience on %s's game, so %s "
-               "(chr %d), whom this player holds, gains it too: %u to %u, level %u", mp_char_name(v->party.mode, s), gained,
-               v->party.m[0].name, mp_char_name(v->party.mode, k), local_chr[k], before, after, level);
+        rt_log("mp: this player only watches: %s gained %u experience on %s's game, so %s (chr %d), whom this player "
+               "holds, gains it too: %u from this game's own rewards, %u added (%u to %u), level %u",
+               mp_char_name(v->party.mode, s), gained, v->party.m[0].name, mp_char_name(v->party.mode, k), held[k].chr, own,
+               add, before, after, level);
     }
 }
 

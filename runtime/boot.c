@@ -214,11 +214,15 @@ static void save_shot(const tex_t *t, const char *path) {
 // present), box-filtered to 480x270; XC3_SHOTS=w<lo>-<hi>:<step> takes them by world-clock seconds instead, the first
 // present at or after each step (full size with XC3_SHOTS_FULL=1), for finding short glitches. Pipeline builds stay asynchronous, so the
 // pictures show what a player sees.
+// A file named shot.req in that folder asks for one picture of the next present, whatever XC3_SHOTS says, and is
+// deleted: a test tool looking at a game that stands still with no picture of its screen (it is checked every 30th
+// present).
 static void series_shot(const tex_t *t, uint64_t n) {
     static int parsed;
     static unsigned long long lo, hi, step, next;
     static const char *dir;
     static int full, world;
+    static char req[PLAT_PATH_MAX];
     if (!parsed) {
         full = cfg_get("XC3_SHOTS_FULL") != NULL;
         const char *e = cfg_get("XC3_SHOTS");
@@ -229,9 +233,13 @@ static void series_shot(const tex_t *t, uint64_t n) {
         else if (!e || sscanf(e, "%llu-%llu:%llu", &lo, &hi, &step) != 3 || !step) hi = 0;
         dir = cfg_get("XC3_SHOTS_DIR") ? cfg_get("XC3_SHOTS_DIR") : ".";
         if (hi) plat_file_mkdir_p(dir);
+        snprintf(req, sizeof req, "%s/shot.req", dir);
         parsed = 1;
     }
-    if (world) {   // the first present at or after each step of the world clock
+    int asked = n % 30 == 0 && plat_file_exists(req);
+    if (asked) {
+        plat_file_delete(req);
+    } else if (world) {   // the first present at or after each step of the world clock
         int64_t w = frame_step_world_us();
         if (w < 0 || (unsigned long long)w < next || next > hi) return;
         while (next <= (unsigned long long)w) next += step;
