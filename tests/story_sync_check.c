@@ -47,7 +47,8 @@ void mp_client_quests(const MpQuests *mine) { quests_told = *mine, quests_told_n
 // mp_game_jump_near: the Skip Travels asked for, and the last one's map.
 static int jumps;
 static uint32_t jumped_map;
-int mp_game_jump_near(Cpu *c, uint64_t g, uint32_t map, const float pos[3]) { return jumps++, jumped_map = map, 1; }
+static float jumped_x;
+int mp_game_jump_near(Cpu *c, uint64_t g, uint32_t map, const float pos[3]) { return jumps++, jumped_map = map, jumped_x = pos[0], 1; }
 int mp_client_quests_of(const char *name, MpQuests *out) {
     if (!quests_of_leader_given || strcmp(name, "Starter")) return 0;
     *out = quests_of_leader;
@@ -834,8 +835,10 @@ static void Check_Quest_Sync(void) {
     // A followed quest's scene took this game to map 1 from map 4 (as the scenes of quests 120 and 121 took the
     // members' games from map 19 to 18 in run cont71). While a quest is left to follow it stays; once none is,
     // and BACK_IDLE_NS has passed, it goes back by Skip Travel. Back on that map near the place, it stays.
-    for (int far = 1; far >= 0; far--) {
+    MpPose *leader_pose = &view.peers[0].pose, leader_before = *leader_pose;
+    for (int far = 2; far >= 0; far--) {   // 2: the leader stands on map 4, 900 m on: the jump goes to the leader
         memset(&story, 0, sizeof story);
+        leader_pose->map = far == 2 ? 4 : 1, leader_pose->pos[0] = 900.0f, leader_pose->event_id = 0;
         story.back_at = 1, story.back_map = far ? 4 : 1;
         story.back_pos[0] = far ? 0.0f : 10.0f;
         states[0] = 1u << 8 | 1u << 10;
@@ -861,10 +864,11 @@ static void Check_Quest_Sync(void) {
         }
         clock_ns += BACK_IDLE_NS;
         Tick(0, 0);
-        assert(far ? jumps == 1 && jumped_map == 4 : !jumps);
+        assert(far ? jumps == 1 && jumped_map == 4 && jumped_x == (far == 2 ? 900.0f : 0.0f) : !jumps);
         assert(!story.back_at && !story.back_idle);
         jumps = 0;
     }
+    *leader_pose = leader_before;
     quests_of_leader_given = 0;
     states[0] = 0;
     node[0] = 0;

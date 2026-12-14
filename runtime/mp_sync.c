@@ -1393,14 +1393,24 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         else if (story.back_at && in_lesson) story.back_idle = 0;
         else if (left == 0 && story.back_at && !story.back_idle) story.back_idle = now_ns ? now_ns : 1;
         if (story.back_at && story.back_idle && mp_elapsed_ns(now_ns, story.back_idle) >= BACK_IDLE_NS) {
+            // Back to the party: the landmark nearest the leader while the leader is on that map, else the one
+            // nearest the place this game left (cont74: the landmarks nearest the places left were 100 to 280 m from
+            // Ann, and the members fought their way back through level 20 enemies for ten minutes).
+            const MpPose *lp = NULL;
+            for (int i = 0; i < v->peers_n; i++)
+                if (mp_name_eq(v->peers[i].name, v->party.m[0].name)) lp = &v->peers[i].pose;
+            // Whether the scenes moved the game is told by the place it left; where it goes, by the leader.
+            int to_leader = lp && lp->map == story.back_map && !lp->event_id;
+            const float *to = to_leader ? lp->pos : story.back_pos;
             float d = sqrtf(mp_dist2(me->pos, story.back_pos));
             if (me->map != story.back_map || d > BACK_FAR_M) {
-                int went = mp_game_jump_near(c, g, story.back_map, story.back_pos);
-                char where[64];
+                int went = mp_game_jump_near(c, g, story.back_map, to);
+                char where[80];
                 if (me->map != story.back_map) snprintf(where, sizeof where, "on map %u, and it was on map %u", me->map, story.back_map);
                 else snprintf(where, sizeof where, "%.0f m from where it was", d);
-                rt_log("mp: the quests %s finished are finished here too; their scenes left this game %s: %s", v->party.m[0].name,
-                       where, went ? "back by Skip Travel to the landmark nearest that place" : "no landmark to go back to");
+                rt_log("mp: the quests %s finished are finished here too; their scenes left this game %s: %s%s", v->party.m[0].name,
+                       where, went ? "back by Skip Travel to the landmark nearest " : "no landmark to go back to",
+                       went ? (to_leader ? "the leader" : "that place") : "");
             }
             story.back_at = story.back_idle = 0;
         }
