@@ -2395,6 +2395,63 @@ static void builds_edits_dropped(const char *who, const char *holder, const uint
            who, holder, what, holder);
 }
 
+// PcRecord fields of a character's progress: level (u32) and experience (u32), and the game's own routine that adds
+// experience (and the class points of the same reward) to one character and takes it up through its levels:
+// main+0x312b04(document, request), the request {u32 chr_id, u32 exp, u32 class points, ..., +0x80 u64 0, +0x88 u8 0},
+// as main+0x874594 gives the party a reward. Battle rewards go into each game's own records only (world.c
+// reward_begin_hook): another member's game never adds to the build of a character this player holds.
+#define REC_LEVEL 0x3018
+#define REC_EXP   0x301c
+#define FN_ADD_EXP 0x312b04ull
+
+// A player with no playable character (the guest, whose Hero the base game lets nobody control) watches, and its
+// game fights no battle of the party's (mp_combat.c mp_foes_show), so the characters it holds gain nothing there: in
+// run cont96 the party's Valdi stayed at level 22 while the others reached 24 (in the solo game alongside them he kept
+// within 700 experience of Noah). Every party character gains the same experience from a fight, so such a game gives
+// each character it holds the experience the leader's first character gained, read from the leader's build here
+// (it comes after each battle). The new level then reaches every game with this player's build.
+static void watcher_exp_follow(Cpu *c, uint64_t g, const MpView *v, int i, uint64_t data, const int *local_chr) {
+    static struct { int chr; char holder[MP_NAME]; uint32_t exp; } ref;
+    static uint8_t request[0x90] __attribute__((aligned(8)));
+    int s = -1;
+    for (int k = 0; i > 0 && k < MP_BUILDS && s < 0; k++)
+        if (v->party.owner[k] == 0 && (swapped & (1 << k)) && local_chr[k] > 0) s = k;
+    const uint8_t *rec = s >= 0 && mp_game_spectating() ? build_rec_ptr(data, local_chr[s]) : NULL;
+    if (!rec) {
+        ref.chr = 0;
+        return;
+    }
+    uint32_t exp;
+    memcpy(&exp, rec + REC_EXP, 4);
+    if (ref.chr != local_chr[s] || !mp_name_eq(ref.holder, v->party.m[0].name) || exp < ref.exp) {
+        ref.chr = local_chr[s];
+        snprintf(ref.holder, sizeof ref.holder, "%s", v->party.m[0].name);
+        ref.exp = exp;
+        return;
+    }
+    if (exp == ref.exp) return;
+    uint32_t gained = exp - ref.exp;
+    ref.exp = exp;
+    uint64_t qm = mp_game_system(g, SYS_QUEST), document = qm ? world_rd64(qm + 8) : 0;
+    if (!document) return;
+    for (int k = 0; k < MP_BUILDS; k++) {
+        uint8_t *own_rec = v->party.owner[k] == i ? build_rec_ptr(data, local_chr[k]) : NULL;
+        if (!own_rec) continue;
+        uint32_t level = 0, before = 0, after = 0;
+        memcpy(&before, own_rec + REC_EXP, 4);
+        memset(request, 0, sizeof request);
+        uint32_t chr = (uint32_t)local_chr[k];
+        memcpy(request, &chr, 4);
+        memcpy(request + 4, &gained, 4);
+        rt_call(c, MOD_MAIN_BASE + FN_ADD_EXP, 2, document, (uint64_t)(uintptr_t)request);
+        memcpy(&after, own_rec + REC_EXP, 4);
+        memcpy(&level, own_rec + REC_LEVEL, 4);
+        rt_log("mp: this player only watches and its game fights no battle: %s gained %u experience on %s's game, so %s "
+               "(chr %d), whom this player holds, gains it too: %u to %u, level %u", mp_char_name(v->party.mode, s), gained,
+               v->party.m[0].name, mp_char_name(v->party.mode, k), local_chr[k], before, after, level);
+    }
+}
+
 void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
     int i = v->party.mode == (mp_mode_fr ? MP_MODE_FR : MP_MODE_BASE) ? mp_me_in(&v->party) : -1;
     int hero_lock = v->party.n > 0 && v->party.mode == MP_MODE_BASE && i >= 0 && v->party.owner[6] >= 0 &&
@@ -2573,6 +2630,7 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
         else if (rebuilt) rt_log("mp: %s (chr %d) has other Arts in its build now: palette rebuilt in this battle (%d arts)", who, local_chr[s], palette_arts(live));
     }
     palettes_check(c, g, v, i, me, now, arts, arts_n, local_chr);
+    if (!in_battle) watcher_exp_follow(c, g, v, i, data, local_chr);
     if (send_due && !in_battle) {
         builds.last_out_ns = now;
         builds.again = 0;
