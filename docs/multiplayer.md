@@ -195,11 +195,15 @@ own money.
   own: use the local Talk prompt. A member's talk or shop visit moves nobody, and your own takes only your input.
   In a joined scene the starter's dialogue choices and skip input are shared. When the starter skips and is out of the scene while
   a member's game still plays it (that game started it later), the member's game presses the skip button itself,
-  as repeated presses: the game does not take a button held since the scene's first frames for a press. If the
+  as repeated presses of a quarter-second release and a hold of almost five seconds: the game does not take a button
+  held since the scene's first frames for a press, and a field event's skip wants a longer hold than a movie's (in
+  run cont64 holds of 1.75 s left `fev03105010` playing for 20 s, where an unbroken hold ended it in 6 s). If the
   scene still plays after 20 seconds of that, its controls return to the member, who skips or answers it
   themselves. A member who is spectating joins too, but nobody joins a scene that a spectator's game plays: the
   spectator's game leads with the watched character, so their A reaches whatever that character stands at, and
-  their game plays such an event alone. A game that still plays a joined scene 20 seconds after its starter's game
+  their game plays such an event alone. A spectator's view stays with the watched character: when its holder has
+  been out of show range on the same map for 3 s in the field, the view goes to them, by Skip Travel to the landmark
+  nearest them when they are more than 300 m away. A game that still plays a joined scene 20 seconds after its starter's game
   ended it without a skip logs every guest fiber's call chain, to show what the scene waits for. A skip also ends the scenes the game chains after the skipped
   one, each in a tenth of a second (after Moebius K a skip of 10076 ends 10077 to 10080 as well): the party's
   skip is the starter's, so every member's game ends the same chain. Each game logs every scene's end with its
@@ -223,7 +227,14 @@ own money.
   own games but could not equip the gem, as Noah is his holder's to equip, and the catch-up looked past quest 122
   to Chapter 2's next scene. Now it finishes "Equip the crafted gem." on their games once the leader has gone on,
   and they play sq000305f and the scene of point 1089 (fev02100020) that follows it.
-  A step whose task is not one to force, such as fetching an item, stays the player's to do. Each save then keeps
+  A step whose task is not one to force, such as fetching an item, stays the player's to do. A spectator's game has
+  no steps of its own to do: it follows the party leader's quest steps, also at the same story point (every pose
+  carries its game's main-story purpose, and the one that purpose waits for), and every task type is finished for it,
+  a crate to open or a person to talk to included. In run cont64 the spectator's game stayed at quest 133's supply
+  crate, whose scene no quest step starts, while the party went on five story points. Kept level so, a spectator's
+  game plays the scenes of area triggers and event gimmicks where the watched character passes them. One that fell
+  behind by such scenes does not get them back: in run cont66 the catch-up took the game of cont64's spectator from
+  quest 133's crate to the leader's purpose, while its story point stayed six scenes behind. Each save then keeps
   its own state: a member's has quest 122 done with its rewards, and the meal and the gem only if that player made
   them. After a scene it followed, a game logs any difference
   from the starter's story point or flag changes. Event Theater replays stay local. If the story moves the

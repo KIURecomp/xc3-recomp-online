@@ -1699,6 +1699,46 @@ static int follow(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
     return 1;
 }
 
+// A watcher's view is the watched character, which its holder's pose places only while the two are in range
+// (mp_mates_motion_apply). Farther away on the same map nothing places it, and a watcher, who moves nobody, would stay
+// behind for good: in run cont64 Dee's game, brought to the supply crate for a scene of Ann's that it never started,
+// stood there 600 m behind the party. Once the holder has been out of range for WATCH_FAR_MS in the field, the watched
+// character goes to its holder: by Skip Travel to the landmark nearest them when they are more than twice the show range
+// away (the place is written directly, so the ground there must be loaded: the game loads it around the leader), then
+// by placing it where the holder is.
+enum { WATCH_FAR_MS = 3000 };
+static void watch_follow(Cpu *c, uint64_t g, const MpView *v, const MpPose *me, int spectating) {
+    static uint64_t far_since, placed_at;
+    uint64_t now = plat_now_ns();
+    int slot = mp_slot_of(me->chr), holder = spectating && slot >= 0 && slot < MP_CHARS ? v->party.owner[slot] : -1;
+    const MpPose *p = NULL;
+    for (int i = 0; holder >= 0 && holder < v->party.n && i < v->peers_n; i++)
+        if (mp_name_eq(v->peers[i].name, v->party.m[holder].name)) p = &v->peers[i].pose;
+    int settled = !fl.jumped || mp_elapsed_ns(now, fl.jumped) > 10 * SEC_NS;   // a jump loads for some seconds
+    int far = settled && p && p->map == me->map && !mp_in_range(me->pos, p->pos) && !world_event() && !mp_in_chain() &&
+              !(me->flags & MP_POSE_BATTLE) && !(p->flags & (MP_POSE_BATTLE | MP_POSE_PAUSED)) && !p->event[0];
+    if (!far) {
+        far_since = 0;
+        return;
+    }
+    if (!far_since) far_since = now;
+    uint64_t wait = WATCH_FAR_MS * 1000000ull;
+    uint32_t body = mp_body_of(g, slot);
+    if (!body || mp_elapsed_ns(now, far_since) < wait || (placed_at && mp_elapsed_ns(now, placed_at) < wait)) return;
+    float d = sqrtf(mp_dist2(me->pos, p->pos));
+    uint32_t formation = d > 2 * TAG_RANGE && (!fl.jumped || mp_elapsed_ns(now, fl.jumped) > FOLLOW_WAIT) ? jump_near(g, me->map, p->pos) : 0;
+    rt_log("mp: this player watches %s, whose member %s is %.0f m away on this map: the view goes there%s",
+           mp_char_name(v->party.mode, slot), v->party.m[holder].name, d, formation ? " by Skip Travel to the nearest landmark" : "");
+    if (formation) {
+        world_jump(c, g, me->map, formation);
+        fl.jumped = now;
+    } else {
+        mp_entity_place(c, g, body, p->pos, p->yaw, 1, 1);
+    }
+    placed_at = now;
+    far_since = 0;
+}
+
 static int switch_character(Cpu *c, uint64_t g, uint32_t current, uint32_t next, int battle) {
     // Native leader switching dereferences both MotionComponents (main+d5c9b4).
     if (!current || !next || !mp_component(c, mp_entity(c, g, current), MOTION_TYPE) || !mp_component(c, mp_entity(c, g, next), MOTION_TYPE)) return 0;
@@ -2116,6 +2156,7 @@ static void peers_update(Cpu *c, uint64_t self, MpPose *me) {
     mp_mates_read(c, self, &v->party, me);
     if (world_event()) mp_mates_release(c, self);
     else mp_mates_show(c, self, v, me, spectating);
+    watch_follow(c, self, v, me, spectating || ps.watching);
     // A watcher's pose is the watched character's: its weapon is as its player has it, not as this game's copy.
     if (ps.watching && mp_mate_drawn(mp_slot_of(me->chr)) >= 0)
         me->flags = (uint8_t)((me->flags & ~MP_POSE_DRAWN) | (mp_mate_drawn(mp_slot_of(me->chr)) ? MP_POSE_DRAWN : 0));

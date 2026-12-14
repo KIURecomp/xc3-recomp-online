@@ -343,6 +343,7 @@ typedef struct {
     uint8_t presses;                      // total button press count (wraps at 256)
     uint32_t set;   // the last story event they played, over a checksum of the flags its run of scenes changed; 0 during one
     uint8_t watching;               // 1: they hold no playable character and watch `chr`, which its holder moves
+    uint32_t purpose[2];            // their main-story quest's purpose and the one it is played through (mp_sync.c, quest_main)
     uint8_t timed;
     uint32_t relay_offset_ms;   // adding this to sample_ms places it on the relay's monotonic clock
     uint32_t state_ms;          // native battle state can precede the latest motion at the relay

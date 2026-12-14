@@ -38,6 +38,7 @@ uint64_t input_guest_held(void) { return guest_held; }
 void plat_mutex_lock(PlatMutex *lock) {}
 void plat_mutex_unlock(PlatMutex *lock) {}
 void rt_log(const char *format, ...) { logged = format; }
+void kern_fiber_dump(void) {}
 uint32_t world_event(void) { return event_id; }
 uint64_t world_rd64(uint64_t at) {
     if (at == MOD_MAIN_BASE + 0x1b64a90) return (uintptr_t)&theater_registered;
@@ -351,7 +352,7 @@ static void Check_Skip_Ends(int recorded) {
         if (now && clock_ns - down > longest) longest = clock_ns - down;
         was = now;
     }
-    assert(presses >= 5 && releases >= presses && longest < SKIP_PULSE_NS);
+    assert(presses >= (int)(SKIP_FOLLOW_NS / SKIP_PULSE_NS) && releases >= presses && longest < SKIP_PULSE_NS);
     clock_ns += 2 * SKIP_GAP_NS;
     logged = NULL;
     for (int k = 0; k < 100; k++, clock_ns += 50000000) {
@@ -686,6 +687,55 @@ static void Check_Catch_Up_After_Menu(void) {
     Tick(0, 0);
 }
 
+// A watcher's game follows the party leader's quest steps (mp_sync.c quest_reach, `member`): in run cont64 it stayed at
+// quest 133's supply crate, a step whose scene no purpose starts, while the party went on five story points. The walk
+// ends before the member's purpose, at a scene that comes first, and at the quest's end only when the member is past the
+// quest; a member behind, or in another quest without a later story, finishes nothing. At the same story point the
+// catch-up runs for a watcher alone.
+static void Check_Watcher_Catch_Up(void) {
+    uint32_t *entry = Quest_Setup();
+    uint64_t qm = (uintptr_t)quest_manager, data = (uintptr_t)game_data, obj;
+    memcpy(&obj, game_data + 0x23a000 + 0x1480 + 8 * TAB_QST_PURPOSE, 8);
+    uint8_t *rows = (uint8_t *)(uintptr_t)((uint64_t *)(uintptr_t)obj)[3] + 0x40;
+    uint32_t path[QUEST_STEPS_MAX];
+    int steps = 0;
+    entry[2] = 100;
+    assert(quest_reach(qm, data, NULL, (uint32_t[]){101, 101}, 0, path, &steps) && steps == 1 && path[0] == 100);
+    assert(quest_reach(qm, data, NULL, (uint32_t[]){102, 102}, 0, path, &steps) && steps == 2 && path[1] == 101);
+    assert(!quest_reach(qm, data, NULL, (uint32_t[]){200, 200}, 0, path, &steps));
+    entry[2] = 101;
+    assert(!quest_reach(qm, data, NULL, (uint32_t[]){100, 100}, 1, path, &steps));
+    entry[2] = 100;
+    memcpy(rows + 8, (uint16_t[]){0}, 2);                                   // purpose 100 now ends the quest
+    assert(quest_reach(qm, data, NULL, (uint32_t[]){200, 200}, 1, path, &steps) && steps == 1 && path[0] == 100);
+    assert(!quest_reach(qm, data, NULL, (uint32_t[]){200, 200}, 0, path, &steps));
+    memcpy(rows + 8, (uint16_t[]){101}, 2);
+
+    MpPose *peer = &view.peers[0].pose, before = *peer;
+    for (int watch = 0; watch <= 1; watch++) {
+        memset(&story, 0, sizeof story);
+        spectating = watch;
+        held = 0, local_x = 0;
+        peer->event_id = 0;
+        peer->event[0] = 0;
+        peer->map = 1;
+        peer->story = point;
+        peer->purpose[0] = peer->purpose[1] = 101;
+        clock_ns += 2 * CATCH_UP_NS;
+        Tick(0, 0);
+        quest_why = NULL;
+        clock_ns += 2 * CATCH_UP_NS;
+        Tick(0, 0);
+        assert(story.purpose[1] == 100);
+        assert(watch ? story.catch_at && quest_why && strstr(quest_why, "busy") : !story.catch_at);
+    }
+    spectating = 0;
+    quest_manager = NULL;
+    *peer = before;
+    memset(&story, 0, sizeof story);
+    Tick(0, 0);
+}
+
 // Story 1073, the boulders of gev_gmk_coop_ma01a_0170 (run cont36): the event gimmick stands on a point, has no
 // trigger area, and no party game started it while its players stood at its spot for twelve minutes. A party game
 // asks the gimmick to start it once its leader has stood at the spot for a second; a member's game near is brought
@@ -966,6 +1016,7 @@ int main(void) {
     Check_Quest_Through_Waited_Quest();
     Check_Catch_Up_Bound();
     Check_Catch_Up_After_Menu();
+    Check_Watcher_Catch_Up();
     Check_Gimmick_Events();
     Check_Access_Gate();
     Check_Story_Hero();

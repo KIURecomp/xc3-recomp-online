@@ -342,6 +342,7 @@ static void wire(void) {
     pose.story = 1234, pose.presses = 7, pose.press_ring[6] = 0x400, pose.press_ring[0] = 0x8000;
     pose.event_id = 10005, pose.event_held = 4, pose.event_follower = 1;
     pose.watching = 1;
+    pose.purpose[0] = 60, pose.purpose[1] = 779;
     pose.tp[6] = 341, pose.chain_score = 130, pose.chain_scored = 3, pose.chain_checked = 2, pose.chain_ended = 1, pose.chain_used_mask = 0x15, pose.chain_alive_mask = 0x7f, pose.set = 0xfeed;
     strcpy(pose.picker, "Picker");
     snprintf(pose.event, sizeof pose.event, "ev01010100");
@@ -382,7 +383,7 @@ static void wire(void) {
           back.orders[0][0] == 7 && back.orders[1][MP_ORDERS - 1] == 3 && back.story == 1234 && back.tp[6] == 341 &&
           back.chain_score == 130 && back.chain_scored == 3 && back.chain_checked == 2 && back.chain_ended == 1 &&
           back.chain_used_mask == 0x15 && back.chain_alive_mask == 0x7f &&
-          !strcmp(back.picker, "Picker") && back.set == 0xfeed && back.presses == 7 && back.press_ring[6] == 0x400 && back.press_ring[0] == 0x8000 &&
+          !strcmp(back.picker, "Picker") && back.set == 0xfeed && back.purpose[0] == 60 && back.purpose[1] == 779 && back.presses == 7 && back.press_ring[6] == 0x400 && back.press_ring[0] == 0x8000 &&
           !strcmp(back.event, "ev01010100") && back.fused == 5 && back.fused_forms == 2 && back.gauge == 42.5f && back.foes[2].type == 0 && back.mates[1].slot == 0);
     CHECK(back.fused_heat[0] == 237 && back.fused_heat[1] == 18 && !back.fused_heat[2]);
     CHECK(back.chain_order_tp == 202 && back.chain_art_tp == 74 && back.chain_outcome.ratio == 1305 && back.chain_outcome.round == 1 && back.chain_outcome.pick == 4 &&
