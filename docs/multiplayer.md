@@ -253,10 +253,15 @@ own money.
   them. Side quests follow the party leader too. Every two seconds in the field, each game sends the party the
   quests it has finished, as the game's conditions read them (two bits per quest from its `QST_List` flag: 0 not
   begun, 1 active, 2 done). A member's game that still has active a quest the leader's game finished completes its
-  remaining steps through every task type, up to the next scene, and plays that scene. The next attempt goes on
-  after it, until the quest ends with its rewards. A quest's scene plays where the quest has it, often on another
-  map. Once no quest is left to follow, a game that its scenes moved goes back by Skip Travel to the landmark nearest
-  where it was before. The main story's own quests stay with the catch-up above. Quests
+  remaining steps, up to the next scene, and plays that scene. The next attempt goes on after it, until the quest
+  ends with its rewards. Every task type is finished except those on the player's own items: handing items over,
+  gathering them, and registering them on a Collectopaedia Card. The quest stops before such a step, and that player
+  does it. Quest 120 is the game's Collectopaedia lesson quest. Forced through its gathering and registering in run
+  cont73, it started lesson 19 on the members' games, and the lesson held the menu open waiting for a registration
+  that no card of theirs could take. A lesson on screen goes first: nothing is finished, and nobody travels, until it
+  ends. A quest's scene plays where the quest has it, often on another map. Once no quest is left to follow, a game
+  that its scenes moved goes back by Skip Travel to the landmark nearest where it was before. The main story's own
+  quests stay with the catch-up above. Quests
   120 and 121 ("Preparing for Battle", "The Hillside Hulk") stayed active on the members' games through every run
   since the Chapter 2 saves (cont70: Bea, Cal and Dee at purposes 719 and 729), as the catch-up had finished the
   main-story steps that waited for them. After a scene it followed, a game logs any difference

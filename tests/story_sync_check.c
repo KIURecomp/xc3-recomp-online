@@ -27,6 +27,7 @@ static int taken, placements;
 static uint8_t gimmick_manager[0x690], gimmick[0x200], gimmick_requests_block[0xb00];
 static uint64_t gimmick_chain[8], links_slot, battle_slot;
 static int gimmick_test, gimmick_holds = 1, gimmick_starts;
+static uint8_t *tutorial_manager;   // the tutorial system for Check_Quest_Sync's lesson, NULL for none
 static const uint64_t gimmick_vtable = 0x5000;
 
 void *rt_patch_page(void) { return page; }
@@ -67,6 +68,7 @@ uint64_t world_rd64(uint64_t at) {
 uint64_t mp_game_system(uint64_t g, uint64_t slot) {
     if (slot == SYS_QUEST) return (uintptr_t)quest_manager;
     if (slot == SYS_GIMMICKS) return gimmick_test ? (uintptr_t)gimmick_manager : 0;
+    if (slot == SYS_TUTORIAL) return (uintptr_t)tutorial_manager;
     return slot == SYS_DATA ? (uintptr_t)game_data : slot == 0x1b517e8;
 }
 // The event players world_event_players reports: an event gimmick's event on standby for Check_Gimmick_Events.
@@ -803,6 +805,32 @@ static void Check_Quest_Sync(void) {
         assert(cases[k].tried ? quest_why && strstr(quest_why, "busy") : !quest_why);
         assert(!jumps && !story.back_at);   // nothing was finished: nothing to go back from
     }
+    // A purpose whose task is on the player's own items (QST_Task type 7, Collect) is left to the player: no attempt,
+    // and the quest is not one left to follow (quest 120's gathering and registering, run cont73).
+    {
+        static uint8_t tasks[0x40 + 0x40];
+        static uint64_t tasks_object[4];
+        uint64_t purposes_obj = slots[TAB_QST_PURPOSE], tasks_before = slots[TAB_QST_TASK];
+        uint8_t *prows = (uint8_t *)(uintptr_t)((uint64_t *)(uintptr_t)purposes_obj)[3] + 0x40;
+        uint32_t *th = (uint32_t *)tasks;
+        th[3] = 1, th[4] = 1, th[8] = 0x40, th[9] = 0x40;
+        tasks[0x40 + 5] = 7;                                                  // task 1, slot 0: Collect 1, branch A
+        memcpy(tasks + 0x40 + 6, (uint16_t[]){1}, 2);
+        tasks[0x40 + 10] = 1;
+        tasks_object[3] = (uintptr_t)tasks;
+        slots[TAB_QST_TASK] = (uintptr_t)tasks_object;
+        memcpy(prows + 0x10 + 6, (uint16_t[]){1}, 2);                         // purpose 101: task 1
+        memset(&story, 0, sizeof story);
+        states[0] = 1u << 8 | 1u << 10;
+        quests_of_leader = (MpQuests){.n = 8, .done = {1u << 7}};
+        quests_of_leader_given = 1;
+        quest_why = NULL, logged = NULL;
+        clock_ns += 2 * QUESTS_NS;
+        Tick(0, 0);
+        assert(!quest_why && logged && strstr(logged, "left to this player") && !story.back_at);
+        memcpy(prows + 0x10 + 6, (uint16_t[]){0}, 2);
+        slots[TAB_QST_TASK] = tasks_before;
+    }
     // A followed quest's scene took this game to map 1 from map 4 (as the scenes of quests 120 and 121 took the
     // members' games from map 19 to 18 in run cont71). While a quest is left to follow it stays; once none is,
     // and BACK_IDLE_NS has passed, it goes back by Skip Travel. Back on that map near the place, it stays.
@@ -819,6 +847,18 @@ static void Check_Quest_Sync(void) {
         clock_ns += 2 * QUESTS_NS;
         Tick(0, 0);
         assert(!jumps && story.back_idle);
+        if (far) {   // a lesson comes up (+0x38 the lesson, +0x40 its id): the travel waits until it is over
+            static uint8_t manager[0x80], lesson[0x80];
+            memcpy(manager + 0x38, (uint64_t[]){(uintptr_t)lesson}, 8);
+            manager[0x40] = 19;
+            tutorial_manager = manager;
+            for (int t = 0; t < 4; t++) clock_ns += BACK_IDLE_NS, Tick(0, 0);
+            assert(!jumps && !story.back_idle);
+            tutorial_manager = NULL;
+            clock_ns += 2 * QUESTS_NS;
+            Tick(0, 0);
+            assert(!jumps && story.back_idle);
+        }
         clock_ns += BACK_IDLE_NS;
         Tick(0, 0);
         assert(far ? jumps == 1 && jumped_map == 4 : !jumps);

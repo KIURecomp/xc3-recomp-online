@@ -637,8 +637,26 @@ static int quest_same_event(const char *a, const char *b) {
     return n && n == m && !memcmp(a, b, n);
 }
 
-static int quest_type_forced(uint32_t type) {   // Battle, Event, Reach, Condition
-    return type == 0 || type == 2 || type == 4 || type == 11;
+// Quest task types (QST_Task slot +0, the order of the QST_Task* tables): 0 Battle, 1 Talk, 2 Event, 3 Ask, 4 Reach,
+// 5 Chase, 6 Request, 7 Collect, 8 Collepedia, 9 Gimmick, 10 Follow, 11 Condition. The sets a catch-up may finish:
+#define QUEST_SAFE (1u << 0 | 1u << 2 | 1u << 4 | 1u << 11)   // a member's main-story steps: Battle, Event, Reach, Condition
+#define QUEST_ALL 0xfffu                                      // a spectator's main-story steps
+// A side quest the leader finished: all but the tasks on the player's own items (hand over, gather, register on a
+// Collectopaedia Card). Quest 120 is the Collectopaedia lesson quest: forced through its gathering and registering
+// in run cont73, it left the members' games in lesson 19, whose step "register on the card" no card of theirs could
+// take, with the menu held open.
+#define QUEST_NOT_ITEMS (QUEST_ALL & ~(1u << 6 | 1u << 7 | 1u << 8))
+static int quest_type_forced(uint32_t types, uint32_t type) { return type < 32 && (types >> type & 1); }
+
+// Whether a purpose has a counted task whose type is not in `types`.
+static int quest_purpose_beyond(uint64_t data, uint32_t purpose, uint32_t types) {
+    uint64_t row = quest_row(data, TAB_QST_PURPOSE, purpose, NULL);
+    uint64_t task = row ? quest_row(data, TAB_QST_TASK, quest_u(row + 6, 2), NULL) : 0;
+    for (int k = 0; task && k < 4; k++) {
+        uint64_t slot = task + 5 + 11ull * k;
+        if (quest_u(slot + 1, 2) && quest_u(slot + 5, 1) && !quest_type_forced(types, quest_u(slot, 1))) return 1;
+    }
+    return 0;
 }
 
 // The row of a table whose id column (+0) holds this hash: the rows are read one by one, and the last row found is kept.
@@ -784,7 +802,7 @@ static int quest_calls(uint64_t data, const char *event) {
 static const char *quest_why;   // why quest_step_complete last stopped, NULL before any stop
 
 static int quest_path_finish(Cpu *c, uint64_t qm, uint64_t data, uint64_t entry, const uint32_t *path, int steps,
-                             int watcher, const char *event, int *whole);
+                             uint32_t types, const char *event, int *whole);
 
 // A quest's state as the game's conditions read it (main+0x301e90): 0 not begun, 1 active, 2 done; -1 without a row.
 static int quest_state(uint64_t data, uint32_t quest) {
@@ -830,7 +848,7 @@ static int quests_follow(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *own
         const char *scene = "";
         for (uint32_t p = at; p && p < 0x7530 && steps < QUEST_STEPS_MAX;) {
             uint64_t prow = quest_row(data, TAB_QST_PURPOSE, p, &strings);
-            if (!prow) break;
+            if (!prow || quest_purpose_beyond(data, p, QUEST_NOT_ITEMS)) break;   // the player's own items from here
             path[steps++] = p;
             uint32_t name = quest_u(prow + 0xa, 4);
             if (name) {
@@ -839,10 +857,17 @@ static int quests_follow(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *own
             }
             p = quest_u(prow + 8, 2);
         }
-        if (!steps) continue;
+        if (!steps) {
+            static uint32_t said_quest, said_at;
+            if (said_quest != quest || said_at != at)
+                rt_log("mp: %s finished quest %u; this game has it at purpose %u, whose task is on the player's own items "
+                       "(to hand over, gather or register): left to this player", leader, quest, at);
+            said_quest = quest, said_at = at;
+            continue;
+        }
         char what[64];
         snprintf(what, sizeof what, "quest %u, which %s finished", quest, leader);
-        int whole = 0, done = quest_path_finish(c, qm, data, entry, path, steps, 1, what, &whole);
+        int whole = 0, done = quest_path_finish(c, qm, data, entry, path, steps, QUEST_NOT_ITEMS, what, &whole);
         if (done)
             rt_log("mp: %s finished quest %u and this game still had it at purpose %u: %d of its purposes are finished here%s%s",
                    leader, quest, at, done, *scene ? ", up to its scene " : "", scene);
@@ -895,7 +920,7 @@ static int quest_step_complete(Cpu *c, uint64_t g, const char *event, uint32_t u
         uint32_t sets = upto ? mp_event_story_set(g, event) : 0;
         if (sets > upto) return quest_stop("its scene sets a later story point than the member's: they have not played it yet", event, 0);
     }
-    int whole = 0, done = quest_path_finish(c, qm, data, entry, path, steps, watcher, event, &whole);
+    int whole = 0, done = quest_path_finish(c, qm, data, entry, path, steps, watcher ? QUEST_ALL : QUEST_SAFE, event, &whole);
     if (whole)
         rt_log("mp: completed %d purposes of quest %u (the main story's way) so this game's quest starts %s", done, quest_u(entry, 4), event);
     return done;
@@ -903,11 +928,11 @@ static int quest_step_complete(Cpu *c, uint64_t g, const char *event, uint32_t u
 
 // Completes the purposes `path` (`steps` of them) of the active quest `entry`, from its current one: every task of a
 // purpose is finished through branch A with the game's own quest code, and the game then moves the quest on as after
-// the player's own play (the last purpose's CallEventA, when it has one, is queued for the game to play). Without
-// `watcher`, only the task types safe to force (quest_type_forced) are finished. `*whole` is set when every purpose
+// the player's own play (the last purpose's CallEventA, when it has one, is queued for the game to play). Only the
+// task types in `types` (QUEST_SAFE, QUEST_ALL, QUEST_NOT_ITEMS) are finished. `*whole` is set when every purpose
 // was completed; the return is how many were.
 static int quest_path_finish(Cpu *c, uint64_t qm, uint64_t data, uint64_t entry, const uint32_t *path, int steps,
-                             int watcher, const char *event, int *whole) {
+                             uint32_t types, const char *event, int *whole) {
     static uint8_t list[0x28];      // main+0xce519c: u16 quest ids[16], u64 count at +0x20
     static uint32_t done_value;     // main+0xcef23c reads a u32 through its second argument
     static const uint8_t again[6] = {0, 0, 1, 2, 1, 2};   // main+0x14e0554, the action for a re-checked purpose
@@ -930,8 +955,8 @@ static int quest_path_finish(Cpu *c, uint64_t qm, uint64_t data, uint64_t entry,
             uint32_t branch = quest_u(slot + 5, 1);
             if (!quest_u(slot + 1, 2) || !branch) continue;
             if (!first) first = (int)branch;
-            if (all && !watcher && !quest_type_forced(quest_u(slot, 1))) return quest_stop("a task on the way is not one to force", event, 0);
-            usable |= branch == 1 && (watcher || quest_type_forced(quest_u(slot, 1)));
+            if (all && !quest_type_forced(types, quest_u(slot, 1))) return quest_stop("a task on the way is not one to force", event, 0);
+            usable |= branch == 1 && quest_type_forced(types, quest_u(slot, 1));
         }
         if (all ? first != 1 : !usable) return quest_stop("a purpose on the way does not end through branch A", event, 0);
     }
@@ -949,7 +974,7 @@ static int quest_path_finish(Cpu *c, uint64_t qm, uint64_t data, uint64_t entry,
             uint32_t branch = t ? quest_u(t + 0x3c, 4) : 0;
             int finished = t && quest_u(data + 0x8700 + quest_u(t + 0x40, 4), 1) == 0xff;
             if (!all && finished && branch && branch != 1) return quest_stop("this game already finished the purpose another way", event, done);
-            int can = t && branch && (finished || watcher || quest_type_forced(quest_u(t + 0x30, 4)));
+            int can = t && branch && (finished || quest_type_forced(types, quest_u(t + 0x30, 4)));
             if (all && t && branch && !can) return quest_stop("a task of the purpose is not one to force", event, done);
             if (!all && branch == 1 && can) forced = 1;
         }
@@ -961,7 +986,7 @@ static int quest_path_finish(Cpu *c, uint64_t qm, uint64_t data, uint64_t entry,
             if (!t || !branch || (!all && (branch != 1 || forced))) continue;
             forced = 1;
             if (quest_u(data + 0x8700 + quest_u(t + 0x40, 4), 1) == 0xff) continue;
-            if (!watcher && !quest_type_forced(quest_u(t + 0x30, 4))) { forced = 0; continue; }
+            if (!quest_type_forced(types, quest_u(t + 0x30, 4))) { forced = 0; continue; }
             done_value = 0xff;
             rt_call(c, MOD_MAIN_BASE + FN_TASK_SET, 2, t, (uint64_t)(uintptr_t)&done_value);
             rt_call(c, MOD_MAIN_BASE + FN_TASK_LOG, 2, t, (uint64_t)0);
@@ -1349,7 +1374,12 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         story.quests_at = now_ns ? now_ns : 1;
         quests_read(data, &own);
         mp_client_quests(&own);
-        int left = mine > 0 && mp_client_quests_of(v->party.m[0].name, &lead) ?
+        // A lesson on screen goes first, for the quests and for the way back: finishing quest 120 started lesson 19
+        // (the Quests menu) on the members' games in run cont73, and the Skip Travel in the middle of it left the
+        // lesson waiting for a menu X no longer opened.
+        uint16_t lesson_id = 0, lesson_step = 0;
+        int in_lesson = active_lesson(g, &lesson_id, &lesson_step) != 0;
+        int left = !in_lesson && mine > 0 && mp_client_quests_of(v->party.m[0].name, &lead) ?
                        quests_follow(c, qm, data, &own, &lead, v->party.m[0].name) : 0;
         // A quest's scene plays where the quest has it, often on another map: Quests 120 and 121 took the members'
         // games from the party on map 19 to map 18 in run cont71. Once no quest is left to follow, a game a scene
@@ -1360,6 +1390,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             memcpy(story.back_pos, me->pos, sizeof story.back_pos);
         }
         if (left > 0) story.back_at = now_ns ? now_ns : 1, story.back_idle = 0;
+        else if (story.back_at && in_lesson) story.back_idle = 0;
         else if (left == 0 && story.back_at && !story.back_idle) story.back_idle = now_ns ? now_ns : 1;
         if (story.back_at && story.back_idle && mp_elapsed_ns(now_ns, story.back_idle) >= BACK_IDLE_NS) {
             float d = sqrtf(mp_dist2(me->pos, story.back_pos));
