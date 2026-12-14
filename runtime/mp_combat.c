@@ -1258,12 +1258,40 @@ static int replay_actor(uint64_t actor) {
     return foe != NULL;
 }
 
+// A character another member plays leaves this game's battle with it. A battle actor is in a battle while its flag word
+// (actor +0x185) has bit 17. Once the battle is over this game's own characters get bit 10 after their decision
+// (decideAction, main+0x1bcfdc, through main+0x1e5cc4), and the actor update main+0x1bf0f8 turns bits 17 and 10 into
+// the battle state reset main+0x1bf60c, which also clears bit 43 (engaged with the party). For a followed body the
+// decision runs as well, reaches the state check main+0x1dc748 (the actor's state at +0x1e0) and bit 10 never comes (run
+// bt7: Noah on Bea's game). The body then stayed in the battle, its bit 17 kept actors +0x66e32 set (the battle update
+// main+0x1eef8c ORs it over the party), and the main menu gate (main+0x1a09d8) refused X on both games after party
+// fights, often for minutes (runs party2, poll1). So once this game is out of its battle a followed body gets bit 10, as
+// every actor does from main+0x1bf0f8 while a battle ends (battle +0x549), and the game resets it.
+static void leave_battle_after(uint64_t actor) {
+    static uint8_t said;
+    uint32_t h = 0;
+    uint8_t f0 = 0, f2 = 0;
+    if (mp_in_battle_now(0) || !plat_mem_read(actor + 0xd0, &h, 4)) return;
+    int s = slot_of_handle(h);
+    if (s < 0 || !combat.mate_of[s] || !plat_mem_read(actor + 0x186, &f0, 1) || !plat_mem_read(actor + 0x187, &f2, 1)) return;
+    if (!(f0 & 0x40) || !(f2 & 0x02) || (f0 & 0x04)) {   // bit 14 (a character), bit 17 (in a battle), bit 10
+        if (!(f2 & 0x02)) said &= (uint8_t)~(1u << s);
+        return;
+    }
+    __atomic_fetch_or((uint8_t *)(uintptr_t)(actor + 0x186), (uint8_t)0x04, __ATOMIC_RELAXED);
+    if (!(said & (1u << s))) {
+        said |= (uint8_t)(1u << s);
+        rt_log("mp: %s, whom another member plays, leaves this game's battle with it", mp_char_name(mp_mode_fr ? MP_MODE_FR : MP_MODE_BASE, s));
+    }
+}
+
 // decide_action_hook (world.c, main+0x1bcba8): silences autonomous AI on remote-held party members and non-owner
 // enemies, injecting the owner's exact Art, Fusion Art, Talent Art, Auto-Attack, or Enemy Enrage Roar into BattleActor.
 // Returns 1 for such an actor, which skips the game's own decision.
 int mp_game_decide_action(Cpu *c, uint64_t actor) {
     if (!mp_on || !actor || in_chain_now()) return 0;
     mp_combat_take_defeats(c, sCombatWorld);
+    leave_battle_after(actor);
     plat_mutex_lock(&action_lock);
     int replayed = callback_world && combat.in_party_multi && __atomic_load_n(&mp_party_fight, __ATOMIC_RELAXED) && replay_actor(actor);
     plat_mutex_unlock(&action_lock);
