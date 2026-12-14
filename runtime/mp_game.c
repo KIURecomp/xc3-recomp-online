@@ -165,6 +165,7 @@ static void replay_grave(Cpu *c, uint64_t g, const MpEncounter *event) {
 void mp_game_init(void) {
     if (!rt_patch_enabled(rt_patch_set("tick"))) return;
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xdd0, mp_link_release_check);
+    rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xfe8, mp_link_switch);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xed0, mp_follower_damage);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xef8, grave_accepted);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xf08, pc_swap_ends_states);
@@ -605,6 +606,13 @@ int mp_in_battle_now(uint64_t g) {
     uint64_t bm = world_rd64(world_rd64(MOD_MAIN_BASE + BATTLE));
     uint8_t on = 0;
     return bm && plat_mem_read(bm + BATTLE_ON, &on, 1) && on != 0;
+}
+
+// The pose is written on the main thread once a frame; the Interlink steps that ask (mp_link_switch) can run on a
+// battle worker, so this reads the one byte without a lock.
+int mp_game_controlled_slot(void) {
+    int8_t chr = __atomic_load_n(&sLastPose.chr, __ATOMIC_RELAXED);
+    return chr > 0 ? mp_slot_of(chr) : -1;
 }
 
 uint32_t mp_leader_handle(uint64_t g) {

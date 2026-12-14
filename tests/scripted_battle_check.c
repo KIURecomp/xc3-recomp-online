@@ -10,7 +10,7 @@ static uint32_t live_handle = 57;
 static uint64_t time_ns = 1;
 static int lesson_handoff;
 static int lock_depth;
-static int can_swap, warnings, field_ticks, fade_sets;
+static int can_swap, warnings, field_ticks, fade_sets, link_switches;
 const char* cfg_get(const char* name) { return NULL; }
 void plat_mutex_lock(PlatMutex* mutex) { assert(!lock_depth++); }
 void plat_mutex_unlock(PlatMutex* mutex) { assert(--lock_depth == 0); }
@@ -95,6 +95,10 @@ uint64_t rt_call(Cpu* c, uint64_t fn, int count, ...) {
         assert(second < MP_FADE_CHANNELS);
         memcpy((void *)(uintptr_t)(first + 0x50 + 4 * second), &c->v[0], 4);
         fade_sets++;
+        return 0;
+    }
+    if (fn == MOD_MAIN_BASE + FN_SWITCH) {   // an Interlink step's control switch (mp_link_switch)
+        link_switches++;
         return 0;
     }
     if (fn == MOD_MAIN_BASE + 0x2095f8) {   // a healing field's tick the game runs (mp_game_field_hit)
@@ -389,6 +393,16 @@ static void Check_Pending_Defeats(void) {
     *word(0x2200 + HP + 4) = 0;
     retry_defeats(&cpu, address(0), &view, &me, time_ns + 122 * SEC_NS);
     assert(!combat.pending_n && !*word(0x2200 + HP));
+
+    // A floor of 1 holds an enemy this game's own party is not fighting (a watcher's game, run cont75): the runner's
+    // defeat goes through it at once. A floor above 1 is a script's and is waited for (above).
+    combat.last[0] = (Copy){.handle = live_handle, .type = 449, .hp = 1, .had_owner = 1};
+    strcpy(combat.last[0].owner, event.from);
+    combat.last_n = 1;
+    *word(0x2200 + HP) = 1;
+    *word(0x2200 + HP + 4) = 1;
+    mp_enemy_defeated(&cpu, address(0), &event);
+    assert(!combat.pending_n && !*word(0x2200 + HP) && combat.last[0].defeated);
     live_handle = 57;
 }
 
@@ -667,6 +681,26 @@ static void Check_Link_Forms(void) {
     peer->flags &= ~MP_POSE_PAUSED;
     mp_links_share(&cpu, address(0), &view, &me);
     assert(record[LINK_STEP] == LINK_END && !me.fused);
+    // An Interlink step's control switch: only for the pair whose character this game controls (run cont77: Cal's
+    // Interlink mirrored on Ann's game handed it Lanz). Pair 0's record is at 0x5000, pair 2's two records on.
+    int pair, was_on = mp_on;
+    mp_on = 1;
+    assert(!link_switch_kept(address(0x5000), 0, &pair) && pair == 0);   // its own pair (or the watched one)
+    assert(!link_switch_kept(address(0x5000), 1, &pair));
+    assert(link_switch_kept(address(0x5000 + 2 * LINK), 0, &pair) && pair == 2);   // Noah's player, Lanz's Interlink
+    assert(!link_switch_kept(address(0x5000 + 2 * LINK), 4, &pair));   // Lanz's own player
+    assert(!link_switch_kept(address(0x5000 + 2 * LINK), -1, &pair));   // no pose yet: the game's switch
+    assert(!link_switch_kept(address(0x5000 + 8), 0, &pair) && pair < 0);   // not a pair's record
+    mp_mode_fr = 1;
+    assert(!link_switch_kept(address(0x5000 + 2 * LINK), 0, &pair));
+    mp_mode_fr = 0;
+    mp_on = 0;
+    assert(!link_switch_kept(address(0x5000 + 2 * LINK), 0, &pair));
+    cpu.x[19] = address(0x5000 + 2 * LINK);
+    mp_link_switch(&cpu);   // multiplayer off: the game's own switch runs
+    assert(link_switches == 1);
+    cpu.x[19] = 0;
+    mp_on = was_on;
     memset(record, 0, LINK);
     mp_links_share(&cpu, address(0), &view, &me);
     assert(mp_fused(0, &at) < 0 && mp_link_pose_matches(1, peer));

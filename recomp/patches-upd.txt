@@ -213,6 +213,11 @@ site tick main 209518 94273c4a @call:f98
 site tick main 1bcba8 9400010d @call:fa0
 # A mirrored Interlink keeps its owner's voluntary release decision. Forced breaks bypass this check.
 site tick main 22d3ec 39439108 39439108 @call:dd0
+# The Interlink steps' control switches (main+0x19a514: forms, changes form, ends) only for this game's own pair
+# (mp_combat.c mp_link_switch): a member's Interlink mirrored here took this game's control.
+site tick main 22bb08 97fdba83 @call:fe8
+site tick main 22bedc 97fdb98e @call:fe8
+site tick main 22c47c 97fdb826 @call:fe8
 # BattleActor clears or commits its current Auto-Attack or Art. All three sites have saved LR.
 site tick main 1c950c 91061677 91061677 @call:dd8
 site tick main 1c9d9c b9401aa8 b9401aa8 @call:dd8

@@ -208,6 +208,7 @@ static CombatState combat = {
 };
 static _Thread_local uint64_t sCombatWorld;
 static uint8_t sLinkHolder[3]; // initiating half (1/2) for the duration of each Interlink
+static uint8_t sLinkSwitchSaid;  // pairs whose skipped control switch was logged during their current Interlink
 static uint16_t sMirroredHeat[3]; // last authoritative level plus one
 static PlatMutex action_lock = PLAT_MUTEX_INIT;
 static uint64_t callback_world;
@@ -2414,6 +2415,34 @@ void mp_link_release_check(Cpu* c) {
     if (pair < 3 && __atomic_load_n(&sMirroredHeat[pair], __ATOMIC_ACQUIRE)) c->x[8] = 1;
 }
 
+// The battle control switches of the Interlink steps (main+0x22b0c4, with the pair's record in x19), at main+0x22bb08,
+// +0x22bedc and +0x22c47c, each taken when an actor of the pair has bit 16 of its flag word (+0x185), which every party
+// character has: to the fused body, and back to a character of the pair. The one at +0x22bedc runs every frame of the
+// release at a battle's end (run cont79: about 70 frames). In the single-player game only the player Interlinks, so a
+// switch never takes control from another character. A member's Interlink mirrored here (mp_links_share) is not this
+// game's player's, and the switch handed this game control of that member's characters: in run cont77 Ann's game
+// controlled Cal's Lanz for 5 to 8 s, at a fight's end and through a scene, until own_characters switched back; in
+// cont78 Bea's game lost control so six times. So a switch runs only while this game controls one of the pair's
+// characters or their fused body: its own Interlink, or the pair a watcher watches. Said once a pair's Interlink.
+static int link_switch_kept(uint64_t record, int mine, int* pair_out) {
+    uint64_t links = world_rd64(world_rd64(MOD_MAIN_BASE + LINKS));
+    int pair = links && record >= links && (record - links) % LINK == 0 ? (int)((record - links) / LINK) : -1;
+    *pair_out = pair;
+    return mp_on && !__atomic_load_n(&mp_mode_fr, __ATOMIC_ACQUIRE) && pair >= 0 && pair < 3 && mine >= 0 && mine / 2 != pair;
+}
+
+void mp_link_switch(Cpu* c) {
+    int pair, mine = mp_game_controlled_slot();
+    if (link_switch_kept(c->x[19], mine, &pair)) {
+        if (!(__atomic_fetch_or(&sLinkSwitchSaid, (uint8_t)(1u << pair), __ATOMIC_ACQ_REL) & (1u << pair)))
+            rt_log("mp: the Interlink of %s and %s is not this player's: its control switch (main+%#llx) is skipped here and "
+                   "control stays with %s", mp_char_name(MP_MODE_BASE, 2 * pair), mp_char_name(MP_MODE_BASE, 2 * pair + 1),
+                   (unsigned long long)(c->x[30] - 4 - MOD_MAIN_BASE), mp_char_name(MP_MODE_BASE, mine));
+        return;
+    }
+    rt_call(c, MOD_MAIN_BASE + FN_SWITCH, 4, c->x[0], c->x[1], c->x[2], c->x[3]);
+}
+
 static void mirror_link_heat(Cpu* c, uint64_t links, int pair, uint8_t* record, uint8_t heat) {
     float fraction = heat / 255.0f;
     if (heat < 255) rt_call(c, MOD_MAIN_BASE + FN_LINK_HOLD_HEAT, 2, links, (uint64_t)pair);
@@ -2453,7 +2482,10 @@ void mp_links_share(Cpu* c, uint64_t g, const MpView* v, MpPose* me) {
     for (int pair = 0; pair < 3; pair++) {
         uint8_t* record = (uint8_t*)(uintptr_t)(links + pair * LINK);
         int half = __atomic_load_n(&sLinkHolder[pair], __ATOMIC_ACQUIRE);
-        if (!record[LINK_STEP] && !record[LINK_FORM]) half = 0;
+        if (!record[LINK_STEP] && !record[LINK_FORM]) {
+            half = 0;
+            __atomic_fetch_and(&sLinkSwitchSaid, (uint8_t)~(1u << pair), __ATOMIC_ACQ_REL);   // mp_link_switch logs the next one
+        }
         else if (!half && record[LINK_LEAD] - 1u < 2) half = record[LINK_LEAD];
         int first = 2 * pair, holder = half ? first + half - 1 : -1;
         int want = holder >= 0 && v->party.owner[holder] == self ? holder : -1;
@@ -4417,15 +4449,31 @@ static uint32_t encounter_enemy(const Enemy *enemies, int count, const MpEncount
     return handle;
 }
 
-static int apply_defeat(Cpu *c, uint64_t g, uint32_t handle, uint32_t *remaining) {
+// Defeats an enemy as a party member's game did. The game's own HP step (main+0x2e56ac) never takes HP below the
+// floor at stats +0x18. A floor above 1 is a script's (a story enemy held at a threshold until its scene), and the
+// defeat waits for the script to lift it (retry_defeats). A floor of 1 holds an enemy that this game's own party is
+// not fighting: on a watcher's game every character stands on its holder's game, and in run cont75 enemies 1254, 1255
+// and 1258 stayed at 1 HP there for minutes after Ann's game had defeated them, until the game left them behind. The
+// runner's game is past that floor, so it is lowered for the step that defeats the enemy. floor_out: the floor read,
+// for the log.
+static int apply_defeat(Cpu *c, uint64_t g, uint32_t handle, uint32_t *remaining, int32_t *floor_out) {
     uint64_t stats = mp_stats(c, g, handle);
     uint32_t hp, max_hp;
-    int32_t floor;
+    int32_t floor = 0;
     if (!stats || !plat_mem_read(stats + HP_MAX, &max_hp, sizeof max_hp) || !max_hp || !plat_mem_read(stats + HP, &hp, sizeof hp)) return 0;
-    if (hp && (!plat_mem_read(stats + HP + 4, &floor, sizeof floor) || (int64_t)hp > floor)) {
+    int has_floor = plat_mem_read(stats + HP + 4, &floor, sizeof floor);
+    if (hp && (!has_floor || (int64_t)hp > floor)) {
         mp_hp_set(c, g, handle, 0);
         if (!plat_mem_read(stats + HP, &hp, sizeof hp)) return 0;
     }
+    if (hp && has_floor && floor >= 0 && floor <= 1) {
+        int32_t none = 0;
+        memcpy((void *)(uintptr_t)(stats + HP + 4), &none, sizeof none);
+        mp_hp_set(c, g, handle, 0);
+        if (!plat_mem_read(stats + HP, &hp, sizeof hp)) return 0;
+        if (hp) memcpy((void *)(uintptr_t)(stats + HP + 4), &floor, sizeof floor);   // still standing: the floor is the game's again
+    }
+    if (floor_out) *floor_out = floor;
     *remaining = hp;
     return 1;
 }
@@ -4451,7 +4499,7 @@ int mp_combat_defeat_all(Cpu *c, uint64_t g) {
     for (int i = 0; i < count; i++) {
         uint32_t remaining = 0;
         if (!mp_actor_in_player_battle(mp_battle_actor(c, enemies[i].handle))) continue;
-        if (apply_defeat(c, g, enemies[i].handle, &remaining) && !remaining) done++;
+        if (apply_defeat(c, g, enemies[i].handle, &remaining, NULL) && !remaining) done++;
     }
     return done;
 }
@@ -4476,7 +4524,12 @@ void mp_enemy_defeated(Cpu *c, uint64_t g, const MpEncounter *event) {
     uint32_t handle;
     if (nearest) {
         if (nearest->defeated) return;
-        if (nearest->had_owner ? !mp_name_eq(nearest->owner, event->from) : mp_name_cmp(mp_client_name(), event->from) < 0) return;
+        if (nearest->had_owner ? !mp_name_eq(nearest->owner, event->from) : mp_name_cmp(mp_client_name(), event->from) < 0) {
+            rt_log("mp: %s defeated enemy %u/%u, which this game %s: the defeat is not taken here (%u HP left)", event->from,
+                   event->id, event->nth, nearest->had_owner ? "follows from another game" : "runs itself", nearest->hp);
+            if (nearest->had_owner) rt_log("mp: enemy %u/%u is run here by %s's game", event->id, event->nth, nearest->owner);
+            return;
+        }
         handle = nearest->handle;
     }
     else {
@@ -4492,7 +4545,8 @@ void mp_enemy_defeated(Cpu *c, uint64_t g, const MpEncounter *event) {
     uint64_t now = plat_now_ns();
     int proxy = handle && mp_foe_proxy_ordinal(handle) >= 0;
     uint32_t remaining = 0;
-    if (handle && apply_defeat(c, g, handle, &remaining) && !remaining) {
+    int32_t floor = 0;
+    if (handle && apply_defeat(c, g, handle, &remaining, &floor) && !remaining) {
         if (nearest && nearest->handle == handle) {
             nearest->defeated = 1;
             nearest->hp = 0;
@@ -4504,6 +4558,10 @@ void mp_enemy_defeated(Cpu *c, uint64_t g, const MpEncounter *event) {
         if (!proxy) return;
     }
     point = (uint16_t)rt_call(c, MOD_MAIN_BASE + FN_STORY, 1, g + 0x208);
+    // A defeat with no enemy here is the common case (an enemy this game's battle never had) and is not logged.
+    if (handle && !proxy)
+        rt_log("mp: %s defeated enemy %u/%u; its HP floor here (%d) keeps it alive with %u HP: kept until the floor is lifted",
+               event->from, event->id, event->nth, floor, remaining);
     queue_defeat((PendingDefeat){.event = *event, .handle = proxy ? 0 : handle, .remaining = remaining, .story = point, .received = now});
 }
 
@@ -4531,7 +4589,7 @@ static void retry_defeats(Cpu *c, uint64_t g, const MpView *v, MpPose *me, uint6
             if (p.handle ? p.handle != copy->handle : mp_apart(copy->home, p.event.home) >= 1) continue;
             // Wait for XC3 to lift this actor's scripted HP floor. A replacement starts its own phase.
             p.handle = copy->handle;
-            if (apply_defeat(c, g, p.handle, &me->foes[foe].hp)) {
+            if (apply_defeat(c, g, p.handle, &me->foes[foe].hp, NULL)) {
                 p.remaining = copy->hp = me->foes[foe].hp;
                 if (!copy->hp) {
                     copy->defeated = 1;
@@ -4644,6 +4702,10 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
 
         int runner_plays = runs ? plays[runs_peer] : 1;
         int follow_now = !mp_foe_runs_here(name, me_plays, x.ran, runs_name, runner_plays);
+        // At 0 HP the enemy is already dying here (run cont78: a respawned 971/1 that Cal's game had defeated).
+        if (!runs && x.had_owner && !x.defeated && f->hp)
+            rt_log("mp: enemy %u/%u: %s's game ran it and no longer shows it (defeated there, left behind, or out of range): "
+                   "this game runs it from now on, at %u of %u HP", x.type, x.nth, x.owner, f->hp, f->max_hp);
         if (runs && !follow_now && !x.ran && !runner_plays)
             rt_log("mp: enemy %u/%u: %s's game ran it, and %s only watches; this game's member plays, so this game runs it "
                    "from now on and the battles of the members near see it", x.type, x.nth, runs_name, runs_name);

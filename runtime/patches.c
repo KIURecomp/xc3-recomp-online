@@ -26,6 +26,7 @@
 //   0xf00..0xf50  host hook addresses: world_tick (+0xf00), orbs (+0xf10), modfiles (+0xf20),
 //                 save begin/end (+0xf30/+0xf38), push (+0xf48), hit (+0xf50)
 //   0xfe0, 0xff0  ov_zstd.c: host zstd hooks (HOST_USING_DDICT, HOST_MULTIFRAME)
+//   0xfe8  mp_combat.c: an Interlink step's control switch, only for this game's own pair (mp_link_switch)
 // Probe modes never call rt_patches_init: every set stays off.
 #include "cfg.h"
 #include "platform/platform.h"

@@ -71,7 +71,27 @@ void world_jump(Cpu *c, uint64_t self, uint32_t map, uint32_t formation) {
     rt_call(c, MOD_MAIN_BASE + FN_JUMP, 2, self + 0x208, (uint64_t)(uintptr_t)req);
 }
 
+// A Skip Travel asked from outside the game by a test tool (the xc3-play bots, for a landmark their player has
+// discovered): it writes the landmark's formation hash (SYS_MapJumpList FormationID) to tour_jump_formation, then its
+// map to tour_jump_map. The next world tick with the world loaded and shown, no event and no battle (state bit 0x40;
+// the game's own Skip Travel is refused in a battle too) makes the jump and clears tour_jump_map.
+static volatile uint32_t tour_jump_formation, tour_jump_map;
+
+static void outside_jump(Cpu *c, uint64_t self) {
+    uint32_t map = tour_jump_map;
+    if (!map) return;
+    const uint8_t *st = world_state(c, self);
+    uint32_t word = 0;
+    if (st) memcpy(&word, st + 0xe8, 4);
+    if (world_busy(st) || (word & 0x40)) return;
+    uint32_t formation = tour_jump_formation;
+    tour_jump_map = 0;
+    rt_log("tour: Skip Travel to map %u, landmark formation %08x, asked from outside the game", map, formation);
+    world_jump(c, self, map, formation);
+}
+
 void tour_tick(Cpu *c, uint64_t self) {
+    outside_jump(c, self);
     if (!n) return;
     uint64_t now = plat_now_ns(), frame = frames();
     if (phase == 0) {

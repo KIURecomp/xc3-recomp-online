@@ -139,6 +139,12 @@ own money.
 - An enemy has one HP for the party: the encounter owner's. The other members' games report the damage their
   characters dealt, the owner takes it off, and no other game defeats the enemy before the owner does. Each game
   still gives its own copy of an enemy its level and maximum HP.
+- The owner's defeat ends the enemy on every game, even one where the game's own HP floor holds it at 1. The game
+  gives that floor to an enemy that its own party is not fighting. On a watcher's game every character stands on its
+  holder's game, so in run cont75 enemies 1254, 1255 and 1258 of quest 89 stayed there at 1 HP after Ann's game had
+  defeated them. That game then ran them itself, and nothing could end the fight until its view left them 100 metres
+  behind. A floor above 1 belongs to a script, such as a story enemy held at a threshold until its scene: the
+  defeat waits until the script lifts it.
 - Games name an enemy by its type, its spawn point and its number among the enemies of that type at that spawn
   point. An enemy keeps its number while it lives, so when the first of a story battle's pair falls, the second keeps
   its number on every game. Before, the game that removed the first enemy renumbered the second, and its defeat
@@ -159,7 +165,12 @@ own money.
 - The encounter owner rolls enemy drops. Collecting an orb removes it for everyone and gives every party member
   the collector's item and quantity, including bonuses. World items, gold and Ether Cylinders are also shared.
 - The player who starts an Interlink controls both forms until release. Their partner's player switches to another
-  available character or spectates. Both forms share the owner's heat gauge, warning and overheat.
+  available character or spectates. Both forms share the owner's heat gauge, warning and overheat. The other games
+  show the Interlink without moving their own player's control: the native steps that hand control to the fused body,
+  to the other form and back to the released character run only on a game that controls one of the pair (its own
+  Interlink, or the pair its watcher watches). Before, another member's Interlink took the leader's control for 5 to
+  8 seconds. Now a game logs once an Interlink: `mp: the Interlink of Lanz and Sena is not this player's: its control
+  switch (main+0x22bedc) is skipped here and control stays with Noah`.
 - The initiator chooses the first Chain Attack order. Later turns go to the holder of the character who finished
   the previous order. The HUD displays the picker and their 50-second limit. When the picker's game has been out
   of the Chain Attack for 5 seconds, or makes no choice for 140 seconds, the initiator's game picks the rest of

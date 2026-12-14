@@ -358,6 +358,8 @@ void mp_body_claims_reset(void);               // a new frame: nobody moves a bo
 int mp_body_claim(uint32_t body, const char *who);   // 0: another mover has it this frame (logged once)
 void mp_links_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me);
 void mp_link_release_check(Cpu* c);
+void mp_link_switch(Cpu* c);                   // an Interlink step's control switch, only for this game's own pair
+int mp_game_controlled_slot(void);             // the slot this game controls by its last pose (a fused body: its holder's), or -1
 void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_on, uint64_t *take_buttons);
 int mp_lesson_ui_open(uint64_t g);   // a tips card or message window of this game's lesson is on screen (mp_sync.c)
 void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me);
