@@ -295,9 +295,17 @@ site tick main 1d69cc 2a1903e1 2a1903e1 @call:ed0
 # one that waits for A, sat 1.5 times too far from the top left, at 3840x2160 3 times, off the screen. Each site loads
 # the entry's address from its GOT entry; the replacement points it at the patch page's +0x60 (width) and +0x64
 # (height), where resolution.c keeps 1280 and 720. x8 is reloaded before its next use.
+# The console's frame is never smaller than 1280x720, so its canvas is always 1280x720; a smaller output size
+# (XC3_OUTPUT_RES 640x360) made the canvas the frame's size, and the conversations at an info spot (the [i] icon,
+# map.bdat table 0xA24771FC) never started, so no Info item came from them: quest 123 "Helping Out" stayed at its first
+# step at 640x360 and went on at 1280x720. The last two sites store the table's size whatever the frame's: the first
+# stores the width (s2) and keeps it in s0, which the setup later divides for +0x7b8, as when the frame is wider; the
+# second stores the height before the compare. The branches after them then skip the stores they guard.
 set canvas XC3_UI_CANVAS 1
 site canvas main 1038404 f9449d08 @page:x8 91018108
 site canvas main 1038434 f944a108 @page:x8 91019108
+site canvas main 1038410 bd07a260 1e204040 bd07a260
+site canvas main 1038444 1e222020 bd07ae62 1e222020
 
 # uifit (XC3_UI_FIT, resolution.c): on a frame wider than 16:9 the runtime narrows the interface about the screen centre
 # (nvn_api_cmd.c ui_fit), which would pull anything placed at a 3D position, such as talk bubbles, quest markers and
