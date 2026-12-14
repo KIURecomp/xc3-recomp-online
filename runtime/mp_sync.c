@@ -44,6 +44,12 @@ typedef struct {
     uint64_t wait_at, join_at, entered_at, previous_exit;
     struct { uint32_t id; uint64_t ns; } finished[MP_STORY_RING];
     uint8_t finishes;
+    // What the game saw while its last event played, logged as it ends (mp_story_share): the buttons of its last
+    // frame, whether they were another member's (taken), whom this game followed, and in how many ticks X was held.
+    uint16_t end_held;
+    uint8_t end_took;
+    char end_with[MP_NAME];
+    uint32_t end_ticks, end_x_ticks;
     int ticks, tut_fought, tut_asked;
     uint32_t tutorial_handoff_map;
     int tutorial_battle;
@@ -1150,6 +1156,14 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         unsigned slot = story.finishes++ % MP_STORY_RING;
         story.finished[slot].id = story.last_id;
         story.finished[slot].ns = now_ns;
+        // A skip ends more than its event: the game also ends the events chained after it, each in a tenth of a
+        // second with nothing held (run cont56: 10077 to 10080 after a skip of 10076, on a game alone). In run cont55
+        // the four party games did so while the solo player's game played 10077 for four and a half minutes, as
+        // the party's bots had pressed X in the last seconds of 10076.
+        rt_log("mp: story event %u ended here after %.1f s; its last frame had %04x held (%s%s%s), X in %u of %u ticks",
+               story.last_id, story.entered_at ? (double)mp_elapsed_ns(now_ns, story.entered_at) / 1e9 : 0.0, story.end_held,
+               story.end_took ? "taken from the member followed" : "this player's own", *story.end_with ? ": following " : "",
+               story.end_with, story.end_x_ticks, story.end_ticks);
     }
     if (flags && playing && !story.played) {
         memcpy(story.before, flags, sizeof story.before);
@@ -1456,6 +1470,13 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
     }
     __atomic_store_n(&story_wait_hud, hud_wait, __ATOMIC_RELAXED);
     if (playing) {
+        uint16_t seen = (uint16_t)input_guest_held();
+        if (new_event) story.end_ticks = story.end_x_ticks = 0;
+        story.end_held = seen;
+        story.end_took = (uint8_t)*take_on;
+        memcpy(story.end_with, story.with, MP_NAME);
+        story.end_ticks++;
+        story.end_x_ticks += (seen >> B_X) & 1;
         story_press(edge);
         me->event_held = btn;
         me->event_follower = *story.with != 0;
