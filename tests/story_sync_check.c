@@ -43,6 +43,10 @@ void kern_fiber_dump(void) {}
 static MpQuests quests_told, quests_of_leader;
 static int quests_told_n, quests_of_leader_given;
 void mp_client_quests(const MpQuests *mine) { quests_told = *mine, quests_told_n++; }
+// mp_game_jump_near: the Skip Travels asked for, and the last one's map.
+static int jumps;
+static uint32_t jumped_map;
+int mp_game_jump_near(Cpu *c, uint64_t g, uint32_t map, const float pos[3]) { return jumps++, jumped_map = map, 1; }
 int mp_client_quests_of(const char *name, MpQuests *out) {
     if (!quests_of_leader_given || strcmp(name, "Starter")) return 0;
     *out = quests_of_leader;
@@ -797,6 +801,29 @@ static void Check_Quest_Sync(void) {
         assert(quests_told_n == told + 1 && quests_told.n == 8);
         assert(mp_quest_done(&quests_told, 8) == (cases[k].states >> 10 == 2) && !mp_quest_done(&quests_told, 7));
         assert(cases[k].tried ? quest_why && strstr(quest_why, "busy") : !quest_why);
+        assert(!jumps && !story.back_at);   // nothing was finished: nothing to go back from
+    }
+    // A followed quest's scene took this game to map 1 from map 4 (as the scenes of quests 120 and 121 took the
+    // members' games from map 19 to 18 in run cont71). While a quest is left to follow it stays; once none is,
+    // and BACK_IDLE_NS has passed, it goes back by Skip Travel. Back on that map near the place, it stays.
+    for (int far = 1; far >= 0; far--) {
+        memset(&story, 0, sizeof story);
+        story.back_at = 1, story.back_map = far ? 4 : 1;
+        story.back_pos[0] = far ? 0.0f : 10.0f;
+        states[0] = 1u << 8 | 1u << 10;
+        quests_of_leader = (MpQuests){.n = 8, .done = {1u << 7}};   // quest 8 is left: the busy attempt keeps it waiting
+        quests_of_leader_given = 1;
+        for (int t = 0; t < 4; t++) clock_ns += 2 * QUESTS_NS, Tick(0, 0);
+        assert(!jumps && story.back_at && !story.back_idle);
+        states[0] = 1u << 8 | 2u << 10;                              // quest 8 finished here: none is left
+        clock_ns += 2 * QUESTS_NS;
+        Tick(0, 0);
+        assert(!jumps && story.back_idle);
+        clock_ns += BACK_IDLE_NS;
+        Tick(0, 0);
+        assert(far ? jumps == 1 && jumped_map == 4 : !jumps);
+        assert(!story.back_at && !story.back_idle);
+        jumps = 0;
     }
     quests_of_leader_given = 0;
     states[0] = 0;

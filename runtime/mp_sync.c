@@ -18,6 +18,8 @@
 #define CATCH_UP_NS 3000000000ull       // between attempts to catch up with a party member who went on
 #define STEPS_GRACE_NS 20000000000ull   // how long the leader's main-story purpose is ahead before a member's game follows it
 #define QUESTS_NS 2000000000ull         // between reads of this game's finished quests (mp_client_quests)
+#define BACK_IDLE_NS 6000000000ull      // with no quest left to follow for this long, a game a quest scene moved goes back
+#define BACK_FAR_M 200.0f               // farther than this from where it was, or on another map, it travels back
 #define JOIN_ASK_NS 500000000ull        // after this long the follower's quest step is finished for it
 // One press of the skip button for a starter who left the scene: a release of SKIP_GAP_NS, then the button held for the
 // rest of SKIP_PULSE_NS. A field event's skip wants a longer hold than a movie's: in run cont64 holds of 1.75 s ended
@@ -42,6 +44,10 @@ typedef struct {
     uint32_t purpose[2];           // this game's main-story purposes, as quest_main last read them in the field
     uint64_t steps_at;             // since when the leader's purposes differ from this game's at the same story point
     uint64_t quests_at;            // the last read of this game's finished quests
+    // Where the first scene quests_follow started took this game from, and since when no quest is left to follow.
+    uint64_t back_at, back_idle;
+    uint32_t back_map;
+    float back_pos[3];
     struct { char name[MP_NAME]; uint32_t event; uint16_t level; } seen[MP_SEEN];   // level: the story point this game last shared with them
     uint16_t level_point;          // this game's story point when the levels were last carried
     uint64_t catch_at;             // the last attempt to catch up with a member who went on
@@ -807,7 +813,8 @@ static void quests_read(uint64_t data, MpQuests *out) {
 // scene ends where the game plays it, and the next attempt goes on after it. Quests 120 and 121 ("Preparing for
 // Battle", "The Hillside Hulk") stayed active on the members' games of every run since the chapter 2 saves: the
 // catch-up had finished the main-story steps that waited for them, and the leader's game had played their last
-// scenes alone. One quest per call; returns the purposes completed.
+// scenes alone. One quest per call; returns the purposes completed, -1 when a quest is left whose purposes could not
+// be completed now (the quest manager busy with its scene), 0 when none is left.
 static int quests_follow(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *own, const MpQuests *lead, const char *leader) {
     uint64_t main_row = quest_row(data, TAB_QST_PURPOSE, story.purpose[1], NULL);
     uint32_t main_via = main_row ? quest_u(main_row + 4, 2) : 0;   // QST_Purpose +4 QuestID
@@ -839,7 +846,7 @@ static int quests_follow(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *own
         if (done)
             rt_log("mp: %s finished quest %u and this game still had it at purpose %u: %d of its purposes are finished here%s%s",
                    leader, quest, at, done, *scene ? ", up to its scene " : "", scene);
-        return done;
+        return done ? done : -1;
     }
     return 0;
 }
@@ -1342,8 +1349,30 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         story.quests_at = now_ns ? now_ns : 1;
         quests_read(data, &own);
         mp_client_quests(&own);
-        if (mine > 0 && mp_client_quests_of(v->party.m[0].name, &lead))
-            quests_follow(c, qm, data, &own, &lead, v->party.m[0].name);
+        int left = mine > 0 && mp_client_quests_of(v->party.m[0].name, &lead) ?
+                       quests_follow(c, qm, data, &own, &lead, v->party.m[0].name) : 0;
+        // A quest's scene plays where the quest has it, often on another map: Quests 120 and 121 took the members'
+        // games from the party on map 19 to map 18 in run cont71. Once no quest is left to follow, a game a scene
+        // moved goes back to where it was before the first followed purpose, by Skip Travel to the landmark nearest
+        // that place.
+        if (left > 0 && !story.back_at) {
+            story.back_map = me->map;
+            memcpy(story.back_pos, me->pos, sizeof story.back_pos);
+        }
+        if (left > 0) story.back_at = now_ns ? now_ns : 1, story.back_idle = 0;
+        else if (left == 0 && story.back_at && !story.back_idle) story.back_idle = now_ns ? now_ns : 1;
+        if (story.back_at && story.back_idle && mp_elapsed_ns(now_ns, story.back_idle) >= BACK_IDLE_NS) {
+            float d = sqrtf(mp_dist2(me->pos, story.back_pos));
+            if (me->map != story.back_map || d > BACK_FAR_M) {
+                int went = mp_game_jump_near(c, g, story.back_map, story.back_pos);
+                char where[64];
+                if (me->map != story.back_map) snprintf(where, sizeof where, "on map %u, and it was on map %u", me->map, story.back_map);
+                else snprintf(where, sizeof where, "%.0f m from where it was", d);
+                rt_log("mp: the quests %s finished are finished here too; their scenes left this game %s: %s", v->party.m[0].name,
+                       where, went ? "back by Skip Travel to the landmark nearest that place" : "no landmark to go back to");
+            }
+            story.back_at = story.back_idle = 0;
+        }
     }
     if (!playing) {
         story.point = now;

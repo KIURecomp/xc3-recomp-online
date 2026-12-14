@@ -1659,6 +1659,15 @@ static int is_down(Cpu *c, uint64_t g, uint32_t h) {
     return st && plat_mem_read(st + HP, &hp, 4) && !hp;
 }
 
+// Skip Travel to the landmark of `map` nearest `pos`, as Follow does; 0 when the map has no landmark to go to.
+int mp_game_jump_near(Cpu *c, uint64_t g, uint32_t map, const float pos[3]) {
+    uint32_t formation = jump_near(g, map, pos);
+    if (!formation) return 0;
+    world_jump(c, g, map, formation);
+    fl.jumped = plat_now_ns();
+    return 1;
+}
+
 static int follow(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
     const MpPose *lead = NULL;
     const char *name = v->party.n ? v->party.m[0].name : "";
