@@ -407,6 +407,18 @@ void mp_pose_put(MpOut *o, const MpPose *p) {
                 mp_put_u8(o, p->chain_outcome.data[index]);
             }
         }
+        // The picker's last outcomes: a u8 mask of the entries present, then each as chain_outcome is.
+        uint8_t past = 0;
+        for (int k = 0; k < MP_CHAIN_PAST; k++) past |= (uint8_t)((p->chain_past[k].status != 0) << k);
+        mp_put_u8(o, past);
+        for (int k = 0; k < MP_CHAIN_PAST; k++) {
+            const MpChainOutcome *q = &p->chain_past[k];
+            if (!q->status) continue;
+            mp_put_u8(o, q->status), put_u16(o, q->ratio), mp_put_u8(o, q->round), mp_put_u8(o, q->pick);
+            mp_put_u32(o, q->tp), mp_put_u32(o, q->gain);
+            if (q->status == 2)
+                for (size_t index = 0; index < sizeof q->data; index++) mp_put_u8(o, q->data[index]);
+        }
         mp_put_u8(o, p->chain_finisher_ready);
         mp_put_u8(o, p->chain_reactivation.round);
         if (p->chain_reactivation.round) {
@@ -566,6 +578,24 @@ int mp_pose_get(MpPose *p, MpIn *in) {
                 p->chain_outcome.data[index] = (uint8_t)mp_get_u8(in);
             }
             if (!p->chain_outcome.data[4] || p->chain_outcome.data[4] > 3 || p->chain_outcome.data[8] > MP_CHARS) return 0;
+        }
+        uint8_t past = (uint8_t)mp_get_u8(in);
+        if (past >> MP_CHAIN_PAST) return 0;
+        for (int k = 0; k < MP_CHAIN_PAST; k++) {
+            MpChainOutcome *q = &p->chain_past[k];
+            if (!(past >> k & 1)) continue;
+            q->status = (uint8_t)mp_get_u8(in);
+            if (!q->status || q->status > 2) return 0;
+            q->ratio = get_u16(in);
+            q->round = (uint8_t)mp_get_u8(in);
+            q->pick = (uint8_t)mp_get_u8(in);
+            q->tp = mp_get_u32(in);
+            q->gain = mp_get_u32(in);
+            if (q->pick % MP_CHAIN_PAST != k || q->round > p->round) return 0;
+            if (q->status == 2) {
+                for (size_t index = 0; index < sizeof q->data; index++) q->data[index] = (uint8_t)mp_get_u8(in);
+                if (!q->data[4] || q->data[4] > 3 || q->data[8] > MP_CHARS) return 0;
+            }
         }
         p->chain_finisher_ready = (uint8_t)mp_get_u8(in);
         if (p->chain_finisher_ready > p->picks) return 0;

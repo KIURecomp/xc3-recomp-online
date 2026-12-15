@@ -162,6 +162,12 @@ own money.
   healer's player revives them as in the single-player game, and they get up when the party wins. The battle is lost
   when the last member's character falls: every member returns to their landmark. A lost story battle does not offer
   the Game Over menu's Retry in a party: the battle starts again when the party walks back to it.
+  A watcher's game whose battle no member is in counts its enemies as defeated, as a field fight there cannot end
+  otherwise. With a story boss in it (FLD_EnemyData CatMain 1) it does so only while a member's story is past its own;
+  at the party's story point the battle is lost there too (`mp: no party member is in this game's fight and its player
+  only watches; ... story boss t495 is in it, so the fight is the party's own: it is lost here, not won for nobody`).
+  In run cont141 the watcher's game entered the story battle alone after the party lost it, won it, and took the
+  party's games on to the next scene.
 - A healing field (Eunie's Healing Ring) heals the characters that stand in it on the game of the player who laid
   it; their own players receive each tick's heal, without the caster's healing bonuses. A lesson that asks a
   player to stand in the field counts them as inside while those heals arrive.
@@ -187,6 +193,9 @@ own money.
   stood at one choice for 60 seconds while the initiator's went past it leaves the Chain Attack, since the choice it
   waits for is no longer in the initiator's pose (run cont67: Bea's game stayed at round 1's first choice for 11
   minutes while the others were in round 3). After 10 seconds of that, the game logs what it waits for.
+  The picker's pose carries the outcomes of its last four choices, so a game that reaches a choice's score after
+  the picker's has gone on still finds it. With only the latest outcome on the pose, every Chain Attack against
+  Ethel and Cammuravi in run cont142 took over three minutes and the members' games left them.
   Click an order card to select it.
   In MMO controls, select a fighter and use its displayed Art 1–3 binding. The picker supplies TP, score,
   damage ratio and reactivation. The result includes each participant's damage and overkill.

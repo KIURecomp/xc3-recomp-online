@@ -569,8 +569,13 @@ static void menu_lesson_release(Cpu *c, uint64_t g, int staged) {
 }
 
 // A member with no playable character watches the party and cannot fight. A fight its own game starts with no party
-// member in it (its story is behind theirs, so its game stages a battle they are long past) would never end, and the
-// catch-up with the party only works in the field. Such a fight ends as a party member's win would.
+// member in it would never end, and the catch-up with the party only works in the field, so it ends as a party
+// member's win would. A fight with a story boss (mp_combat_boss_fight) ends so only when a member's story is past this
+// game's, a battle the party is long past; at the party's own story point it is the party's, still to be won or already
+// lost by them (their games went back to the landmark after a wipe, and the watched character walked this game back
+// into the battle), and this game loses it too (mp_combat_watch_lost): in run cont141 the watcher's game won Ethel and
+// Cammuravi alone and took the party's story past a battle they had lost. A field fight is still won here: in run cont143
+// the watcher's game had two field enemies of the party's fight at the Castle left in its own battle.
 static void spectator_fight(Cpu *c, uint64_t g, const MpPose *me) {
     static MpView view;
     static uint64_t since, looked;
@@ -591,8 +596,25 @@ static void spectator_fight(Cpu *c, uint64_t g, const MpPose *me) {
     if (fought) since = now;
     if (mp_elapsed_ns(now, since) < LESSON_RELEASE_NS) return;
     since = now;
+    uint32_t ahead = 0;
+    for (int k = 0; k < view.peers_n; k++)
+        if (mp_party_find(&view.party, view.peers[k].name) >= 0 && view.peers[k].pose.story > ahead) ahead = view.peers[k].pose.story;
+    uint32_t boss = mp_combat_boss_fight(c, g);
+    if (boss && (!me->story || ahead <= me->story)) {
+        if (!me->story) return;   // this game's story point is not read yet: decided once it is
+        mp_combat_watch_lost();
+        rt_log("mp: no party member is in this game's fight and its player only watches; no member's story is past this "
+               "game's (%u, members up to %u), and story boss t%u is in it, so the fight is the party's own: it is lost "
+               "here, not won for nobody", me->story, ahead, boss);
+        return;
+    }
     int n = mp_combat_defeat_all(c, g);
-    if (n) rt_log("mp: no party member is in this game's fight and its player only watches: %d enemies count as defeated", n);
+    if (n && boss)
+        rt_log("mp: no party member is in this game's fight and its player only watches: %d enemies count as defeated "
+               "(a member's story is at %u, past this game's %u)", n, ahead, me->story);
+    else if (n)
+        rt_log("mp: no party member is in this game's fight and its player only watches: %d enemies count as defeated "
+               "(no story boss is in it)", n);
 }
 
 void mp_tutorials_tick(Cpu *c, uint64_t g, const MpPose *me, int staged) {

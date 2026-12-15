@@ -308,9 +308,21 @@ static void Check_Enemies(void) {
     assert(mp_enemies(address(0), enemies, 1) == 1 && enemies[0].handle == 81);
 }
 
+// Marks the battle actor at 0x2000 as engaged with the player's party or not (mp_actor_in_player_battle: team +0x176,
+// engagement flags +0x185 with bit 43 set, +0x18d with bit 8 clear, status holder +0x38, which points at 0x2100).
+static void engaged(int on) {
+    uint8_t *actor = (uint8_t *)(uintptr_t)address(0x2000);
+    uint64_t flags = on ? (1ull << 40 | 1ull << 43 | 0x20000ull) : 0, none = 0;
+    actor[0x176] = 1;
+    memcpy(actor + 0x185, &flags, sizeof flags);
+    memcpy(actor + 0x18d, &none, sizeof none);
+}
+
 static void Check_Pending_Defeats(void) {
     Cpu cpu = {0};
     static MpView view;
+    has_actor = 1;   // the story enemy is an actor of this game's own battle: a script's floor holds the defeat
+    engaged(1);
     MpPose me = {.map = 1, .story = 1004, .flags = MP_POSE_BATTLE};
     MpEncounter event = {.id = 449, .map = 1, .from = "Owner"};
     view.party.n = 1;
@@ -403,7 +415,18 @@ static void Check_Pending_Defeats(void) {
     *word(0x2200 + HP + 4) = 1;
     mp_enemy_defeated(&cpu, address(0), &event);
     assert(!combat.pending_n && !*word(0x2200 + HP) && combat.last[0].defeated);
+    // A floor above 1 on an enemy this game's party is not fighting (one enemy holding another at its floor until a
+    // party joins, run cont98) is lowered too: the defeat goes through at once.
+    engaged(0);
+    combat.last[0] = (Copy){.handle = live_handle, .type = 449, .hp = 2899, .had_owner = 1};
+    strcpy(combat.last[0].owner, event.from);
+    *word(0x2200 + HP) = 2899;
+    *word(0x2200 + HP + 4) = 2899;
+    mp_enemy_defeated(&cpu, address(0), &event);
+    assert(!combat.pending_n && !*word(0x2200 + HP) && combat.last[0].defeated && *word(0x2200 + HP + 4) == 0);
+    *word(0x2200 + HP + 4) = 0;
     live_handle = 57;
+    has_actor = 0;
 }
 
 static void Check_Suspend(void) {

@@ -275,6 +275,7 @@ typedef struct {
     MpEffect st[MP_NATIVE_STATUS_SLOTS];
 } MpFoe;
 enum { MP_ORDERS = 0x41, MP_PICKS = 16, MP_STORY_RING = 8 };   // offered orders (+0x9e..+0xde), chain picks, story press ring
+enum { MP_CHAIN_PAST = 4 };     // a chain picker's last outcomes a pose carries (MpPose.chain_past)
 enum { MP_PICK_SECONDS = 50 };
 enum { MP_FOES = 16 };   // at most this many enemies of a battle are sent
 // A character of the party that a player holds: party slot, pose, HP and maximum HP as that player's game has them
@@ -348,6 +349,7 @@ typedef struct {
     uint32_t chain_score, chain_damage; // controller's order TP and this client's cumulative damage from its turns
     uint32_t chain_order_tp, chain_art_tp; // visible counters while the controller's Art earns TP
     MpChainOutcome chain_outcome;
+    MpChainOutcome chain_past[MP_CHAIN_PAST];   // the outcomes of this game's last choices as picker, by choice % MP_CHAIN_PAST
     MpChainReactivation chain_reactivation;
     uint8_t chain_finisher_ready;   // pick ordinal that reached the native finisher gate
     uint32_t chain_overkill[2];     // damage and target HP used for the native overkill EXP bonus

@@ -329,6 +329,8 @@ static void wire(void) {
     pose.chain_outcome.round = 1, pose.chain_outcome.pick = 4, pose.chain_outcome.status = 2;
     pose.chain_outcome.tp = 225, pose.chain_outcome.gain = 36;
     pose.chain_outcome.data[0] = 35, pose.chain_outcome.data[4] = 3, pose.chain_outcome.data[8] = 2;
+    pose.chain_past[0] = pose.chain_outcome;
+    pose.chain_past[3] = (MpChainOutcome){.round = 1, .pick = 3, .status = 1, .ratio = 1200, .tp = 180, .gain = 30};
     pose.chain_reactivation.round = 1;
     pose.chain_reactivation.paired = 2, pose.chain_reactivation.group = 1, pose.chain_reactivation.spent = 7;
     pose.chain_finisher_ready = 3;
@@ -390,6 +392,9 @@ static void wire(void) {
           back.chain_outcome.status == 2 && back.chain_outcome.tp == 225 && back.chain_outcome.gain == 36 && !memcmp(back.chain_outcome.data, pose.chain_outcome.data, sizeof back.chain_outcome.data) &&
           back.chain_roster[1] == 16 && back.chain_finisher_ready == 3 && back.chain_reactivation.round == 1 && back.chain_reactivation.fighter[SENA] == 0x82630083 &&
           back.chain_reactivation.paired == 2 && back.chain_reactivation.group == 1 && back.chain_reactivation.spent == 7);
+    CHECK(back.chain_past[0].status == 2 && back.chain_past[0].pick == 4 && !memcmp(back.chain_past[0].data, pose.chain_outcome.data, sizeof back.chain_past[0].data) &&
+          back.chain_past[3].status == 1 && back.chain_past[3].pick == 3 && back.chain_past[3].tp == 180 && back.chain_past[3].gain == 30 &&
+          back.chain_past[3].ratio == 1200 && !back.chain_past[1].status && !back.chain_past[2].status);
     pose.flags &= (uint8_t)~MP_POSE_CHAIN;
     MpOut follower = {0};
     mp_pose_put(&follower, &pose);
@@ -500,6 +505,10 @@ static void wire(void) {
     mut = pose, mut.chain_outcome.status = 3;
     CHECK(pose_rejected(&mut));
     mut = pose, mut.chain_outcome.data[4] = 4;
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.chain_past[1] = (MpChainOutcome){.round = 1, .pick = 2, .status = 1};   // filed under another choice
+    CHECK(pose_rejected(&mut));
+    mut = pose, mut.chain_past[3].status = 3;
     CHECK(pose_rejected(&mut));
     mut = pose, mut.chain_finisher_ready = 4;
     CHECK(pose_rejected(&mut));

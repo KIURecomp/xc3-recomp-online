@@ -1405,6 +1405,17 @@ static uint32_t model_row(uint64_t g, int chr) {
     return 0;
 }
 
+// An enemy's category, FLD_EnemyData's CatMain (column hash murmur3 "CatMain"): 0 for most enemies, 1 for the story's
+// bosses (Ethel's and Cammuravi's Ferronis, Moebius O & P), 2 for Unique Monsters; -1 when the row is not read.
+enum { FLD_ENEMY_DATA = 0xbc, FLD_CAT_MAIN = 0xab8d5038 };
+int mp_foe_category(uint64_t g, uint32_t fld_id) {
+    uint64_t data = mp_game_system(g, SYS_DATA);
+    Table t;
+    if (!data || !fld_id || !table_at(table_data_from(data, FLD_ENEMY_DATA), &t) || fld_id < t.h[2] || fld_id - t.h[2] >= t.h[1]) return -1;
+    Col cat = column(&t, FLD_CAT_MAIN);
+    return cat.size ? (int)cell(&t, fld_id - t.h[2], cat) : -1;
+}
+
 // Localized enemy display name (FLD_EnemyData 0xbc +0x4d -> msg_enemy_name 0x256 +0x06), cached per fld_id.
 typedef struct { uint32_t id; char name[64]; } FoeNameEnt;
 static FoeNameEnt foe_names[64];

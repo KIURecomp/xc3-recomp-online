@@ -100,6 +100,7 @@ typedef struct {
     uint64_t defeat_due_ns;            // when mp_game_defeat_check last let a due defeat through (mp_game_retry_point)
     uint64_t party_down_ns;            // since when every playable character is down in this game's battle (mp_mates_show)
     uint64_t party_down_seen_ns;       //   and when that was last read
+    uint64_t watch_lost_ns;            // when a watcher's fight was found lost (mp_combat_watch_lost)
     uint32_t slot_h[MP_CHARS][3];      // [0] human, [1] active body, [2] recent un-interlinked Ouroboros
     uint64_t slot_old_until[MP_CHARS];
     int16_t slot_actor_idx[MP_CHARS];
@@ -194,6 +195,7 @@ typedef struct {
 typedef struct {
     uint32_t session, local_damage, other_damage;
     MpChainOutcome outcome, received;
+    MpChainOutcome past[MP_CHAIN_PAST];   // this game's last outcomes as picker, by choice (MpPose.chain_past)
     MpChainReactivation reactivation, received_reactivation;
     uint8_t pair_waiting, pair_replay, pair_closed;
     uint32_t hit[MP_FOES], hp[MP_FOES];
@@ -2343,19 +2345,47 @@ static int party_fights_on(void) {
 // update writes -1 after every "not due"), so a defeat due here also starts it, at PARTY_DOWN_TIMER seconds.
 #define PARTY_DOWN_NS (8ull * SEC_NS)
 #define PARTY_DOWN_TIMER 1.0f
+// How long a watcher's fight found lost (mp_combat_watch_lost) keeps the defeat check due: longer than the
+// PARTY_DOWN_TIMER count the check starts, so the defeat goes through.
+#define WATCH_LOST_NS (5ull * SEC_NS)
+
+// A watcher's game in a fight that no party member is in, at the party's own story point (mp_sync.c spectator_fight),
+// loses it as the party's games lose theirs: the defeat check lets a defeat through for WATCH_LOST_NS, and the game-over
+// jump takes it back to its landmark (mp_game_retry_point). Counting the enemies defeated there instead finished a
+// story battle the party had lost: in run cont141, after the party's second wipe against Ethel and Cammuravi, Dee's game
+// entered their battle on its own, counted both defeated, and the party's games followed its story past the battle.
+void mp_combat_watch_lost(void) { combat.watch_lost_ns = plat_now_ns(); }
+
+// The FLD_EnemyData id of a story boss (mp_foe_category 1) in this game's own battle, or 0 when it has none.
+uint32_t mp_combat_boss_fight(Cpu *c, uint64_t g) {
+    Enemy enemies[ENEMY_MAX];
+    int count = mp_enemies(g, enemies, ENEMY_MAX);
+    for (int i = 0; i < count; i++)
+        if (mp_actor_in_player_battle(mp_battle_actor(c, enemies[i].handle)) && mp_foe_category(g, enemies[i].type) == 1) return enemies[i].type;
+    return 0;
+}
+
+static int watch_lost(uint64_t now) {
+    return combat.watch_lost_ns && mp_elapsed_ns(now, combat.watch_lost_ns) < WATCH_LOST_NS;
+}
 
 void mp_game_defeat_check(Cpu *c) {
     uint64_t sys = c->x[0];
     if (!(rt_call(c, MOD_MAIN_BASE + 0x19d9c8, 2, c->x[0], c->x[1]) & 1)) {
         uint64_t now = plat_now_ns();
-        if (!mp_on || !combat.in_party_multi || !combat.party_down_ns || party_fights_on() ||
-            mp_elapsed_ns(now, combat.party_down_seen_ns) >= SEC_NS || mp_elapsed_ns(now, combat.party_down_ns) < PARTY_DOWN_NS)
+        int watch = mp_on && combat.in_party_multi && mp_game_spectating() && watch_lost(now);
+        if (!watch && (!mp_on || !combat.in_party_multi || !combat.party_down_ns || party_fights_on() ||
+                       mp_elapsed_ns(now, combat.party_down_seen_ns) >= SEC_NS || mp_elapsed_ns(now, combat.party_down_ns) < PARTY_DOWN_NS))
             return;
         static uint64_t said;
         if (mp_elapsed_ns(now, said) >= 30 * SEC_NS) {
             said = now;
-            rt_log("mp: every playable character of the party has been down for %.0f s and only a hero stands: the battle "
-                   "is lost here", mp_elapsed_ns(now, combat.party_down_ns) / 1e9);
+            if (watch)
+                rt_log("mp: this player only watches and no party member is in this game's fight, which is at the party's own "
+                       "story point: the battle is lost here");
+            else
+                rt_log("mp: every playable character of the party has been down for %.0f s and only a hero stands: the battle "
+                       "is lost here", mp_elapsed_ns(now, combat.party_down_ns) / 1e9);
         }
         combat.defeat_due_ns = now;
         float timer = 0;
@@ -2372,8 +2402,8 @@ void mp_game_defeat_check(Cpu *c) {
     // fought on. The whole party down (PARTY_DOWN_NS) still ends its battle as everywhere.
     if (mp_on && combat.in_party_multi && mp_game_spectating()) {
         uint64_t now = plat_now_ns();
-        int lost = combat.party_down_ns && mp_elapsed_ns(now, combat.party_down_seen_ns) < SEC_NS &&
-                   mp_elapsed_ns(now, combat.party_down_ns) >= PARTY_DOWN_NS;
+        int lost = watch_lost(now) || (combat.party_down_ns && mp_elapsed_ns(now, combat.party_down_seen_ns) < SEC_NS &&
+                                       mp_elapsed_ns(now, combat.party_down_ns) >= PARTY_DOWN_NS);
         if (!lost) {
             static uint64_t said;
             if (mp_elapsed_ns(now, said) >= 30 * SEC_NS) {
@@ -3523,8 +3553,18 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         me->chain_cur[1] = choosing ? cur_pos : 0xff;
         if (chain_result.session != me->chain_session) chain_result = (ChainResult){.session = me->chain_session};
         if (chooser && chain_has_outcome(&chooser->chain_outcome)) chain_result.received = chooser->chain_outcome;
+        // The picker's pose carries its last outcomes too: a game still in the score phase of an earlier choice takes
+        // its own from there. With only the latest outcome on the pose, a member's game that reached that phase after
+        // the picker's had moved to the next choice waited for an outcome that never came: in run cont142 Bea's and
+        // Cal's games stood at round 1 choice 2 (phase 105) while Ann's was at choice 3, every Chain Attack against
+        // Ethel and Cammuravi took over three minutes, each of Ann's choices waiting out CHAIN_STALL_NS, and the
+        // members' games left them.
+        for (int k = 0; chooser && !chain_has_outcome(&chain_result.received) && k < MP_CHAIN_PAST; k++)
+            if (chain_has_outcome(&chooser->chain_past[k])) chain_result.received = chooser->chain_past[k];
         if (chooser && chooser->chain_reactivation.round == ch.round) chain_result.received_reactivation = chooser->chain_reactivation;
         me->chain_outcome = chain_result.outcome;
+        if (chain_result.outcome.status) chain_result.past[chain_result.outcome.pick % MP_CHAIN_PAST] = chain_result.outcome;
+        memcpy(me->chain_past, chain_result.past, sizeof me->chain_past);
         me->chain_reactivation = chain_result.reactivation;
         int shared = me->chain_session && ch.round && idx >= 0 && v->party.n > 1 && !ch.aborted;
         chain_result.controller = shared && who >= 0 ? (who == idx ? 1 : -1) : 0;

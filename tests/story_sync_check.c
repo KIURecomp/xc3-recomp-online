@@ -87,6 +87,9 @@ uint32_t mp_body_of(uint64_t g, int slot) { return 1; }
 // The story point the scene of Check_Catch_Up_Bound sets (evt.bdat), 0 for every other scene.
 static uint32_t scene_sets;
 uint32_t mp_event_story_set(uint64_t g, const char *event) { return event && !strcmp(event, "sq000106f") ? scene_sets : 0; }
+// No scene here links to another, and no event sets a story point between two others (no evt.bdat in this test).
+uint32_t mp_event_link(uint64_t g, const char *event, uint32_t *self, char *out, size_t size) { *self = 0; return 0; }
+uint32_t mp_event_setting(uint64_t g, uint32_t after, uint32_t upto, char *out, size_t size) { return 0; }
 static int spectating;
 int mp_game_spectating(void) { return spectating; }
 void mp_entity_place(Cpu *c, uint64_t g, uint32_t body, const float pos[3], float yaw, float alpha, int move) { placements++; }
@@ -806,8 +809,10 @@ static void Check_Quest_Sync(void) {
         assert(cases[k].tried ? quest_why && strstr(quest_why, "busy") : !quest_why);
         assert(!jumps && !story.back_at);   // nothing was finished: nothing to go back from
     }
-    // A purpose whose task is on the player's own items (QST_Task type 7, Collect) is left to the player: no attempt,
-    // and the quest is not one left to follow (quest 120's gathering and registering, run cont73).
+    // A side quest's purpose is finished as the leader's game finished it whatever its task (QUEST_PARTY): a task on
+    // the player's own items (QST_Task type 7, Collect) is tried as the others are (quest 125's hand-in in run cont139,
+    // quest 120's card in run cont140). A task of a type not known here (12 and up) is left to the player: no attempt,
+    // and the quest is not one left to follow.
     {
         static uint8_t tasks[0x40 + 0x40];
         static uint64_t tasks_object[4];
@@ -821,14 +826,18 @@ static void Check_Quest_Sync(void) {
         tasks_object[3] = (uintptr_t)tasks;
         slots[TAB_QST_TASK] = (uintptr_t)tasks_object;
         memcpy(prows + 0x10 + 6, (uint16_t[]){1}, 2);                         // purpose 101: task 1
-        memset(&story, 0, sizeof story);
-        states[0] = 1u << 8 | 1u << 10;
-        quests_of_leader = (MpQuests){.n = 8, .done = {1u << 7}};
-        quests_of_leader_given = 1;
-        quest_why = NULL, logged = NULL;
-        clock_ns += 2 * QUESTS_NS;
-        Tick(0, 0);
-        assert(!quest_why && logged && strstr(logged, "left to this player") && !story.back_at);
+        for (int unknown = 0; unknown < 2; unknown++) {
+            tasks[0x40 + 5] = unknown ? 12 : 7;
+            memset(&story, 0, sizeof story);
+            states[0] = 1u << 8 | 1u << 10;
+            quests_of_leader = (MpQuests){.n = 8, .done = {1u << 7}};
+            quests_of_leader_given = 1;
+            quest_why = NULL, logged = NULL;
+            clock_ns += 2 * QUESTS_NS;
+            Tick(0, 0);
+            if (unknown) assert(!quest_why && logged && strstr(logged, "left to this player") && !story.back_at);
+            else assert(quest_why && strstr(quest_why, "busy") && !(logged && strstr(logged, "left to this player")));
+        }
         memcpy(prows + 0x10 + 6, (uint16_t[]){0}, 2);
         slots[TAB_QST_TASK] = tasks_before;
     }
@@ -1130,7 +1139,7 @@ static void Check_Story_Hero(void) {
     uint16_t *ids = (uint16_t *)(uintptr_t)(build_data + PC_PARTY_IDS);
     *(uint64_t *)(uintptr_t)(build_data + PC_PARTY_CNT) = 2;
     ids[0] = 1;
-    ids[1] = mirrored_hero = 29;
+    ids[1] = hero_seen = 29;   // the holder's Hero, last written here by mp_builds_share
     own_hero = 16;
     hero_swapped = 1;
     mp_game_save(1);
