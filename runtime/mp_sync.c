@@ -1445,7 +1445,9 @@ static int member_event_played(uint32_t id, uint64_t now_ns) {
 // watcher's game finished purpose 89 later with no scene, and Cal's player rested once Ann's story had gone on. The
 // game sets the point from the scene's own script (main+0x4207b8 calls the setter main+0x303618), so a scene asked
 // for here moves this game's story as the member's did; a scene that sets no later point, or a scene this game's own
-// trigger starts within SCENE_ASK_NS of the join, is left alone. Returns whether it asked.
+// trigger starts within SCENE_ASK_NS of the join, is left alone. behind: 0 for the scene of a join, 1 for a scene a
+// member's game went past (scene_catch_up), 2 for such a scene that a gimmick starts, on a watcher's game. Returns
+// whether it asked.
 static int scene_ask(Cpu *c, uint64_t g, uint64_t events, const char *event, const char *member, int behind) {
     uint32_t sets = mp_event_story_set(g, event);
     uint64_t first = events ? world_rd64(events + 0xb48 + 0x58) : 0, end = events ? world_rd64(events + 0xb48 + 0x60) : 0;
@@ -1460,7 +1462,11 @@ static int scene_ask(Cpu *c, uint64_t g, uint64_t events, const char *event, con
         return 0;
     }
     scene_request(c, g, events, event);
-    if (behind)
+    if (behind == 2)
+        rt_log("mp: %s's game went on past the scene %s, which a gimmick starts; this player only watches, and the "
+               "watched character walks into no trigger of this game's: the scene sets point %u of the story, after this "
+               "game's %u, so this game asks to play it", member, event, sets, story.point);
+    else if (behind)
         rt_log("mp: %s's game went on past the scene %s, which no quest purpose calls and no gimmick starts; it sets "
                "point %u of the story, after this game's %u, so this game asks to play it", member, event, sets, story.point);
     else
@@ -1473,7 +1479,10 @@ static int scene_ask(Cpu *c, uint64_t g, uint64_t events, const char *event, con
 // Rest can play several, a story point each, and in run cont136 Ann's game, skipping them, went from point 1208 to 1212
 // in a second while the members' games were still in the first. This game asks for the scene that sets its next
 // point (evt.bdat, mp_event_setting), one at a time and never past the member's point, as scene_ask does for a joined
-// scene. A scene a quest purpose calls or a gimmick starts is left to them (quest_step_complete, gimmick_share).
+// scene. A scene a quest purpose calls or a gimmick starts is left to them (quest_step_complete, gimmick_share), but a
+// watcher's game asks for a gimmick's scene too: the watched character stands wherever its holder's game puts it. In
+// run cont138 Dee's game was brought to Ann for ev04180100, whose gimmick loaded the scene, but Taion was put back
+// where Bea stood before it began; the game dropped it and Dee's story stayed at point 1213 while the party's went on.
 static void scene_catch_up(Cpu *c, uint64_t g, uint64_t events, const char *member, uint32_t upto, uint64_t now_ns) {
     char name[64];
     if (story.link_due || mp_elapsed_ns(now_ns, story.link_req_at) < LINK_HOLD_NS) return;   // story_link goes first
@@ -1484,10 +1493,15 @@ static void scene_catch_up(Cpu *c, uint64_t g, uint64_t events, const char *memb
     story.catch_scene_at = now_ns;
     uint64_t data = mp_game_system(g, SYS_DATA);
     GimmickFound f;
-    if (!data || quest_calls(data, name) || gimmick_find(c, g, name, &f)) {
+    int quest = data && quest_calls(data, name), gimmick = data && !quest && gimmick_find(c, g, name, &f);
+    if (gimmick && mp_game_spectating()) {
+        scene_ask(c, g, events, name, member, 2);
+        return;
+    }
+    if (!data || quest || gimmick) {
         if (!again)
             rt_log("mp: %s is at a later point of the story; the scene %s sets this game's next one (%u), and %s starts it here",
-                   member, name, sets, !data ? "nothing readable" : quest_calls(data, name) ? "a quest step" : "a gimmick");
+                   member, name, sets, !data ? "nothing readable" : quest ? "a quest step" : "a gimmick");
         return;
     }
     scene_ask(c, g, events, name, member, 1);
