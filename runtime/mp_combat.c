@@ -97,6 +97,7 @@ typedef struct {
     uint64_t mates_up_ns;              // when mp_mates_show last found one
     char joint_why[MP_SEEN][64];       // for each member mp_mates_show last saw: why their fight counts or not here
     int joint_n;                       //   (for the log of a defeat the party's fight did not hold, mp_game_defeat_check)
+    uint64_t defeat_due_ns;            // when mp_game_defeat_check last let a due defeat through (mp_game_retry_point)
     uint32_t slot_h[MP_CHARS][3];      // [0] human, [1] active body, [2] recent un-interlinked Ouroboros
     uint64_t slot_old_until[MP_CHARS];
     int16_t slot_actor_idx[MP_CHARS];
@@ -2332,6 +2333,7 @@ void mp_game_defeat_check(Cpu *c) {
         // other three fought on, and nothing in the logs said why the party's fight no longer held it.
         static uint64_t said;
         uint64_t now = plat_now_ns();
+        combat.defeat_due_ns = now;
         if (mp_on && combat.in_party_multi && mp_elapsed_ns(now, said) >= 2 * SEC_NS) {
             said = now;
             char members[MP_SEEN * 68] = "";
@@ -2361,9 +2363,21 @@ void mp_game_defeat_check(Cpu *c) {
 // member's game goes back to its landmark, as after any other lost battle, and the battle starts again when the party
 // walks back to it.
 void mp_game_retry_point(Cpu *c) {
-    if (!mp_on || !combat.in_party_multi || !(c->x[8] & 0xffff)) return;
-    static uint64_t logged;
+    if (!mp_on || !combat.in_party_multi) return;
     uint64_t now = plat_now_ns();
+    // Every jump back to the landmark in a party is said, with how long ago the battle's defeat check last let a
+    // defeat through: a jump with no defeat due just before it comes from elsewhere (in run cont118, a member's game
+    // jumped seconds after its characters fell off a ledge in the party's fight).
+    static uint64_t jump_said;
+    if (mp_elapsed_ns(now, jump_said) >= 5 * SEC_NS) {
+        jump_said = now;
+        double due = combat.defeat_due_ns ? mp_elapsed_ns(now, combat.defeat_due_ns) / 1e9 : -1.0;
+        rt_log("mp: the game-over jump starts here (retry point %u); the defeat check last let a defeat through %s%.1f s ago; "
+               "members' characters standing %#x, last seen %.1f s ago", (unsigned)(c->x[8] & 0xffff), due < 0 ? "never, " : "",
+               due < 0 ? 0.0 : due, combat.mates_up, combat.mates_up_ns ? mp_elapsed_ns(now, combat.mates_up_ns) / 1e9 : -1.0);
+    }
+    if (!(c->x[8] & 0xffff)) return;
+    static uint64_t logged;
     if (mp_elapsed_ns(now, logged) >= 5 * SEC_NS) {
         rt_log("mp: the party lost a story battle (retry point %u): back to the landmark with the party, without the Game Over menu", (unsigned)(c->x[8] & 0xffff));
         logged = now;
