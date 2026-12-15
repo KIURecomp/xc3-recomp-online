@@ -599,19 +599,21 @@ static void spectator_fight(Cpu *c, uint64_t g, const MpPose *me) {
     uint32_t ahead = 0;
     for (int k = 0; k < view.peers_n; k++)
         if (mp_party_find(&view.party, view.peers[k].name) >= 0 && view.peers[k].pose.story > ahead) ahead = view.peers[k].pose.story;
-    uint32_t boss = mp_combat_boss_fight(c, g);
-    if (boss && (!me->story || ahead <= me->story)) {
-        if (!me->story) return;   // this game's story point is not read yet: decided once it is
+    // This game's story point as mp_story_share last read it: the pose comes here before mp_story_share fills its
+    // story, which says 0 (run cont143: "past this game's 0" in every watcher's fight).
+    uint32_t point = story.point, boss = mp_combat_boss_fight(c, g);
+    if (boss && (!point || ahead <= point)) {
+        if (!point) return;   // this game's story point is not read yet: decided once it is
         mp_combat_watch_lost();
         rt_log("mp: no party member is in this game's fight and its player only watches; no member's story is past this "
                "game's (%u, members up to %u), and story boss t%u is in it, so the fight is the party's own: it is lost "
-               "here, not won for nobody", me->story, ahead, boss);
+               "here, not won for nobody", point, ahead, boss);
         return;
     }
     int n = mp_combat_defeat_all(c, g);
     if (n && boss)
         rt_log("mp: no party member is in this game's fight and its player only watches: %d enemies count as defeated "
-               "(a member's story is at %u, past this game's %u)", n, ahead, me->story);
+               "(a member's story is at %u, past this game's %u)", n, ahead, point);
     else if (n)
         rt_log("mp: no party member is in this game's fight and its player only watches: %d enemies count as defeated "
                "(no story boss is in it)", n);
