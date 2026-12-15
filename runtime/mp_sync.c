@@ -668,11 +668,14 @@ static int quest_same_event(const char *a, const char *b) {
 // scene tq002002f, and Bea's and Cal's games stayed at that purpose with the scene unplayed.
 #define QUEST_SAFE (1u << 0 | 1u << 2 | 1u << 4 | 1u << 5 | 1u << 10 | 1u << 11)
 #define QUEST_ALL 0xfffu                                      // a spectator's main-story steps
-// A side quest the leader finished: all but the tasks on the player's own items (hand over, gather, register on a
-// Collectopaedia Card). Quest 120 is the Collectopaedia lesson quest: forced through its gathering and registering
-// in run cont73, it left the members' games in lesson 19, whose step "register on the card" no card of theirs could
-// take, with the menu held open.
-#define QUEST_NOT_ITEMS (QUEST_ALL & ~(1u << 6 | 1u << 7 | 1u << 8))
+// A side quest the leader finished or went on in: every task type. What the leader's game counts is the party's: in run
+// cont139 Ann's game handed over quest 125's three Yellowgrove Kelp Mushrooms, and the members' games, which played the
+// hand-in talk sq000601f with her, kept the quest open after the story had gone on, as their own count was short; in
+// run cont140, with gathering forced and registering not, quest 120 waited on the members' games for items to register
+// on Roald's Collectopaedia Card that they never had. A purpose may start a lesson (quest 120's purpose 723 starts
+// lesson 19, whose step "register on the card" held the menu open in run cont73): nothing is forced while one is on
+// screen (mp_story_share), and the card's own progress stays each player's.
+#define QUEST_PARTY QUEST_ALL
 static int quest_type_forced(uint32_t types, uint32_t type) { return type < 32 && (types >> type & 1); }
 
 // Whether a purpose has a counted task whose type is not in `types`.
@@ -838,17 +841,39 @@ static int quest_state(uint64_t data, uint32_t quest) {
     return flag ? (int)(quest_u(data + FLAGS_2BIT + (flag >> 4) * 4ull, 4) >> ((flag & 15) * 2) & 3) : -1;
 }
 
-// This game's finished quests, for the party (mp_client_quests).
-static void quests_read(uint64_t data, MpQuests *out) {
+// Whether every counted task of an active quest's current purpose is finished (none left: the purpose waits for its
+// event). Task +0x3c is its branch (0: not counted), +0x40 the index of its flag at data +0x8700 (0xff: finished).
+static int quest_entry_ready(uint64_t data, uint64_t entry) {
+    for (int k = 0; k < 4; k++) {
+        uint64_t t = world_rd64(entry + 0x10 + 8ull * k);
+        if (t && quest_u(t + 0x3c, 4) && quest_u(data + 0x8700 + quest_u(t + 0x40, 4), 1) != 0xff) return 0;
+    }
+    return 1;
+}
+
+// This game's finished quests and the purposes of its active ones, for the party (mp_client_quests).
+static void quests_read(uint64_t qm, uint64_t data, MpQuests *out) {
     uint64_t obj = world_rd64(data + 0x23a000 + 0x1480 + 8ull * TAB_QST_LIST), t = obj ? world_rd64(obj + 0x18) : 0;
     uint32_t rows = quest_u(t ? t + 0xc : 0, 4), first = quest_u(t ? t + 0x10 : 0, 4);
     memset(out->done, 0, sizeof out->done);
+    memset(out->active, 0, sizeof out->active);
     out->n = 0;
+    out->active_n = 0;
     if (!rows || !first) return;
     uint32_t last = first + rows - 1;
     out->n = (uint16_t)(last > MP_QUESTS_MAX ? MP_QUESTS_MAX : last);
     for (uint32_t q = first; q <= out->n; q++)
         if (quest_state(data, q) == 2) out->done[(q - 1) / 8] |= (uint8_t)(1u << ((q - 1) % 8));
+    for (uint64_t node = world_rd64(qm + 0x70), guard = 0; node && guard < 1024 && out->active_n < MP_QUESTS_ACTIVE;
+         node = world_rd64(node), guard++) {
+        uint64_t entry = node + 0x18;
+        uint32_t quest = quest_u(entry, 4), at = quest_u(entry + 8, 4);
+        if (!quest || quest > 0xffff || !at || at > 0xffff || quest_state(data, quest) != 1) continue;
+        out->active[out->active_n].quest = (uint16_t)quest;
+        out->active[out->active_n].purpose = (uint16_t)at;
+        out->active[out->active_n].ready = (uint8_t)quest_entry_ready(data, entry);
+        out->active_n++;
+    }
 }
 
 // A quest the party leader's game has finished and this member's game still has active (state 1) is finished here
@@ -875,7 +900,7 @@ static int quests_follow(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *own
         const char *scene = "";
         for (uint32_t p = at; p && p < 0x7530 && steps < QUEST_STEPS_MAX;) {
             uint64_t prow = quest_row(data, TAB_QST_PURPOSE, p, &strings);
-            if (!prow || quest_purpose_beyond(data, p, QUEST_NOT_ITEMS)) break;   // the player's own items from here
+            if (!prow || quest_purpose_beyond(data, p, QUEST_PARTY)) break;
             path[steps++] = p;
             uint32_t name = quest_u(prow + 0xa, 4);
             if (name) {
@@ -887,18 +912,87 @@ static int quests_follow(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *own
         if (!steps) {
             static uint32_t said_quest, said_at;
             if (said_quest != quest || said_at != at)
-                rt_log("mp: %s finished quest %u; this game has it at purpose %u, whose task is on the player's own items "
-                       "(to hand over, gather or register): left to this player", leader, quest, at);
+                rt_log("mp: %s finished quest %u; this game has it at purpose %u, whose row could not be read or "
+                       "which has a task of a kind not known here: left to this player", leader, quest, at);
             said_quest = quest, said_at = at;
             continue;
         }
         char what[64];
         snprintf(what, sizeof what, "quest %u, which %s finished", quest, leader);
-        int whole = 0, done = quest_path_finish(c, qm, data, entry, path, steps, QUEST_NOT_ITEMS, what, &whole);
+        int whole = 0, done = quest_path_finish(c, qm, data, entry, path, steps, QUEST_PARTY, what, &whole);
         if (done)
             rt_log("mp: %s finished quest %u and this game still had it at purpose %u: %d of its purposes are finished here%s%s",
                    leader, quest, at, done, *scene ? ", up to its scene " : "", scene);
         return done ? done : -1;
+    }
+    return 0;
+}
+
+// A side quest active on this game and the leader's, which the leader's game took past this game's purpose, or whose
+// tasks it finished at the same purpose: this game's purposes up to there are finished too (one scene at a time, as
+// quests_follow does), through every task type (QUEST_PARTY). The party plays its quests together, and what the
+// leader's game counts is the party's: in run cont139 Ann's game counted quest 125's mushrooms, a field trigger played
+// its hand-in talk sq000601f on every game, and on the members' games, whose own count was short, the talk finished
+// nothing. The leader's state must read the same twice in a row (QUESTS_NS apart) before this game follows it: its own
+// play gets that long to get there. One quest per call; returns the purposes completed.
+static int quests_progress(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *lead, const char *leader) {
+    static struct { uint16_t quest, purpose, at; uint8_t ready; } held, told;
+    uint64_t main_row = quest_row(data, TAB_QST_PURPOSE, story.purpose[1], NULL);
+    uint32_t main_via = main_row ? quest_u(main_row + 4, 2) : 0;   // QST_Purpose +4 QuestID
+    for (uint64_t node = world_rd64(qm + 0x70), guard = 0; node && guard < 1024; node = world_rd64(node), guard++) {
+        uint64_t entry = node + 0x18;
+        uint32_t quest = quest_u(entry, 4), at = quest_u(entry + 8, 4);
+        uint64_t row = quest_row(data, TAB_QST_LIST, quest, NULL);
+        if (!row || quest_u(row + 6, 1) == 0 || quest == main_via || quest_state(data, quest) != 1) continue;
+        if (mp_quest_done(lead, quest)) continue;   // quests_follow's
+        int li = -1;
+        for (int i = 0; i < lead->active_n && li < 0; i++)
+            if (lead->active[i].quest == quest) li = i;
+        if (li < 0) continue;
+        uint32_t to = lead->active[li].purpose;
+        int ready = lead->active[li].ready;
+        if (to == at && (!ready || quest_entry_ready(data, entry))) continue;
+        // `to` must lie ahead on this game's way through the quest (QST_Purpose +8, the next purpose).
+        int ahead = 0;
+        for (uint32_t p = at, n = 0; p && p < 0x7530 && n < QUEST_STEPS_MAX && !ahead; n++) {
+            uint64_t prow = quest_row(data, TAB_QST_PURPOSE, p, NULL);
+            ahead = p == to;
+            p = prow ? quest_u(prow + 8, 2) : 0;
+        }
+        if (!ahead) continue;
+        if (held.quest != quest || held.purpose != to || held.at != at || held.ready != ready) {
+            held.quest = (uint16_t)quest, held.purpose = (uint16_t)to, held.at = (uint16_t)at, held.ready = (uint8_t)ready;
+            return 0;
+        }
+        uint32_t path[QUEST_STEPS_MAX];
+        int steps = 0;
+        uint64_t strings = 0;
+        const char *scene = "";
+        for (uint32_t p = at; p && p < 0x7530 && steps < QUEST_STEPS_MAX && (p != to || ready);) {
+            uint64_t prow = quest_row(data, TAB_QST_PURPOSE, p, &strings);
+            if (!prow) break;
+            path[steps++] = p;
+            uint32_t name = quest_u(prow + 0xa, 4);
+            if (name) {
+                scene = (const char *)(uintptr_t)(strings + quest_u(strings + 0x28, 4) + name);
+                break;
+            }
+            if (p == to) break;
+            p = quest_u(prow + 8, 2);
+        }
+        char what[64];
+        snprintf(what, sizeof what, "quest %u, which %s went on in", quest, leader);
+        int whole = 0, done = steps ? quest_path_finish(c, qm, data, entry, path, steps, QUEST_PARTY, what, &whole) : 0;
+        if (done)
+            rt_log("mp: %s's game has quest %u at purpose %u%s and this game had it at %u: %d of its purposes are finished "
+                   "here%s%s", leader, quest, to, ready ? " with its tasks done" : "", at, done, *scene ? ", up to its scene " : "", scene);
+        else if (told.quest != quest || told.purpose != to || told.at != at) {
+            told = held;
+            rt_log("mp: %s's game has quest %u at purpose %u%s and this game at %u, whose purposes could not be finished "
+                   "here now", leader, quest, to, ready ? " with its tasks done" : "", at);
+        }
+        held.quest = 0;
+        return done;
     }
     return 0;
 }
@@ -956,7 +1050,7 @@ static int quest_step_complete(Cpu *c, uint64_t g, const char *event, uint32_t u
 // Completes the purposes `path` (`steps` of them) of the active quest `entry`, from its current one: every task of a
 // purpose is finished through branch A with the game's own quest code, and the game then moves the quest on as after
 // the player's own play (the last purpose's CallEventA, when it has one, is queued for the game to play). Only the
-// task types in `types` (QUEST_SAFE, QUEST_ALL, QUEST_NOT_ITEMS) are finished. `*whole` is set when every purpose
+// task types in `types` (QUEST_SAFE, QUEST_ALL, QUEST_PARTY) are finished. `*whole` is set when every purpose
 // was completed; the return is how many were.
 static int quest_path_finish(Cpu *c, uint64_t qm, uint64_t data, uint64_t entry, const uint32_t *path, int steps,
                              uint32_t types, const char *event, int *whole) {
@@ -1598,15 +1692,18 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         static MpQuests own, lead;
         uint64_t qm = quest_sys;
         story.quests_at = now_ns ? now_ns : 1;
-        quests_read(data, &own);
+        quests_read(qm, data, &own);
         mp_client_quests(&own);
         // A lesson on screen goes first, for the quests and for the way back: finishing quest 120 started lesson 19
         // (the Quests menu) on the members' games in run cont73, and the Skip Travel in the middle of it left the
         // lesson waiting for a menu X no longer opened.
         uint16_t lesson_id = 0, lesson_step = 0;
         int in_lesson = active_lesson(g, &lesson_id, &lesson_step) != 0;
-        int left = !in_lesson && mine > 0 && mp_client_quests_of(v->party.m[0].name, &lead) ?
-                       quests_follow(c, qm, data, &own, &lead, v->party.m[0].name) : 0;
+        int left = 0;
+        if (!in_lesson && mine > 0 && mp_client_quests_of(v->party.m[0].name, &lead)) {
+            left = quests_follow(c, qm, data, &own, &lead, v->party.m[0].name);
+            if (!left) left = quests_progress(c, qm, data, &lead, v->party.m[0].name);
+        }
         // A quest's scene plays where the quest has it, often on another map: Quests 120 and 121 took the members'
         // games from the party on map 19 to map 18 in run cont71. Once no quest is left to follow, a game a scene
         // moved goes back to where it was before the first followed purpose, by Skip Travel to the landmark nearest

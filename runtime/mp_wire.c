@@ -230,6 +230,13 @@ void mp_quests_put(MpOut *out, const MpQuests *quests) {
     uint16_t n = quests->n > MP_QUESTS_MAX ? MP_QUESTS_MAX : quests->n;
     put_u16(out, n);
     for (int i = 0; i < (n + 7) / 8; i++) mp_put_u8(out, quests->done[i]);
+    uint8_t active = quests->active_n > MP_QUESTS_ACTIVE ? MP_QUESTS_ACTIVE : quests->active_n;
+    mp_put_u8(out, active);
+    for (int i = 0; i < active; i++) {
+        put_u16(out, quests->active[i].quest);
+        put_u16(out, quests->active[i].purpose);
+        mp_put_u8(out, quests->active[i].ready);
+    }
 }
 
 int mp_quests_get(MpQuests *quests, MpIn *in) {
@@ -237,6 +244,14 @@ int mp_quests_get(MpQuests *quests, MpIn *in) {
     if (quests->n > MP_QUESTS_MAX) return 0;
     memset(quests->done, 0, sizeof quests->done);
     for (int i = 0; i < (quests->n + 7) / 8; i++) quests->done[i] = (uint8_t)mp_get_u8(in);
+    quests->active_n = (uint8_t)mp_get_u8(in);
+    if (quests->active_n > MP_QUESTS_ACTIVE) return 0;
+    memset(quests->active, 0, sizeof quests->active);
+    for (int i = 0; i < quests->active_n; i++) {
+        quests->active[i].quest = get_u16(in);
+        quests->active[i].purpose = get_u16(in);
+        quests->active[i].ready = (uint8_t)mp_get_u8(in);
+    }
     return mp_get_done(in);
 }
 

@@ -1089,7 +1089,8 @@ void mp_client_tutorial_step(uint16_t tutorial, uint16_t step) {
 void mp_client_quests(const MpQuests *mine) {
     uint64_t now = plat_now_ns();
     plat_mutex_lock(&lock);
-    int changed = mine->n != quests_sent.n || memcmp(mine->done, quests_sent.done, sizeof mine->done);
+    int changed = mine->n != quests_sent.n || memcmp(mine->done, quests_sent.done, sizeof mine->done) ||
+                  mine->active_n != quests_sent.active_n || memcmp(mine->active, quests_sent.active, sizeof mine->active);
     if (view.link == MP_LINK_UP && view.party.n > 1 && !dead && mine->n &&
         (changed || !quests_sent_ns || now - quests_sent_ns >= 30 * 1000000000ull)) {
         MpOut out = {0};

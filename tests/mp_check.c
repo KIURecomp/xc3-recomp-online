@@ -1406,14 +1406,18 @@ static void tutorial_actions(PlatSock peer, const MpParty *party) {
     CHECK(mp_client_tutorial_passed(7, 3, "Alice", NULL) && !mp_client_tutorial_passed(6, 0, NULL, NULL) && !mp_client_tutorial_passed(0, 0, NULL, NULL));
 
     // Finished quests: Dana's go to the party with her name; Alice's are kept by name.
-    MpQuests mine = {.n = 300};
+    MpQuests mine = {.n = 300, .active_n = 2};
     mine.done[0] = 0x05, mine.done[36] = 0x01;   // quests 1, 3 and 289
+    mine.active[0].quest = 125, mine.active[0].purpose = 743, mine.active[0].ready = 1;
+    mine.active[1].quest = 120, mine.active[1].purpose = 722;
     mp_client_quests(&mine);
     CHECK(expect(peer, MP_QUESTS));
     in = (MpIn){rbuf, rbuf + rn, 0};
     MpQuests heard = {0};
     mp_get_str(&in, heard.from);
     CHECK(mp_quests_get(&heard, &in) && heard.n == 300 && !strcmp(heard.from, "Dana"));
+    CHECK(heard.active_n == 2 && heard.active[0].quest == 125 && heard.active[0].purpose == 743 && heard.active[0].ready == 1 &&
+          heard.active[1].quest == 120 && heard.active[1].purpose == 722 && !heard.active[1].ready);
     CHECK(mp_quest_done(&heard, 1) && !mp_quest_done(&heard, 2) && mp_quest_done(&heard, 3) && mp_quest_done(&heard, 289) &&
           !mp_quest_done(&heard, 290) && !mp_quest_done(&heard, 0) && !mp_quest_done(&heard, 301));
     MpQuests alices = {.n = 120};
@@ -1427,6 +1431,10 @@ static void tutorial_actions(PlatSock peer, const MpParty *party) {
     CHECK(have && got.n == 120 && mp_quest_done(&got, 120) && !mp_quest_done(&got, 119) && !mp_client_quests_of("Dana", &got));
     out.n = 0;
     mp_put_u8(&out, (MP_QUESTS_MAX + 1) & 0xff), mp_put_u8(&out, (MP_QUESTS_MAX + 1) >> 8);   // more quests than any game has
+    in = (MpIn){out.b, out.b + out.n, 0};
+    CHECK(!mp_quests_get(&got, &in));
+    out.n = 0;
+    mp_put_u8(&out, 0), mp_put_u8(&out, 0), mp_put_u8(&out, MP_QUESTS_ACTIVE + 1);   // more active quests than kept
     in = (MpIn){out.b, out.b + out.n, 0};
     CHECK(!mp_quests_get(&got, &in));
 }

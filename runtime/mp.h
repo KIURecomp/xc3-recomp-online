@@ -213,12 +213,16 @@ void mp_client_tutorial_step(uint16_t tutorial, uint16_t step);   // tells the p
 // `who` (may be NULL) gets that member's name.
 int mp_client_tutorial_passed(uint16_t tutorial, uint16_t step, const char *from, char who[MP_NAME]);
 // The quests a game has finished (quest state 2), one bit per quest id from 1 (bit 0 of done[0] is quest 1); n ids.
-// On the wire: u16 n, then the bytes of the first n bits.
-enum { MP_QUESTS_MAX = 1024 };
+// Then the quests active on it: each one's current purpose, and `ready` when every task of that purpose is finished
+// (the game then plays the purpose's event or moves on). On the wire: u16 n, the bytes of the first n bits, u8
+// active_n, then u16 quest, u16 purpose and u8 ready for each.
+enum { MP_QUESTS_MAX = 1024, MP_QUESTS_ACTIVE = 40 };
 typedef struct {
     char from[MP_NAME];
     uint16_t n;
     uint8_t done[MP_QUESTS_MAX / 8];
+    uint8_t active_n;
+    struct { uint16_t quest, purpose; uint8_t ready; } active[MP_QUESTS_ACTIVE];
 } MpQuests;
 void mp_quests_put(MpOut *out, const MpQuests *quests);
 int mp_quests_get(MpQuests *quests, MpIn *in);
