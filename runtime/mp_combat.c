@@ -95,6 +95,8 @@ typedef struct {
     uint64_t field_inside[MP_CHARS];   // when a member's heal last reached this game's character (mp_heals_take)
     uint8_t mates_up;                  // characters other members play in this game's battle and report standing
     uint64_t mates_up_ns;              // when mp_mates_show last found one
+    char joint_why[MP_SEEN][64];       // for each member mp_mates_show last saw: why their fight counts or not here
+    int joint_n;                       //   (for the log of a defeat the party's fight did not hold, mp_game_defeat_check)
     uint32_t slot_h[MP_CHARS][3];      // [0] human, [1] active body, [2] recent un-interlinked Ouroboros
     uint64_t slot_old_until[MP_CHARS];
     int16_t slot_actor_idx[MP_CHARS];
@@ -2055,12 +2057,18 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
     uint8_t stepped[MP_CHARS] = {0}, vitals[MP_CHARS] = {0};
     memset(combat.mate_drawn, 0, sizeof combat.mate_drawn);
     trail_step(me);
+    combat.joint_n = 0;
     for (int k = 0; k < v->peers_n; k++) {
         const MpPose *p = &v->peers[k].pose;
         const char *peer_name = v->peers[k].name;
         int holder = mp_party_find(&v->party, peer_name);
-        if (holder < 0 || p->map != me->map) continue;
+        char *why = combat.joint_n < MP_SEEN ? combat.joint_why[combat.joint_n++] : NULL;
+        if (holder < 0 || p->map != me->map) {
+            if (why) snprintf(why, sizeof combat.joint_why[0], "%s: %s", peer_name, holder < 0 ? "not in the party" : "on another map");
+            continue;
+        }
         if (!mp_in_range(me->pos, p->pos)) {
+            if (why) snprintf(why, sizeof combat.joint_why[0], "%s: out of range, %.0f m", peer_name, sqrtf(mp_dist2(me->pos, p->pos)));
             // Out of range the member's pose moves nothing here, and this game's AI walks the characters they hold with
             // this party. Their health stays the holder's (mp_mate_health_given): a character down on its holder's
             // game is down here too, not a fighter at full HP that this game's healers go to revive.
@@ -2075,6 +2083,11 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
         int joint = fights && !scene && (p->flags & (MP_POSE_BATTLE | MP_POSE_PAUSED)) == MP_POSE_BATTLE && match_foes(me, p, matches);
         int watches = mp_pose_watches(p, mp_slot_of(p->chr));
         if (joint) mates_up |= (uint8_t)mp_party_standing(&v->party, holder, p);
+        if (why) {
+            if (joint) snprintf(why, sizeof combat.joint_why[0], "%s: in this battle, standing %#x", peer_name, mp_party_standing(&v->party, holder, p));
+            else snprintf(why, sizeof combat.joint_why[0], "%s: %s", peer_name, scene ? "in a scene" : !fights ? "this game is in no battle"
+                          : !(p->flags & MP_POSE_BATTLE) ? "in no battle" : (p->flags & MP_POSE_PAUSED) ? "paused" : "fights other enemies");
+        }
         for (int j = 0; j < (scene ? 0 : p->mates_n); j++) {
             const MpMate *m = &p->mates[j];
             if (v->party.owner[m->slot] != holder || (!spectating && m->slot == my_slot)) continue;
@@ -2312,7 +2325,24 @@ static int party_fights_on(void) {
 // the character, the party wins or the last of them falls: every game then sees the whole party down (the holders'
 // health is mirrored, mp_mates_show) and has its game over.
 void mp_game_defeat_check(Cpu *c) {
-    if (!(rt_call(c, MOD_MAIN_BASE + 0x19d9c8, 2, c->x[0], c->x[1]) & 1) || !party_fights_on()) return;
+    if (!(rt_call(c, MOD_MAIN_BASE + 0x19d9c8, 2, c->x[0], c->x[1]) & 1)) return;
+    if (!party_fights_on()) {
+        // A defeat in a party that nothing holds: said with what each member's fight was at the last world tick. In
+        // run cont118 one member's game went back to its landmark 6 s after its controlled character fell, while the
+        // other three fought on, and nothing in the logs said why the party's fight no longer held it.
+        static uint64_t said;
+        uint64_t now = plat_now_ns();
+        if (mp_on && combat.in_party_multi && mp_elapsed_ns(now, said) >= 2 * SEC_NS) {
+            said = now;
+            char members[MP_SEEN * 68] = "";
+            for (int k = 0; k < combat.joint_n; k++)
+                snprintf(members + strlen(members), sizeof members - strlen(members), "%s%s", k ? "; " : "", combat.joint_why[k]);
+            rt_log("mp: the game's defeat check is due and the party's fight does not hold it: members' characters standing %#x, "
+                   "last seen %.1f s ago; members: %s", combat.mates_up,
+                   combat.mates_up_ns ? mp_elapsed_ns(now, combat.mates_up_ns) / 1e9 : -1.0, members[0] ? members : "none seen");
+        }
+        return;
+    }
     static uint64_t logged;
     uint64_t now = plat_now_ns();
     if (mp_elapsed_ns(now, logged) >= 30 * SEC_NS) {
