@@ -1765,10 +1765,34 @@ static int switch_character(Cpu *c, uint64_t g, uint32_t current, uint32_t next,
         rt_call(c, MOD_MAIN_BASE + FN_SWITCH, 4, manager, (uint64_t)next, (uint64_t)0, (uint64_t)0);
     }
     else {
+        // FN_LEAD queues a request (main+0xd5c53c) that a later frame carries out (main+0xd5c668): it switches from
+        // the field's own controlled character (FN_CONTROLLED, taken when it is asked), not from `current`, the
+        // party's lead the pose reads, and it calls the transform of both (TRANSFORM_TYPE, virtual +0x108) without a
+        // null check. In run cont110 the story event that brings the party into Colony Lambda changed the guest
+        // (character 8 to 9); right after it, Bea's game asked to go from the guest to Taion and Dee's from the guest
+        // to Lanz, and both games read address 0 there. So the field's own character must be `current`, with a
+        // transform, and so must `next`; until then the switch waits.
+        static uint64_t said_at;
+        uint32_t from = (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_CONTROLLED, 1, g + 0x208);
+        int from_ok = from && mp_component(c, mp_entity(c, g, from), TRANSFORM_TYPE);
+        int next_ok = mp_component(c, mp_entity(c, g, next), TRANSFORM_TYPE) != 0;
+        if (from != current || !from_ok || !next_ok) {
+            uint64_t now = plat_now_ns();
+            if (!said_at || mp_elapsed_ns(now, said_at) > 5 * SEC_NS) {
+                said_at = now;
+                rt_log("mp: a switch to entity %#x waits: the field controls %#x (%s), the party's lead is %#x%s", next, from,
+                       !from ? "none" : from_ok ? "with a transform" : "without a transform", current,
+                       next_ok ? "" : "; the new character has no transform");
+            }
+            return 0;
+        }
         rt_call(c, MOD_MAIN_BASE + FN_LEAD, 2, g + 0x208, (uint64_t)next);
     }
     return 1;
 }
+
+enum { SCENE_SETTLE_MS = 2000 };
+#define SCENE_SETTLE_NS (SCENE_SETTLE_MS * 1000000ull)
 
 // Returns 1 when this player has no playable owned character and is temporarily spectating.
 static int own_characters(Cpu *c, uint64_t g, const MpParty *party, const MpPose *me) {
@@ -1784,7 +1808,12 @@ static int own_characters(Cpu *c, uint64_t g, const MpParty *party, const MpPose
         no_character_ns = 0;
     }
     plat_mutex_unlock(&ui_lock);
-    if (i < 0 || cur < 0 || mp_in_chain() || world_event()) return 0;
+    // A story event can change the party as it ends (run cont110: the guest went from character 8 to 9 as the party
+    // came into Colony Lambda), and the field takes some frames to settle on the new members: no switch until
+    // SCENE_SETTLE_NS after the last frame of an event (switch_character checks the field's own character as well).
+    static uint64_t event_seen;
+    if (world_event()) event_seen = now;
+    if (i < 0 || cur < 0 || mp_in_chain() || world_event() || (event_seen && mp_elapsed_ns(now, event_seen) < SCENE_SETTLE_NS)) return 0;
 
     int n = mp_chars(party->mode), battle = (me->flags & MP_POSE_BATTLE) != 0;
     unsigned avoid = party->mode == MP_MODE_BASE ? 1u << 6 : 0;   // base Hero slot 6 is AI-only

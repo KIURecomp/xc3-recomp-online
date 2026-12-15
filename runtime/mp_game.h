@@ -55,6 +55,7 @@
 #define FN_FIND_CRAFTED  0x2ec8d0ull    // ItemBox::findCrafted(box, handle_u48) -> CraftData*
 #define FN_CLASS_DUAL    0x2f52ccull    // 1 when class_id uses PcRecord+0x09 secondary class slot
 #define FN_LEAD          0xd64438ull    // switch controlled character on field (world, handle)
+#define FN_CONTROLLED    0xbfa414ull    // handle of the character FN_LEAD switches away from (world): the field's own, not the party's lead
 #define FN_SWITCH        0x19a514ull    // switch controlled character in battle (battle, handle, 0, 0)
 #define FN_ENTITY        0xbd3cccull    // resolve handle -> entity (&out, world, handle)
 #define FN_COMPONENT     0x4232cull     // get component by type (entity, type)
