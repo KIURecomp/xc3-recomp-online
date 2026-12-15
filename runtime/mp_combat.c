@@ -176,6 +176,7 @@ typedef struct {
     uint64_t behind_at;   // since when this joined game is behind the starter's and stands still (round, choice, phase)
     uint32_t behind_key;  // this game's round << 16 | choices << 8 | phase then
     uint8_t behind_said;  // the state was logged after 10 s of it
+    uint8_t art_busy;     // the native answer of phase 105's poll, before the wait for the picker's outcome (mp_game_chain_score)
     uint8_t finisher_ready;
     uint8_t roster_set;
     char starter[MP_NAME], picker[MP_NAME];
@@ -3152,6 +3153,7 @@ void mp_game_chain_pair_exit(Cpu *c) {
 // Native phase 105 polls the Art animation before evaluating order TP.
 void mp_game_chain_score(Cpu *c) {
     uint64_t busy = rt_call(c, MOD_MAIN_BASE + FN_CHAIN_ART_BUSY, 3, c->x[0], c->x[1], c->x[2]);
+    ch.art_busy = (uint8_t)(busy & 1);
     if (!(busy & 1) && chain_result.controller > 0) {
         uint64_t battle = world_rd64(world_rd64(MOD_MAIN_BASE + BATTLE));
         ch.score = (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_CHAIN_SCORE, 1, c->x[19]);
@@ -3507,13 +3509,19 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             if (!ch.behind_at || ch.behind_key != behind_key) ch.behind_at = now ? now : 1, ch.behind_key = behind_key, ch.behind_said = 0;
             if (mp_elapsed_ns(now, ch.behind_at) >= 10 * SEC_NS && !ch.behind_said) {
                 // What this game waits for: the starter's record of this choice, which chain_pick_for takes only when
-                // its menu is this game's phase.
+                // its menu is this game's phase; in the score phase (105, mp_game_chain_score), the picker's outcome
+                // of this choice, which counts only while the picker's pose carries this round and choice (run cont105:
+                // Bea's game stood in phase 105 for 60 s, and this line did not say which outcome it had).
                 const MpPick *pk = &starter->pick[ch.picks % MP_PICKS];
+                const MpChainOutcome *po = chooser ? &chooser->chain_outcome : NULL, *got = &chain_result.received;
                 ch.behind_said = 1;
                 rt_log("mp: chain attack: this game has stood at round %u choice %u (phase %u, picker %s, choosing %d) for 10 s; "
-                       "%s's game is at round %u choice %u (phase %u); its record of choice %u: menu %u cursor %u buttons %#x art %u",
+                       "%s's game is at round %u choice %u (phase %u); its record of choice %u: menu %u cursor %u buttons %#x art %u; "
+                       "the picker's outcome: %s round %u choice %u status %u; received here: round %u choice %u status %u; Art busy %d",
                        ch.round, ch.picks, *phase, ch.picker, choosing, ch.starter, starter->round, starter->picks,
-                       starter->chain_phase, ch.picks, pk->menu, pk->cursor[0], pk->buttons, pk->art);
+                       starter->chain_phase, ch.picks, pk->menu, pk->cursor[0], pk->buttons, pk->art,
+                       po ? "" : "(no picker's pose)", po ? po->round : 0, po ? po->pick : 0, po ? po->status : 0,
+                       got->round, got->pick, got->status, ch.art_busy);
             }
             if (mp_elapsed_ns(now, ch.behind_at) >= CHAIN_STALL_NS) {
                 if (!ch.aborted)
