@@ -639,7 +639,11 @@ static int quest_same_event(const char *a, const char *b) {
 
 // Quest task types (QST_Task slot +0, the order of the QST_Task* tables): 0 Battle, 1 Talk, 2 Event, 3 Ask, 4 Reach,
 // 5 Chase, 6 Request, 7 Collect, 8 Collepedia, 9 Gimmick, 10 Follow, 11 Condition. The sets a catch-up may finish:
-#define QUEST_SAFE (1u << 0 | 1u << 2 | 1u << 4 | 1u << 11)   // a member's main-story steps: Battle, Event, Reach, Condition
+// A member's main-story steps: Battle, Event, Reach, Chase, Follow, Condition. A chase (a trail of footprints to walk to
+// its end) and a follow (a person to walk behind) are walked by the leader, and a member's character walks behind the
+// leader, not along the trail: in run cont126, Ann walked "Follow the trails" (quest 93 purpose 577) and played its
+// scene tq002002f, and Bea's and Cal's games stayed at that purpose with the scene unplayed.
+#define QUEST_SAFE (1u << 0 | 1u << 2 | 1u << 4 | 1u << 5 | 1u << 10 | 1u << 11)
 #define QUEST_ALL 0xfffu                                      // a spectator's main-story steps
 // A side quest the leader finished: all but the tasks on the player's own items (hand over, gather, register on a
 // Collectopaedia Card). Quest 120 is the Collectopaedia lesson quest: forced through its gathering and registering
