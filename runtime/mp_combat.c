@@ -131,6 +131,7 @@ typedef struct {
     uint32_t hp_held[MP_CHARS];        // and the party handle it was written to
     uint64_t far_ns[MP_CHARS];         // when an out-of-range member's pose last gave the character's health (mates_far_health)
     uint8_t far_down[MP_CHARS];        // and whether that health was 0
+    uint8_t far_kept[MP_CHARS];        // a character kept down in this game's battle though its far holder's game stands it
     // The proof that the holder's health is written every frame: per character and battle, the frames written and
     // those in which this game's battle copy was below / above the holder's HP or had another maximum just before.
     struct { uint32_t frames, low, high, max, gap; uint8_t said, fights; } hp_seen[MP_CHARS];
@@ -2028,8 +2029,24 @@ static void mates_far_health(Cpu *c, uint64_t g, const MpView *v, const MpPose *
         uint32_t h = mp_member_of(g, m->slot);
         if (!h) continue;
         if (combat.hp_held[m->slot] && combat.hp_held[m->slot] != h) mp_mate_vitals_release(c, g, combat.hp_held[m->slot], &combat.hp_hold[m->slot]);
+        // A character down in this game's battle stays down here while the battle lasts, even when its holder's game,
+        // out of range, stands it up again: that game is no longer in this battle (its own game over put the member
+        // back at a landmark, or a revive in a fight of its own), and a character standing far away would hold this
+        // battle that the party lost. In run cont145 the whole party fell at (-835, -48, 555); Cal's game had its game
+        // over first, and Ann's and Bea's games, given Lanz and Sena at full HP from 790 m away, stood in the battle
+        // with every character of theirs down and no game over.
+        uint32_t hp = m->hp;
+        if (fights && hp && !mp_hp_get(c, g, h)) {
+            if (!combat.far_kept[m->slot])
+                rt_log("mp: %s stands again on the game of %s, %.0f m away and out of this battle: down here until it ends",
+                       mp_char_name(v->party.mode, m->slot), peer_name, far);
+            combat.far_kept[m->slot] = 1;
+            hp = 0;
+        } else {
+            combat.far_kept[m->slot] = 0;
+        }
         MpVitalsWas was;
-        mp_mate_vitals_set(c, g, h, m->hp, m->max_hp, &combat.hp_hold[m->slot], &was);
+        mp_mate_vitals_set(c, g, h, hp, m->max_hp, &combat.hp_hold[m->slot], &was);
         vitals_seen(v->party.mode, m->slot, peer_name, m, &was, fights);
         combat.hp_held[m->slot] = h;
         vitals[m->slot] = 1;
@@ -2040,10 +2057,10 @@ static void mates_far_health(Cpu *c, uint64_t g, const MpView *v, const MpPose *
                    "%s's game (this game had %u)", who, peer_name, far, m->hp, m->max_hp, peer_name, was.hp);
         else if (!m->hp && !combat.far_down[m->slot])
             rt_log("mp: %s fell on the game of %s, %.0f m away: down here too", who, peer_name, far);
-        else if (m->hp && combat.far_down[m->slot])
+        else if (m->hp && combat.far_down[m->slot] && hp)
             rt_log("mp: %s stands again on the game of %s (%u of %u HP), %.0f m away: here too", who, peer_name, m->hp, m->max_hp, far);
         combat.far_ns[m->slot] = now_ns | 1;
-        combat.far_down[m->slot] = m->hp == 0;
+        combat.far_down[m->slot] = hp == 0;
     }
 }
 

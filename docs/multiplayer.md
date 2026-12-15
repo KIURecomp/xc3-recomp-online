@@ -162,6 +162,11 @@ own money.
   healer's player revives them as in the single-player game, and they get up when the party wins. The battle is lost
   when the last member's character falls: every member returns to their landmark. A lost story battle does not offer
   the Game Over menu's Retry in a party: the battle starts again when the party walks back to it.
+  A character that fell in a battle stays down in it on the other games while the battle lasts, even when its holder's
+  game, now out of range, stands it up again: in run cont145 Cal's game had its game over first, and Ann's and Bea's
+  games, given Lanz and Sena at full HP from the landmark 790 m away, stood in the lost battle with every character
+  of theirs down for three minutes (`mp: Lanz stands again on the game of Cal, 790 m away and out of this battle: down
+  here until it ends`).
   A watcher's game whose battle no member is in counts its enemies as defeated, as a field fight there cannot end
   otherwise. With a story boss in it (FLD_EnemyData CatMain 1) it does so only while a member's story is past its own;
   at the party's story point the battle is lost there too (`mp: no party member is in this game's fight and its player
