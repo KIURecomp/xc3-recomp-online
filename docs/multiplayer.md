@@ -143,8 +143,11 @@ own money.
   gives that floor to an enemy that its own party is not fighting. On a watcher's game every character stands on its
   holder's game, so in run cont75 enemies 1254, 1255 and 1258 of quest 89 stayed there at 1 HP after Ann's game had
   defeated them. That game then ran them itself, and nothing could end the fight until its view left them 100 metres
-  behind. A floor above 1 belongs to a script, such as a story enemy held at a threshold until its scene: the
-  defeat waits until the script lifts it.
+  behind. Enemies that fight each other ("Who will you assist?") hold each other at a floor above 1 until a party
+  joins, and that floor is lowered the same way on a game whose party is not fighting them: in run cont100 the watcher
+  Dee's game kept enemies 1115 and 1117 of Dies Arch alive at 2049 HP after Ann's game had defeated them. A floor above
+  1 on an enemy in this game's own battle belongs to a script, such as a story enemy held at a threshold until its
+  scene: the defeat waits until the script lifts it.
 - Games name an enemy by its type, its spawn point and its number among the enemies of that type at that spawn
   point. An enemy keeps its number while it lives, so when the first of a story battle's pair falls, the second keeps
   its number on every game. Before, the game that removed the first enemy renumbered the second, and its defeat

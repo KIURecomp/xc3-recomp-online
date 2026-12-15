@@ -4456,12 +4456,18 @@ static uint32_t encounter_enemy(const Enemy *enemies, int count, const MpEncount
 }
 
 // Defeats an enemy as a party member's game did. The game's own HP step (main+0x2e56ac) never takes HP below the
-// floor at stats +0x18. A floor above 1 is a script's (a story enemy held at a threshold until its scene), and the
-// defeat waits for the script to lift it (retry_defeats). A floor of 1 holds an enemy that this game's own party is
-// not fighting: on a watcher's game every character stands on its holder's game, and in run cont75 enemies 1254, 1255
-// and 1258 stayed at 1 HP there for minutes after Ann's game had defeated them, until the game left them behind. The
-// runner's game is past that floor, so it is lowered for the step that defeats the enemy. floor_out: the floor read,
-// for the log.
+// floor at stats +0x18. A floor above 1 on an enemy in this game's own battle is a script's (a story enemy held at a
+// threshold until its scene), and the defeat waits for the script to lift it (retry_defeats). Any other floor is not
+// one this game's party fights toward, and the runner's game is past it, so it is lowered for the step that defeats
+// the enemy:
+// - A floor of 1 holds an enemy that this game's own party is not fighting. On a watcher's game every character stands
+//   on its holder's game, and in run cont75 enemies 1254, 1255 and 1258 stayed at 1 HP there for minutes after Ann's
+//   game had defeated them, until the game left them behind.
+// - Enemies that fight each other ("Who will you assist?") hold each other's HP at a floor above 1 until a party
+//   joins. In run cont98 Bea's game kept Tableland Tirkin 1165 at its floor of 2899 HP after Ann's game had defeated
+//   it, and her game never joined that fight; in run cont100 the watcher Dee's game kept enemies 1115 and 1117 of
+//   Dies Arch at 2049 HP after Ann's.
+// floor_out: the floor read, for the log.
 static int apply_defeat(Cpu *c, uint64_t g, uint32_t handle, uint32_t *remaining, int32_t *floor_out) {
     uint64_t stats = mp_stats(c, g, handle);
     uint32_t hp, max_hp;
@@ -4472,7 +4478,7 @@ static int apply_defeat(Cpu *c, uint64_t g, uint32_t handle, uint32_t *remaining
         mp_hp_set(c, g, handle, 0);
         if (!plat_mem_read(stats + HP, &hp, sizeof hp)) return 0;
     }
-    if (hp && has_floor && floor >= 0 && floor <= 1) {
+    if (hp && has_floor && floor >= 0 && (floor <= 1 || !mp_actor_in_player_battle(mp_battle_actor(c, handle)))) {
         int32_t none = 0;
         memcpy((void *)(uintptr_t)(stats + HP + 4), &none, sizeof none);
         mp_hp_set(c, g, handle, 0);
