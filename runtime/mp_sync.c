@@ -122,9 +122,13 @@ static uint8_t own[MP_BUILDS][MP_BUILD_BYTES], own_chr[MP_BUILDS], swapped;
 static uint8_t written[MP_BUILDS][MP_BUILD_BYTES], written_chr[MP_BUILDS];
 static _Alignas(16) uint8_t peer_craft[MP_BUILDS][MP_CRAFT_SLOTS][MP_CRAFT_BYTES];
 static uint8_t peer_craft_mask[MP_BUILDS];
-static int own_hero, mirrored_hero;
+static int own_hero;
 static uint64_t build_data;
 static int hero_swapped, hero_locked_flag;
+// The Hero in this game's party when this file last read or wrote the slot (party_hero_locked), -1 not known yet, and
+// the Hero a story command took out of it (check_story_hero_locked), -1 none: that one is not put back while the
+// holder's build still names it (mp_builds_share).
+static int hero_seen = -1, story_hero_from = -1;
 static int saving, rewarding, builds_out, party_out, restore_pending;
 
 int mp_game_story_wait(void) { return __atomic_load_n(&story_wait_hud, __ATOMIC_RELAXED); }
@@ -2187,7 +2191,9 @@ static int party_hero_locked(int target) {
     uint64_t index = 0;
     while (index < *count && ids[index] <= 6) index++;
     int previous = index < *count ? ids[index] : 0;
-    if (target < 0 || target == previous) return previous;
+    if (target < 0) return previous;
+    hero_seen = target;
+    if (target == previous) return previous;
     if (target) {
         if (index == 16) return -1;
         ids[index] = (uint16_t)target;
@@ -2200,11 +2206,26 @@ static int party_hero_locked(int target) {
     return previous;
 }
 
-// A story command can replace or remove the mirrored Hero immediately before an autosave.
+// A story command can replace or remove the Hero, the mirrored one or this game's own, also right before an autosave:
+// the slot then holds another Hero than this file last read or wrote there. The story's Hero stays: the holder's game
+// reaches the same command and sends the new Hero with its build, or the holder picks another one. Putting the old
+// Hero back queues a party rebuild (hero_entity_swap) under the story's feet. In runs cont127, cont130 and cont131 the
+// scene at the Colony Tau entrance (tq002005f, story 1206) put Juniper (chr 21) where Riku (chr 8, the Hero Dee holds)
+// was, and the runtime put Riku back as the battle of the next purpose (quest 93 purpose 581, an Annon Rhinon) began:
+// on every party game that battle ended within 4 s with the enemy gone and the purpose never done (cont127, cont130),
+// or the game crashed in main+0xc15cfc after a second rebuild back to Juniper (cont131, Ann's and Bea's games).
 static void check_story_hero_locked(void) {
-    if (!hero_swapped || party_out) return;
-    int current = party_hero_locked(-1);
-    if (current >= 0 && current != mirrored_hero) hero_swapped = 0;
+    if (party_out || !build_data) return;
+    int current = party_hero_locked(-1), was = hero_seen;
+    if (current < 0) return;
+    hero_seen = current;
+    if (was < 0 || current == was) return;
+    hero_swapped = 0;
+    story_hero_from = was;
+    char put[16] = "nobody";
+    if (current) snprintf(put, sizeof put, "chr %d", current);
+    rt_log("mp: a story command put %s in this game's Hero slot, where chr %d was: the story's Hero stays until its "
+           "holder's build names another", put, was);
 }
 
 int mp_own_party_has(uint64_t data, int slots) {
@@ -2523,6 +2544,7 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
     if (build_data && build_data != data) {
         swapped = 0;
         hero_swapped = 0;
+        hero_seen = story_hero_from = -1;
         builds_out = party_out = 0;
         memset(own_chr, 0, sizeof own_chr);
         memset(peer_craft_mask, 0, sizeof peer_craft_mask);
@@ -2618,12 +2640,14 @@ void mp_builds_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
             if (in_battle && (rec_chg || craft_chg)) rebuild_enh[s] = 1;
         }
     }
-    if (hero_lock && !story_hero_locked && (swapped & (1 << 6)) && !in_battle &&
+    // The holder's Hero a story command took out (check_story_hero_locked) comes back only once the holder's build
+    // names another: the holder's game has passed the same command, or the holder picked a Hero.
+    if (story_hero_from >= 0 && (swapped & (1 << 6)) && own_chr[6] != story_hero_from) story_hero_from = -1;
+    if (hero_lock && !story_hero_locked && story_hero_from < 0 && (swapped & (1 << 6)) && !in_battle &&
         (!builds.hero_rebuild_ns || mp_elapsed_ns(now, builds.hero_rebuild_ns) >= 1500000000ull)) {
         int target = own_chr[6], previous = party_hero_locked(target);
         if (previous >= 0 && previous != target) {
             if (!hero_swapped) own_hero = previous;
-            mirrored_hero = target;
             hero_swapped = 1;
             want_hero_entity = target;
         }
@@ -2700,6 +2724,7 @@ void mp_builds_restore(Cpu *c, uint64_t g, int force) {
             }
             swapped = 0;
             hero_swapped = 0;
+            story_hero_from = -1;
             builds_out = party_out = 0;
             memset(own_chr, 0, sizeof own_chr);
             memset(peer_craft_mask, 0, sizeof peer_craft_mask);
@@ -2707,6 +2732,8 @@ void mp_builds_restore(Cpu *c, uint64_t g, int force) {
             rearm = 1;
         }
     }
+    // A world left or loaded again starts with its own Hero, which nothing here has read yet.
+    if (force) hero_seen = story_hero_from = -1;
     plat_mutex_unlock(&build_lock);
     if (c && g && data && restore_hero_ent >= 0) hero_entity_swap(c, g, data, restore_hero_ent);
     if (rearm) mp_client_build_rearm();
