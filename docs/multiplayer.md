@@ -235,6 +235,17 @@ own money.
   `mp: menu lesson 24 step 25 (operation 2): ... but the menu is on no character, so the step stays this player's`.
   In run cont41 the cooking lesson (24) was ended on four games, and the players lost it. When your menu closes,
   the game takes up the party's story where a member went on without you.
+- The lessons the party's leader has had count as had on every member's game. Each game sends the party its lesson
+  flags with its quests: each lesson's "done" flag (20958 plus its index in `SYS_Tutorial`, set as the lesson ends,
+  which keeps the lesson from starting again) and the game's named flag groups 6 to 10 (`sys.bdat` table
+  `8d9a36b7`), up to flag 21522, where the lessons and menus record what they have shown and opened. A member's game
+  sets each of the leader's that it lacks, between lessons, and never clears one. A member's game misses lessons in
+  two ways: the catch-up finishes main-story steps without the lessons the leader's game ran on the way, and a menu
+  lesson ends at its first step on a character another member holds. In run cont155 the games of Bea, Cal and Dee
+  lacked lessons 18, 20 and 23 ("Setting up Arts", "Change someone's class") and flags 21463 and 21464, without
+  which the Characters screen shows no Class and no Arts command: at story 1253 their players could neither change a
+  class nor set a Master Art. The log says `mp: Ann's game has 14 lesson flags this game lacks (the lessons the party
+  had there, and what they opened): set here: 20981 20983 ...`. A player outside the party keeps their own lessons.
 - Nearby players at the same story point can join an event a member plays in the field. One rule decides which
   events are joined and how; see [Events in the field](#events-in-the-field). An NPC conversation is each player's
   own: use the local Talk prompt. A member's talk or shop visit moves nobody, and your own takes only your input.
@@ -265,7 +276,7 @@ own money.
   step whose condition is a menu action on a character, as "Change Noah's Class to Zephyr" (game flag 305; the
   class lesson, 23, runs for it), is finished without the action and without the lesson: the class is the holder's to change
   on the holder's game, and every other game shows the holder's build. The flag stays clear on the game that caught
-  up. A main-story step that waits for another quest is played through that quest while it is active. Chapter 2's
+  up; what the lesson opens there (the Class and Arts commands) comes with the leader's lesson flags. A main-story step that waits for another quest is played through that quest while it is active. Chapter 2's
   "Complete 'Riku and Manana'" (quest 2 purpose 46, no scene of its own) waits for quest 122, which asks to cook a
   meal (game flag 3619), fetch an item, return to the camp, craft a gem (3620) and equip it on Noah (3621: the menu's
   quest table names gem 12001 and character 1). A member's game joins and catches up through quest 122's steps and
@@ -398,5 +409,7 @@ character that is present and that no other member chose by a trade, a gift or a
 others, and claims each wanted character that is absent. In a party, for each want, the test asks for it once while
 no member's game has the character, which claims it. For battle and story tests, use `XC3_MP_LURE=<frame>`,
 `XC3_MP_TOUGH=1`, `XC3_MP_AUTOPILOT=1`, `XC3_MP_LINK=<slot>`, `XC3_MP_CHAIN=<ticks>`,
-`XC3_MP_TUTORIAL=<id>` or `XC3_MP_EVENT=<name>`. `XC3_NAV_PATH=<file>` follows waypoints from
+`XC3_MP_TUTORIAL=<id>` (after 600 ticks of battle; `<id>f` after 600 ticks in the field) or `XC3_MP_EVENT=<name>`.
+`XC3_FLAG_WATCH=21463,21129-21140` logs each change of those 1-bit game flags with the story point, the lesson and
+its step, and whether an event is on stage. `XC3_NAV_PATH=<file>` follows waypoints from
 `tools/nav_path.py`. `XC3_NAV_LOG=1` logs the player's position.

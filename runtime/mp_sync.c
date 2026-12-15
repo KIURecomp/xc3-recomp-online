@@ -619,6 +619,45 @@ static void spectator_fight(Cpu *c, uint64_t g, const MpPose *me) {
                "(no story boss is in it)", n);
 }
 
+#define FLAG_WATCH_MAX 64
+
+// A test aid: XC3_FLAG_WATCH lists 1-bit game flags ("21463,21464", or ranges "21129-21522"); each change of one is
+// logged with this game's story point, lesson and step, and whether an event is on stage, so that the step or scene
+// that writes a flag can be found. The game writes its flags in place (the lesson's own bookkeeping, main+0x307aa8,
+// stores into the flag words itself), so there is no single writer to watch.
+static void flag_watch(uint64_t g, int staged) {
+    static uint32_t flags[FLAG_WATCH_MAX];
+    static uint8_t was[FLAG_WATCH_MAX];
+    static int n = -1;
+    if (n < 0) {
+        const char *s = cfg_get("XC3_FLAG_WATCH");
+        n = 0;
+        while (s && *s && n < FLAG_WATCH_MAX) {
+            char *end;
+            unsigned long a = strtoul(s, &end, 10), b = a;
+            if (end == s) break;
+            if (*end == '-') b = strtoul(end + 1, &end, 10);
+            for (unsigned long f = a; f <= b && n < FLAG_WATCH_MAX; f++) flags[n] = (uint32_t)f, was[n++] = 0xff;
+            s = *end == ',' ? end + 1 : end;
+        }
+    }
+    uint64_t data = n ? mp_game_system(g, SYS_DATA) : 0;
+    if (!data) return;
+    uint16_t id = 0, step = 0;
+    int lesson = 0;
+    for (int k = 0; k < n; k++) {
+        uint8_t byte = 0;
+        if (!plat_mem_read(data + FLAGS_1BIT + flags[k] / 8, &byte, 1)) return;
+        uint8_t v = (uint8_t)(byte >> (flags[k] % 8) & 1);
+        if (v == was[k]) continue;
+        if (!lesson) lesson = active_lesson(g, &id, &step) ? 1 : -1;
+        rt_log("mp: flag watch: flag %u %s %u at story %u, %s%u step %u%s", flags[k], was[k] == 0xff ? "is" : "now", v,
+               story.point, lesson > 0 ? "lesson " : "no lesson ", lesson > 0 ? id : 0, lesson > 0 ? step : 0,
+               staged ? ", an event on stage" : "");
+        was[k] = v;
+    }
+}
+
 void mp_tutorials_tick(Cpu *c, uint64_t g, const MpPose *me, int staged) {
     lesson_receive(c, g, me, staged);
     lesson_share(g);
@@ -628,8 +667,11 @@ void mp_tutorials_tick(Cpu *c, uint64_t g, const MpPose *me, int staged) {
         lesson_release(c, g, me);
         spectator_fight(c, g, me);
     }
+    flag_watch(g, staged);
+    // XC3_MP_TUTORIAL=<id> starts that lesson after 600 ticks of battle; <id>f after 600 ticks in the field.
     const char *test = cfg_get("XC3_MP_TUTORIAL");
-    if (!test || story.tut_asked || !(me->flags & MP_POSE_BATTLE) || ++story.tut_fought < 600) return;
+    int field = test && strchr(test, 'f');
+    if (!test || story.tut_asked || staged || !(me->flags & MP_POSE_BATTLE) != field || ++story.tut_fought < 600) return;
     uint64_t arg = (uint64_t)(uintptr_t)rt_patch_page() + ARGS, world = g + 0x208;
     memcpy((void *)(uintptr_t)arg, &world, 8);
     uint64_t manager = rt_call(c, MOD_MAIN_BASE + FN_TUTORIALS, 1, arg);
@@ -898,6 +940,47 @@ static void quests_read(uint64_t qm, uint64_t data, MpQuests *out) {
         out->active[out->active_n].ready = (uint8_t)quest_entry_ready(data, entry);
         out->active_n++;
     }
+    out->lessons_n = plat_mem_read(data + FLAGS_1BIT + MP_LESSON_FLAG_FIRST / 8, out->lessons, sizeof out->lessons)
+                     ? (uint8_t)sizeof out->lessons : 0;
+}
+
+#define LESSON_FLAG_FIRST 20959   // the "done" flag of SYS_Tutorial index 1: 20958 + the row's index (+8)
+#define LESSON_FLAG_LAST  21522   // the last flag of the game's named flag group 10 (sys.bdat table 8d9a36b7, row 10)
+
+// The lessons the party leader's game has had are had on this member's game too: the leader's flags from
+// LESSON_FLAG_FIRST to LESSON_FLAG_LAST that this game lacks are set here. Those are each lesson's "done" flag (20958
+// plus its SYS_Tutorial index, which the manager sets as the lesson ends and which keeps it from starting again) and
+// the game's named flag groups 6 to 10 (sys.bdat table 8d9a36b7), where the lessons and menus record what they have
+// shown and opened. A lesson is each game's own, and a member's game missed many: the catch-up (quest_step_complete)
+// completes main-story purposes without the lessons the leader's game ran on the way, and a menu lesson ends on a
+// member's game at the first step on a character another member holds (menu_lesson_release). In run cont155 the
+// games of Bea, Cal and Dee lacked lessons 18, 20 and 23 ("Setting up Arts", "Change someone's class"), and with them
+// flags 21463 and 21464, without which the Characters screen has no Class and Arts commands: their players could
+// neither change a class nor set a Master Art at story 1253, two chapters after the leader's game had taught both
+// (story 1078). Setting the two flags alone on Bea's game brought both commands. Flags are only ever set here, never
+// cleared: what this game had of its own stays. Called between lessons.
+static void lessons_follow(uint64_t data, const MpQuests *own, const MpQuests *lead, const char *leader) {
+    if (lead->lessons_n < MP_LESSON_FLAG_BYTES || own->lessons_n < MP_LESSON_FLAG_BYTES) return;
+    char list[320];
+    int n = 0, count = 0;
+    list[0] = 0;
+    for (int i = 0; i < MP_LESSON_FLAG_BYTES; i++) {
+        uint8_t add = (uint8_t)(lead->lessons[i] & ~own->lessons[i]);
+        for (int k = 0; k < 8 && add; k++) {
+            uint32_t flag = MP_LESSON_FLAG_FIRST + 8u * (uint32_t)i + (uint32_t)k;
+            if (!(add >> k & 1)) continue;
+            if (flag < LESSON_FLAG_FIRST || flag > LESSON_FLAG_LAST) {
+                add &= (uint8_t)~(1u << k);
+                continue;
+            }
+            count++;
+            if (n < (int)sizeof list - 8) n += snprintf(list + n, sizeof list - (size_t)n, "%s%u", n ? " " : "", flag);
+        }
+        if (add) *(uint8_t *)(uintptr_t)(data + FLAGS_1BIT + MP_LESSON_FLAG_FIRST / 8 + (uint64_t)i) |= add;
+    }
+    if (count)
+        rt_log("mp: %s's game has %d lesson flags this game lacks (the lessons the party had there, and what they opened): "
+               "set here: %s", leader, count, list);
 }
 
 // A quest the party leader's game has finished and this member's game still has active (state 1) is finished here
@@ -1036,7 +1119,9 @@ static int quest_stop(const char *why, const char *event, int done) {
 // game flag. A purpose whose condition is a menu action or a lesson of the holder of a character ("Change Noah's Class
 // to Zephyr", quest 2 purpose 41: game flag 305; the class lesson, 23, runs for it) is completed here without it: the
 // character's class is its holder's to change, on the holder's game, and this game shows the holder's build anyway
-// (mp_builds_share). The flag is not set here, so a later check of it on this game finds it clear.
+// (mp_builds_share). The flag is not set here, so a later check of it on this game finds it clear. The lesson
+// itself is not run here either: what it records and opens (the Class and Arts commands) comes from the leader's
+// game afterwards (lessons_follow).
 // `member` and `watcher` are for the catch-up of a game whose player only watches (quest_reach): the purposes run up to
 // the member's, and every task type is forced, as the watcher's game finishes none by its own play (a supply crate to
 // open, a person to talk to). Such a game keeps the party's story and has nothing of its own to miss.
@@ -1725,6 +1810,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         int in_lesson = active_lesson(g, &lesson_id, &lesson_step) != 0;
         int left = 0;
         if (!in_lesson && mine > 0 && mp_client_quests_of(v->party.m[0].name, &lead)) {
+            lessons_follow(data, &own, &lead, v->party.m[0].name);
             left = quests_follow(c, qm, data, &own, &lead, v->party.m[0].name);
             if (!left) left = quests_progress(c, qm, data, &lead, v->party.m[0].name);
         }

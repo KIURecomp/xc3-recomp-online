@@ -1419,6 +1419,7 @@ static void tutorial_actions(PlatSock peer, const MpParty *party) {
     mine.done[0] = 0x05, mine.done[36] = 0x01;   // quests 1, 3 and 289
     mine.active[0].quest = 125, mine.active[0].purpose = 743, mine.active[0].ready = 1;
     mine.active[1].quest = 120, mine.active[1].purpose = 722;
+    mine.lessons_n = MP_LESSON_FLAG_BYTES, mine.lessons[3] = 0x40, mine.lessons[63] = 0x80;   // flags 20982 and 21463
     mp_client_quests(&mine);
     CHECK(expect(peer, MP_QUESTS));
     in = (MpIn){rbuf, rbuf + rn, 0};
@@ -1429,6 +1430,7 @@ static void tutorial_actions(PlatSock peer, const MpParty *party) {
           heard.active[1].quest == 120 && heard.active[1].purpose == 722 && !heard.active[1].ready);
     CHECK(mp_quest_done(&heard, 1) && !mp_quest_done(&heard, 2) && mp_quest_done(&heard, 3) && mp_quest_done(&heard, 289) &&
           !mp_quest_done(&heard, 290) && !mp_quest_done(&heard, 0) && !mp_quest_done(&heard, 301));
+    CHECK(heard.lessons_n == MP_LESSON_FLAG_BYTES && heard.lessons[3] == 0x40 && heard.lessons[63] == 0x80 && !heard.lessons[4]);
     MpQuests alices = {.n = 120};
     alices.done[14] = 0x80;   // quest 120
     out.n = 0;
@@ -1444,6 +1446,10 @@ static void tutorial_actions(PlatSock peer, const MpParty *party) {
     CHECK(!mp_quests_get(&got, &in));
     out.n = 0;
     mp_put_u8(&out, 0), mp_put_u8(&out, 0), mp_put_u8(&out, MP_QUESTS_ACTIVE + 1);   // more active quests than kept
+    in = (MpIn){out.b, out.b + out.n, 0};
+    CHECK(!mp_quests_get(&got, &in));
+    out.n = 0;
+    mp_put_u8(&out, 0), mp_put_u8(&out, 0), mp_put_u8(&out, 0), mp_put_u8(&out, MP_LESSON_FLAG_BYTES + 1);   // more lesson bytes than kept
     in = (MpIn){out.b, out.b + out.n, 0};
     CHECK(!mp_quests_get(&got, &in));
 }

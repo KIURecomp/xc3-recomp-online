@@ -237,6 +237,9 @@ void mp_quests_put(MpOut *out, const MpQuests *quests) {
         put_u16(out, quests->active[i].purpose);
         mp_put_u8(out, quests->active[i].ready);
     }
+    uint8_t lessons = quests->lessons_n > MP_LESSON_FLAG_BYTES ? MP_LESSON_FLAG_BYTES : quests->lessons_n;
+    mp_put_u8(out, lessons);
+    for (int i = 0; i < lessons; i++) mp_put_u8(out, quests->lessons[i]);
 }
 
 int mp_quests_get(MpQuests *quests, MpIn *in) {
@@ -252,6 +255,10 @@ int mp_quests_get(MpQuests *quests, MpIn *in) {
         quests->active[i].purpose = get_u16(in);
         quests->active[i].ready = (uint8_t)mp_get_u8(in);
     }
+    quests->lessons_n = (uint8_t)mp_get_u8(in);
+    if (quests->lessons_n > MP_LESSON_FLAG_BYTES) return 0;
+    memset(quests->lessons, 0, sizeof quests->lessons);
+    for (int i = 0; i < quests->lessons_n; i++) quests->lessons[i] = (uint8_t)mp_get_u8(in);
     return mp_get_done(in);
 }
 
