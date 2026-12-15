@@ -1212,20 +1212,46 @@ static float cell_f(const Table *t, uint32_t row, Col c) {
     return f;
 }
 
-uint32_t mp_event_story_set(uint64_t g, const char *event) {
-    // evt.bdat: EVT_listEv (story scenes, ids from 10001) and EVT_listFev (field scenes, ids from 15001), both with
-    // the event's file name in `name` (a string: an offset into the table's strings) and the point in `ScenarioFlag`.
-    enum { EVT_LIST_EV = 0x23ee284b, EVT_LIST_FEV = 0x25b62687, EVT_NAME = 0xdbaf43f0, EVT_SCENARIO_FLAG = 0xcefbb4dd };
-    static const uint32_t lists[2] = {EVT_LIST_EV, EVT_LIST_FEV};
+// evt.bdat: EVT_listEv (story scenes, ids from 10001), EVT_listFev (field scenes, ids from 15001) and EVT_listQst
+// (quest scenes and talks, ids from 16001), each with the event's file name in `name` (a string: an offset into the
+// table's strings) and the event the game plays next in `linkID`; the first two also have the story point the scene
+// sets in `ScenarioFlag`. Returns the tables that are loaded (bit l for t[l]) and fills t[] with them.
+enum { EVT_LIST_EV = 0x23ee284b, EVT_LIST_FEV = 0x25b62687, EVT_LIST_QST = 0xbb0f57a4, EVT_LISTS = 3,
+       EVT_NAME = 0xdbaf43f0, EVT_SCENARIO_FLAG = 0xcefbb4dd, EVT_LINK = 0xb2269620 };
+static int evt_lists(uint64_t g, const Table **t) {
+    static const uint32_t lists[EVT_LISTS] = {EVT_LIST_EV, EVT_LIST_FEV, EVT_LIST_QST};
     static uint64_t found_data;
-    static Table found[2];
-    static int found_ok[2];
+    static Table found[EVT_LISTS];
+    static int found_ok[EVT_LISTS];
     uint64_t data = mp_game_system(g, SYS_DATA);
-    if (!data || !event) return 0;
-    if (data != found_data || !found_ok[0] || !found_ok[1]) {   // looked for again until both are loaded
-        for (int l = 0; l < 2; l++) found_ok[l] = table_find(data, lists[l], &found[l]);
+    if (!data) return 0;
+    int ok = 0;
+    for (int l = 0; l < EVT_LISTS; l++) ok |= found_ok[l] << l;
+    if (data != found_data || ok != (1 << EVT_LISTS) - 1) {   // looked for again until all are loaded
+        ok = 0;
+        for (int l = 0; l < EVT_LISTS; l++) ok |= (found_ok[l] = table_find(data, lists[l], &found[l])) << l;
         found_data = data;
     }
+    *t = found;
+    return ok;
+}
+
+// The row of the event named `event` (its file name, as evt_lists keeps it) in list l; -1 when it has none.
+static int evt_row(const Table *t, const char *event, size_t len) {
+    Col at = column(t, EVT_NAME);
+    char name[40];
+    if (at.size != 4 || len >= sizeof name) return -1;
+    for (uint32_t row = 0; row < t->h[1] && row < 0x4000; row++) {
+        if (!plat_mem_read(t->at + t->h[8] + cell(t, row, at), name, len + 1)) continue;
+        if (!memcmp(name, event, len) && !name[len]) return (int)row;
+    }
+    return -1;
+}
+
+uint32_t mp_event_story_set(uint64_t g, const char *event) {
+    const Table *found;
+    int ok = event ? evt_lists(g, &found) : 0;
+    if (!ok) return 0;
     const char *slash = strrchr(event, '/');
     if (slash) event = slash + 1;
     size_t len = strcspn(event, ".");
@@ -1234,13 +1260,58 @@ uint32_t mp_event_story_set(uint64_t g, const char *event) {
     for (int l = 0; l < 2; l++) {
         const Table *t = &found[l];
         Col at = column(t, EVT_NAME), set = column(t, EVT_SCENARIO_FLAG);
-        if (!found_ok[l] || at.size != 4 || set.size != 2) continue;
+        if (!(ok >> l & 1) || at.size != 4 || set.size != 2) continue;
         for (uint32_t row = 0; row < t->h[1] && row < 0x4000; row++) {
             if (!plat_mem_read(t->at + t->h[8] + cell(t, row, at), name, len + 1)) continue;
             if (!memcmp(name, event, len) && !name[len]) return cell(t, row, set);
         }
     }
     return 0;
+}
+
+uint32_t mp_event_link(uint64_t g, const char *event, uint32_t *self, char *out, size_t size) {
+    const Table *found;
+    int ok = event ? evt_lists(g, &found) : 0;
+    size_t len = event ? strlen(event) : 0;
+    *self = 0;
+    for (int l = 0; ok && len && l < EVT_LISTS; l++) {
+        const Table *t = &found[l];
+        int row = (ok >> l & 1) ? evt_row(t, event, len) : -1;
+        if (row < 0) continue;
+        *self = t->h[2] + (uint32_t)row;
+        uint32_t link = cell(t, (uint32_t)row, column(t, EVT_LINK));
+        for (int m = 0; link && m < EVT_LISTS; m++) {
+            const Table *u = &found[m];
+            Col at = column(u, EVT_NAME);
+            if (!(ok >> m & 1) || at.size != 4 || link < u->h[2] || link - u->h[2] >= u->h[1]) continue;
+            char name[40] = "";
+            if (!plat_mem_read(u->at + u->h[8] + cell(u, link - u->h[2], at), name, sizeof name - 1) || !name[0]) return 0;
+            snprintf(out, size, "%s", name);
+            return link;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+uint32_t mp_event_setting(uint64_t g, uint32_t after, uint32_t upto, char *out, size_t size) {
+    const Table *found;
+    int ok = evt_lists(g, &found);
+    uint32_t best = 0;
+    for (int l = 0; ok && l < 2; l++) {
+        const Table *t = &found[l];
+        Col at = column(t, EVT_NAME), set = column(t, EVT_SCENARIO_FLAG);
+        if (!(ok >> l & 1) || at.size != 4 || set.size != 2) continue;
+        for (uint32_t row = 0; row < t->h[1] && row < 0x4000; row++) {
+            uint32_t point = cell(t, row, set);
+            if (point <= after || point > upto || (best && point >= best)) continue;
+            char name[40] = "";
+            if (!plat_mem_read(t->at + t->h[8] + cell(t, row, at), name, sizeof name - 1) || !name[0]) continue;
+            best = point;
+            snprintf(out, size, "%s", name);
+        }
+    }
+    return best;
 }
 
 int mp_buff_icon(uint64_t data, unsigned row) {

@@ -373,6 +373,13 @@ int mp_buff_icon(uint64_t data, unsigned row);
 // The story point a story or field scene sets when it ends (evt.bdat, EVT_listEv and EVT_listFev ScenarioFlag), found
 // by the event's file name ("ev02078100", a folder and an extension allowed); 0 when no list has it.
 uint32_t mp_event_story_set(uint64_t g, const char *event);
+// The scene (evt.bdat name) that sets the lowest story point after `after` and not past `upto`, copied to out;
+// returns that point, 0 when no scene sets one.
+uint32_t mp_event_setting(uint64_t g, uint32_t after, uint32_t upto, char *out, size_t size);
+// The event the game plays after `event` when it plays their chain itself (evt.bdat linkID: a camp's Rest plays
+// ev04120100 and the four scenes linked after it, then the talk sq000600f that starts quest 125): its id, with its name
+// copied to out; 0 when the event links to nothing. *self gets the event's own id (0 when no list has it).
+uint32_t mp_event_link(uint64_t g, const char *event, uint32_t *self, char *out, size_t size);
 
 // ---- story / builds / items / tutorials subsystem (mp_sync.c)
 void mp_sync_reset(Cpu *c, uint64_t g);

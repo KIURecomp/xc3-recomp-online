@@ -21,6 +21,13 @@
 #define BACK_IDLE_NS 6000000000ull      // with no quest left to follow for this long, a game a quest scene moved goes back
 #define BACK_FAR_M 200.0f               // farther than this from where it was, or on another map, it travels back
 #define JOIN_ASK_NS 500000000ull        // after this long the follower's quest step is finished for it
+#define SCENE_ASK_NS 1500000000ull      // after this long a joined scene that no quest or gimmick starts is asked by name
+#define SCENE_CATCH_NS 30000000000ull   // a scene asked to catch up with a member is asked again after this long
+#define LINK_GAP_NS 1000000000ull       // the field this long after an asked scene ended, its link is asked for (story_link)
+#define LINK_HOLD_NS 5000000000ull      // scene_catch_up waits this long after a scene was asked for
+#define LINK_WAIT_NS 60000000000ull     // a link not asked for this long after its scene ended is left alone
+#define MEMBER_EVENTS 16                // events of party members' games kept (story.member_ev)
+#define MEMBER_EVENTS_NS 600000000000ull   // and for how long they count as played
 // One press of the skip button for a starter who left the scene: a release of SKIP_GAP_NS, then the button held for the
 // rest of SKIP_PULSE_NS. A field event's skip wants a longer hold than a movie's: in run cont64 holds of 1.75 s ended
 // ev03110100 in 3.9 s but left fev03105010 (scene 15064) playing for all 20 s of them, and in run cont69 holds of 5 s
@@ -35,7 +42,9 @@ typedef struct {
     uint8_t ask[0x400];
     uint8_t before[FLAGS_END - FLAGS_1BIT];   // the game's flags when this run of story events began
     uint8_t played, presses, done, with_joined, join_active, join_restore, skipping;
-    uint8_t join_asked;            // this join already finished the follower's quest step
+    uint8_t join_asked;            // this join already finished the follower's quest step, or asked for its scene
+    uint64_t scene_asked;          // when this join asked the event system for the member's scene (scene_ask)
+    char scene_name[64];           // the name it asked for, kept while the request may still read it
     uint8_t skip_over;             // the skip presses for this event are used up: its controls stay the local player's
     uint64_t skip_at;              // since when this game presses the skip button for a starter who left the event
     uint64_t left_at;              // since when the member this game follows is out of the event, which they did not skip
@@ -51,6 +60,16 @@ typedef struct {
     struct { char name[MP_NAME]; uint32_t event; uint16_t level; } seen[MP_SEEN];   // level: the story point this game last shared with them
     uint16_t level_point;          // this game's story point when the levels were last carried
     uint64_t catch_at;             // the last attempt to catch up with a member who went on
+    uint64_t catch_scene_at;       // when scene_catch_up last looked at the scene of catch_scene_point
+    uint32_t catch_scene_point;    // the story point of the scene scene_catch_up last asked for or left alone
+    // The event that the scene this game last asked for links to (scene_request, mp_event_link), asked for in turn
+    // once that scene has ended (story_link).
+    uint32_t link_after, link_to;  // the asked scene's id and its link's, until the scene ends
+    uint64_t link_req_at;          // when the scene was asked for
+    uint64_t link_due;             // when it ended, while its link is yet to be asked for (0: none)
+    char link_name[64];
+    struct { uint32_t id; uint64_t ns; } member_ev[MEMBER_EVENTS];   // events party members' games played lately
+    uint8_t member_evs;
     char with[MP_NAME], last[MP_NAME];
     char followed[MP_NAME];   // whose scenes this game followed last, until the two games' results are compared
     uint16_t point, last_point, was_btn, replay_buttons;
@@ -1387,6 +1406,125 @@ static void quest_queue_watch(Cpu *c, uint64_t g, uint64_t now_ns) {
            screen_check(c, 0x1b4c868ull, 0x223724ull, 1), (double)wait);
 }
 
+// Asks this game's event system for the scene `event` by name, and notes the event it links to (mp_event_link). The
+// game plays a chain of linked events through when it starts the first itself, but stops after a scene asked for so:
+// story_link asks for the link once the scene has ended.
+static void scene_request(Cpu *c, uint64_t g, uint64_t events, const char *event) {
+    snprintf(story.scene_name, sizeof story.scene_name, "%s", event);
+    rt_call(c, MOD_MAIN_BASE + FN_ASK_NEW, 1, (uint64_t)(uintptr_t)story.ask);
+    rt_call(c, MOD_MAIN_BASE + FN_ASK_NAME, 2, (uint64_t)(uintptr_t)story.ask, (uint64_t)(uintptr_t)story.scene_name);
+    rt_call(c, MOD_MAIN_BASE + FN_ASK, 2, events, (uint64_t)(uintptr_t)story.ask);
+    story.link_to = mp_event_link(g, event, &story.link_after, story.link_name, sizeof story.link_name);
+    if (!story.link_to) story.link_after = 0;
+    story.link_req_at = plat_now_ns();
+    story.link_due = 0;
+}
+
+static void member_event_note(uint32_t id, uint64_t now_ns) {
+    for (int i = 0; i < MEMBER_EVENTS; i++)
+        if (story.member_ev[i].id == id) {
+            story.member_ev[i].ns = now_ns;
+            return;
+        }
+    unsigned slot = story.member_evs++ % MEMBER_EVENTS;
+    story.member_ev[slot].id = id;
+    story.member_ev[slot].ns = now_ns;
+}
+
+static int member_event_played(uint32_t id, uint64_t now_ns) {
+    for (int i = 0; i < MEMBER_EVENTS; i++)
+        if (story.member_ev[i].id == id && mp_elapsed_ns(now_ns, story.member_ev[i].ns) < MEMBER_EVENTS_NS) return 1;
+    return 0;
+}
+
+// Asks this game's event system to play a member's scene that nothing here would start: no quest purpose calls it and
+// no gimmick starts it (field_event, MP_EV_SCENE), and it moves the story on from this game's point (evt.bdat
+// ScenarioFlag, mp_event_story_set), which the member's game and this one share. The camp's Rest starts such a scene:
+// ev04060100 at Titan Rock Camp sets point 1193, which purpose 89 "Rest up at the Titan Rock Camp" waits for. In run
+// cont121 Ann rested there and played it alone; Bea's and Cal's games were brought to her and started nothing, the
+// watcher's game finished purpose 89 later with no scene, and Cal's player rested once Ann's story had gone on. The
+// game sets the point from the scene's own script (main+0x4207b8 calls the setter main+0x303618), so a scene asked
+// for here moves this game's story as the member's did; a scene that sets no later point, or a scene this game's own
+// trigger starts within SCENE_ASK_NS of the join, is left alone. Returns whether it asked.
+static int scene_ask(Cpu *c, uint64_t g, uint64_t events, const char *event, const char *member, int behind) {
+    uint32_t sets = mp_event_story_set(g, event);
+    uint64_t first = events ? world_rd64(events + 0xb48 + 0x58) : 0, end = events ? world_rd64(events + 0xb48 + 0x60) : 0;
+    if (!events || first != end) {
+        rt_log("mp: %s's scene %s starts nothing here and no quest or gimmick starts it; it is not asked for, as the "
+               "event system %s", member, event, events ? "has a request queued" : "was not found");
+        return 0;
+    }
+    if (sets <= story.point) {
+        rt_log("mp: %s's scene %s starts nothing here and no quest or gimmick starts it; it sets %s, so this game does "
+               "not ask for it", member, event, sets ? "no later point of the story" : "no point of the story");
+        return 0;
+    }
+    scene_request(c, g, events, event);
+    if (behind)
+        rt_log("mp: %s's game went on past the scene %s, which no quest purpose calls and no gimmick starts; it sets "
+               "point %u of the story, after this game's %u, so this game asks to play it", member, event, sets, story.point);
+    else
+        rt_log("mp: %s plays the scene %s, which no quest purpose calls and no gimmick starts (a camp's Rest, for one); "
+               "it sets point %u of the story, after this game's %u, so this game asks to play it too", member, event, sets, story.point);
+    return 1;
+}
+
+// A member who went on through scenes that nothing here starts, faster than this game could join them: a camp's
+// Rest can play several, a story point each, and in run cont136 Ann's game, skipping them, went from point 1208 to 1212
+// in a second while the members' games were still in the first. This game asks for the scene that sets its next
+// point (evt.bdat, mp_event_setting), one at a time and never past the member's point, as scene_ask does for a joined
+// scene. A scene a quest purpose calls or a gimmick starts is left to them (quest_step_complete, gimmick_share).
+static void scene_catch_up(Cpu *c, uint64_t g, uint64_t events, const char *member, uint32_t upto, uint64_t now_ns) {
+    char name[64];
+    if (story.link_due || mp_elapsed_ns(now_ns, story.link_req_at) < LINK_HOLD_NS) return;   // story_link goes first
+    uint32_t sets = mp_event_setting(g, story.point, upto, name, sizeof name);
+    if (!sets || (sets == story.catch_scene_point && mp_elapsed_ns(now_ns, story.catch_scene_at) < SCENE_CATCH_NS)) return;
+    int again = sets == story.catch_scene_point;
+    story.catch_scene_point = sets;
+    story.catch_scene_at = now_ns;
+    uint64_t data = mp_game_system(g, SYS_DATA);
+    GimmickFound f;
+    if (!data || quest_calls(data, name) || gimmick_find(c, g, name, &f)) {
+        if (!again)
+            rt_log("mp: %s is at a later point of the story; the scene %s sets this game's next one (%u), and %s starts it here",
+                   member, name, sets, !data ? "nothing readable" : quest_calls(data, name) ? "a quest step" : "a gimmick");
+        return;
+    }
+    scene_ask(c, g, events, name, member, 1);
+}
+
+// The event that a scene this game asked for links to, once the scene has ended here and the field is free
+// (story.link_due). A camp's Rest plays its scenes as a chain: in run cont137 Ann's Rest at the Sparkling Pool Camp
+// played ev04120100, the four scenes linked after it and then the talk sq000600f, which started quest 125 ("Stolen
+// Provisions"), the one the main story's purpose 99 waits for. The members' games asked for the scenes one at a time
+// (scene_ask, scene_catch_up), never played the talk, and never had the quest. A link is asked for when a party
+// member's game played it lately, or, for a scene that sets a story point, when a member's story is at that point:
+// an event nobody in the party played is left alone. `ahead`: the furthest story point of the party's members.
+static void story_link(Cpu *c, uint64_t g, uint64_t events, uint32_t ahead, uint64_t now_ns) {
+    if (mp_elapsed_ns(now_ns, story.link_due) >= LINK_WAIT_NS) {
+        rt_log("mp: the scene this game asked for links to %s (event %u), and the field was not free to ask for it in "
+               "%u s: left alone", story.link_name, story.link_to, (unsigned)(LINK_WAIT_NS / SEC_NS));
+        story.link_due = 0;
+        return;
+    }
+    uint64_t first = events ? world_rd64(events + 0xb48 + 0x58) : 0, end = events ? world_rd64(events + 0xb48 + 0x60) : 0;
+    if (!events || first != end || mp_elapsed_ns(now_ns, story.link_due) < LINK_GAP_NS) return;
+    char name[64];
+    uint32_t id = story.link_to, sets = mp_event_story_set(g, story.link_name);
+    snprintf(name, sizeof name, "%s", story.link_name);
+    story.link_due = 0;
+    const char *no = sets ? (sets <= story.point ? "sets no later point of the story than this game's"
+                                                 : sets > ahead ? "sets a point no member's story has reached" : NULL)
+                          : member_event_played(id, now_ns) ? NULL : "no party member's game played lately";
+    if (no) {
+        rt_log("mp: the scene this game asked for links to %s (event %u), which %s: not asked for", name, id, no);
+        return;
+    }
+    scene_request(c, g, events, name);
+    rt_log("mp: the scene this game asked for has ended; it links to %s (event %u), which the party's game played after "
+           "it, and the game plays a link only in a chain it started itself: this game asks for it", name, id);
+}
+
 void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_on, uint64_t *take_buttons) {
     uint64_t now_ns = plat_now_ns();
     quest_queue_watch(c, g, now_ns);
@@ -1410,6 +1548,10 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         unsigned slot = story.finishes++ % MP_STORY_RING;
         story.finished[slot].id = story.last_id;
         story.finished[slot].ns = now_ns;
+        if (story.link_after && story.last_id == story.link_after) {
+            story.link_due = now_ns ? now_ns : 1;
+            story.link_after = 0;
+        }
         // A skip ends more than its event: the game also ends the events chained after it, each in a tenth of a
         // second with nothing held (run cont56: 10077 to 10080 after a skip of 10076, on a game alone). In run cont55
         // the four party games did so while the solo player's game played 10077 for four and a half minutes, as
@@ -1609,6 +1751,15 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
     // A member with no playable character (the holder of the Hero slot alone) watches someone else's: it joins too.
     int can_join = field && mine >= 0 && my_slot >= 0 && (v->party.owner[my_slot] == mine || mp_game_spectating());
     if (!field && !playing) mp_story_cancel_join();
+    uint32_t ahead = 0;
+    for (int k = 0; mine >= 0 && k < v->peers_n; k++) {
+        const MpPose *p = &v->peers[k].pose;
+        if (mp_party_find(&v->party, v->peers[k].name) < 0) continue;
+        if (p->event_id) member_event_note(p->event_id, now_ns);
+        if (p->story > ahead) ahead = p->story;
+    }
+    if (story.link_due && playing && ev_id == story.link_to) story.link_due = 0;   // the game went on into it itself
+    else if (story.link_due && field) story_link(c, g, events, ahead, now_ns);
     for (int t = 0; t < MP_SEEN; t++) {
         if (!story.seen[t].name[0]) continue;
         int live = 0;
@@ -1665,6 +1816,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             story.join_at = now_ns;
             story.join_active = story.join_restore = 1;
             story.join_asked = 0;
+            story.scene_asked = 0;
             story.join_event = p->event_id;
             story.join_kind = kind.kind;
             mp_entity_place(c, g, story.join_body, p->pos, p->yaw, 1, 1);
@@ -1706,6 +1858,8 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                        me->purpose[0], watcher ? "only watches" : "goes with the party", done);
             else if (done)
                 rt_log("mp: %s went on from point %u of the story without this game; its step is finished so it plays the next scene", name, now);
+            else if (p->story > now && !playing && field)
+                scene_catch_up(c, g, events, name, p->story, now_ns);
         }
         if (mate && *story.with && mp_name_eq(story.with, name)) {
             with_here = 1;
@@ -1753,12 +1907,17 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                 if (held || (story.join_at != now_ns && mp_dist2(me->pos, story.join_pos) > 0.25f)) story.join_restore = 0;
                 // A gimmick this game asked to start loads its event first: the wait runs from that request.
                 with_here = mp_elapsed_ns(now_ns, story.join_at) < JOIN_TIMEOUT_NS ||
-                            (story.gimmick.asked && mp_elapsed_ns(now_ns, story.gimmick.asked) < JOIN_TIMEOUT_NS);
+                            (story.gimmick.asked && mp_elapsed_ns(now_ns, story.gimmick.asked) < JOIN_TIMEOUT_NS) ||
+                            (story.scene_asked && mp_elapsed_ns(now_ns, story.scene_asked) < JOIN_TIMEOUT_NS);
                 // The scene belongs to a step of the main story, and this game starts it only when its own copy of the
                 // step is finished: it was brought here, so it never walked into its own area or ended its own fight.
                 // The game's quest code finishes the step, and then starts the scene itself. A gimmick event is
                 // started by this game's gimmick instead (gimmick_share).
-                if (!story.join_asked && story.join_kind != MP_EV_GIMMICK && mp_elapsed_ns(now_ns, story.join_at) >= JOIN_ASK_NS) {
+                if (!story.join_asked && story.join_kind == MP_EV_SCENE && mp_elapsed_ns(now_ns, story.join_at) >= SCENE_ASK_NS) {
+                    story.join_asked = 1;
+                    if (scene_ask(c, g, events, event, name, 0)) story.scene_asked = now_ns;
+                } else if (!story.join_asked && story.join_kind != MP_EV_GIMMICK && story.join_kind != MP_EV_SCENE &&
+                           mp_elapsed_ns(now_ns, story.join_at) >= JOIN_ASK_NS) {
                     story.join_asked = 1;
                     quest_step_complete(c, g, event, 0, NULL, 0);
                 }
@@ -1780,8 +1939,13 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         wait |= mate && field && !talk && story.last_id && p->event_id == story.last_id && p->story == story.last_point;
         if (idx >= 0) {
             snprintf(story.seen[idx].name, MP_NAME, "%s", name);
-            // unnamed: look again (a watcher's event is not joined whatever its name: logged once)
-            story.seen[idx].event = mate && (playing || can_join) && (peer_talk >= 0 || p->watching) ? p->event_id : 0;
+            // unnamed: look again (a watcher's event is not joined whatever its name: logged once). A member's event
+            // that began while this game played another one is not looked at then (`starts` wants the field), so it is
+            // not marked either: it is looked at once this game is free. In run cont135 Ann's Rest at the Sparkling Pool
+            // Camp played ev04120100, then ev04130100 and ev04140100; the members' games, still in their own copy of
+            // the first, marked the second as seen, never joined it, and stayed at story point 1208 while Ann's went on.
+            story.seen[idx].event = mate && ((playing && p->event_id == ev_id) || can_join) && (peer_talk >= 0 || p->watching)
+                                    ? p->event_id : 0;
         }
     }
     // The starter skipped the scene and is out of it; this game still plays it (it started the scene later, or its
