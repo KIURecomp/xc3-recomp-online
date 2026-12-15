@@ -167,6 +167,10 @@ own money.
   games, given Lanz and Sena at full HP from the landmark 790 m away, stood in the lost battle with every character
   of theirs down for three minutes (`mp: Lanz stands again on the game of Cal, 790 m away and out of this battle: down
   here until it ends`).
+  Only the characters in the battle hold it: this player's own and those of members whose games are in it (paused
+  there included). A member out of range or in no battle here has characters this game's AI only walks: in run cont148
+  Bea's Eunie and Taion were down for 18 minutes against an enemy whose HP stood still, while the other members'
+  characters stood at their holders' health 200 m away, and no game over came.
   A watcher's game whose battle no member is in counts its enemies as defeated, as a field fight there cannot end
   otherwise. With a story boss in it (FLD_EnemyData CatMain 1) it does so only while a member's story is past its own;
   at the party's story point the battle is lost there too (`mp: no party member is in this game's fight and its player

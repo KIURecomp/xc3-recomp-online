@@ -2067,6 +2067,7 @@ static void mates_far_health(Cpu *c, uint64_t g, const MpView *v, const MpPose *
 void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
     uint8_t now[MP_CHARS] = {0}, skip = 0;
     uint8_t fighting_mates = 0, mates_up = 0;
+    unsigned joint_members = 0;   // the party members whose games are in this game's battle
     char next_holder[MP_CHARS][MP_NAME] = {0};
     int i = mp_me_in(&v->party);
     uint64_t now_ns = plat_now_ns();
@@ -2105,6 +2106,8 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
         int joint = fights && !scene && (p->flags & (MP_POSE_BATTLE | MP_POSE_PAUSED)) == MP_POSE_BATTLE && match_foes(me, p, matches);
         int watches = mp_pose_watches(p, mp_slot_of(p->chr));
         if (joint) mates_up |= (uint8_t)mp_party_standing(&v->party, holder, p);
+        // a member paused in its battle here (a menu) is still in it, with its characters
+        if (joint || (fights && !scene && (p->flags & MP_POSE_BATTLE) && (p->flags & MP_POSE_PAUSED))) joint_members |= 1u << holder;
         if (why) {
             if (joint) snprintf(why, sizeof combat.joint_why[0], "%s: in this battle, standing %#x", peer_name, mp_party_standing(&v->party, holder, p));
             else snprintf(why, sizeof combat.joint_why[0], "%s: %s", peer_name, scene ? "in a scene" : !fights ? "this game is in no battle"
@@ -2327,7 +2330,16 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
     combat.fighting_mates = fighting_mates;
     combat.mates_up = mates_up;
     if (mates_up) combat.mates_up_ns = now_ns;
-    if (fights && mp_game_party_down(c, g, v->party.mode)) {
+    // The party is down when every character in this battle is: this player's own and those of the members whose games
+    // are in it. A member out of range or in no battle here has characters this game's AI only walks, at the holder's
+    // health, and they fight nothing here. In run cont148 Bea's Eunie and Taion were down for 18 minutes against t1662,
+    // whose HP stood still, while Noah, Mio, Lanz and Sena stood at their holders' health 200 m away: no game over came.
+    unsigned away = 0;
+    for (int s = 0; s < MP_CHARS; s++) {
+        int o = v->party.owner[s];
+        if (o >= 0 && o != i && !(joint_members >> o & 1)) away |= 1u << s;
+    }
+    if (fights && mp_game_party_down(c, g, v->party.mode, away)) {
         if (!combat.party_down_ns) combat.party_down_ns = now_ns;
         combat.party_down_seen_ns = now_ns;
     } else {
