@@ -274,6 +274,9 @@ static inline const MpPose *mp_find_party_peer(const MpView *v, uint32_t map, co
 // ---- shared game-memory and entity helpers (mp_game.c)
 uint64_t mp_game_system(uint64_t g, uint64_t slot);
 int mp_game_jump_near(Cpu *c, uint64_t g, uint32_t map, const float pos[3]);   // Skip Travel there; 0 without a landmark
+// Whether every playable character of the party is down in this game (the six of the base game: a hero, whom the game's
+// AI plays, does not count), with at least one of them read. mp_mates_show, for mp_game_defeat_check.
+int mp_game_party_down(Cpu *c, uint64_t g, int mode);
 uint64_t mp_entity(Cpu *c, uint64_t g, uint32_t handle);
 uint64_t mp_component(Cpu *c, uint64_t e, uint64_t type);
 uint64_t mp_entity_part(uint64_t e, uint64_t vtable);

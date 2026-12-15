@@ -98,6 +98,8 @@ typedef struct {
     char joint_why[MP_SEEN][64];       // for each member mp_mates_show last saw: why their fight counts or not here
     int joint_n;                       //   (for the log of a defeat the party's fight did not hold, mp_game_defeat_check)
     uint64_t defeat_due_ns;            // when mp_game_defeat_check last let a due defeat through (mp_game_retry_point)
+    uint64_t party_down_ns;            // since when every playable character is down in this game's battle (mp_mates_show)
+    uint64_t party_down_seen_ns;       //   and when that was last read
     uint32_t slot_h[MP_CHARS][3];      // [0] human, [1] active body, [2] recent un-interlinked Ouroboros
     uint64_t slot_old_until[MP_CHARS];
     int16_t slot_actor_idx[MP_CHARS];
@@ -2306,6 +2308,12 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
     combat.fighting_mates = fighting_mates;
     combat.mates_up = mates_up;
     if (mates_up) combat.mates_up_ns = now_ns;
+    if (fights && mp_game_party_down(c, g, v->party.mode)) {
+        if (!combat.party_down_ns) combat.party_down_ns = now_ns;
+        combat.party_down_seen_ns = now_ns;
+    } else {
+        combat.party_down_ns = 0;
+    }
     memcpy(combat.mate_holder, next_holder, sizeof next_holder);
 }
 
@@ -2325,8 +2333,60 @@ static int party_fights_on(void) {
 // no (the update then keeps its timer off), so the member stays in the battle, down, until a healer's player revives
 // the character, the party wins or the last of them falls: every game then sees the whole party down (the holders'
 // health is mirrored, mp_mates_show) and has its game over.
+// A party whose playable characters are all down, with the hero alone standing, has lost too after PARTY_DOWN_NS: the
+// game's check counts the hero as standing, and nobody plays a hero. In run cont123 every character of the party was
+// down for more than 15 minutes against the Natural Selection enemy (level 32): on each game the hero fought alone and
+// revived nobody, and the enemy's health went apart from game to game (60663 on Cal's, 77793 on Ann's), each game's
+// hero hitting its own copy. Every game reads the same characters down (the holders' health is mirrored), so each
+// has its game over at about the same time.
+// The update counts the defeat down only from a timer the check itself sets (system +0x58, -1 while none runs: the
+// update writes -1 after every "not due"), so a defeat due here also starts it, at PARTY_DOWN_TIMER seconds.
+#define PARTY_DOWN_NS (8ull * SEC_NS)
+#define PARTY_DOWN_TIMER 1.0f
+
 void mp_game_defeat_check(Cpu *c) {
-    if (!(rt_call(c, MOD_MAIN_BASE + 0x19d9c8, 2, c->x[0], c->x[1]) & 1)) return;
+    uint64_t sys = c->x[0];
+    if (!(rt_call(c, MOD_MAIN_BASE + 0x19d9c8, 2, c->x[0], c->x[1]) & 1)) {
+        uint64_t now = plat_now_ns();
+        if (!mp_on || !combat.in_party_multi || !combat.party_down_ns || party_fights_on() ||
+            mp_elapsed_ns(now, combat.party_down_seen_ns) >= SEC_NS || mp_elapsed_ns(now, combat.party_down_ns) < PARTY_DOWN_NS)
+            return;
+        static uint64_t said;
+        if (mp_elapsed_ns(now, said) >= 30 * SEC_NS) {
+            said = now;
+            rt_log("mp: every playable character of the party has been down for %.0f s and only a hero stands: the battle "
+                   "is lost here", mp_elapsed_ns(now, combat.party_down_ns) / 1e9);
+        }
+        combat.defeat_due_ns = now;
+        float timer = 0;
+        if (plat_mem_read(sys + 0x58, &timer, 4) && timer < 0) {
+            timer = PARTY_DOWN_TIMER;
+            memcpy((void *)(uintptr_t)(sys + 0x58), &timer, 4);
+        }
+        c->x[0] = 1;
+        return;
+    }
+    // A watcher plays no character: its game has no defeat of its own while any playable character of the party stands.
+    // In run cont125 Dee's game, watching Taion, had a game over each time the watch put it back in a battle where
+    // Taion was down (the controlled character down: main+0x19a4d4), five in two minutes, while the other games still
+    // fought on. The whole party down (PARTY_DOWN_NS) still ends its battle as everywhere.
+    if (mp_on && combat.in_party_multi && mp_game_spectating()) {
+        uint64_t now = plat_now_ns();
+        int lost = combat.party_down_ns && mp_elapsed_ns(now, combat.party_down_seen_ns) < SEC_NS &&
+                   mp_elapsed_ns(now, combat.party_down_ns) >= PARTY_DOWN_NS;
+        if (!lost) {
+            static uint64_t said;
+            if (mp_elapsed_ns(now, said) >= 30 * SEC_NS) {
+                said = now;
+                rt_log("mp: this player only watches: the game's defeat check is due here, and the party has a character "
+                       "standing, so this game has no game over of its own");
+            }
+            c->x[0] = 0;
+            return;
+        }
+        combat.defeat_due_ns = now;
+        return;
+    }
     if (!party_fights_on()) {
         // A defeat in a party that nothing holds: said with what each member's fight was at the last world tick. In
         // run cont118 one member's game went back to its landmark 6 s after its controlled character fell, while the
