@@ -76,6 +76,8 @@ void world_jump(Cpu *c, uint64_t self, uint32_t map, uint32_t formation) {
 // map to tour_jump_map. The next world tick with the world loaded and shown, no event and no battle (state bit 0x40;
 // the game's own Skip Travel is refused in a battle too) makes the jump and clears tour_jump_map.
 static volatile uint32_t tour_jump_formation, tour_jump_map;
+static uint64_t asked;      // when the waiting request was first seen held (0: said already)
+static uint32_t said_for;   // its map + 1, 0 after a jump
 
 static void outside_jump(Cpu *c, uint64_t self) {
     uint32_t map = tour_jump_map;
@@ -83,9 +85,26 @@ static void outside_jump(Cpu *c, uint64_t self) {
     const uint8_t *st = world_state(c, self);
     uint32_t word = 0;
     if (st) memcpy(&word, st + 0xe8, 4);
-    if (world_busy(st) || (word & 0x40)) return;
+    // Not world_busy: its world-shown word stays 0 after a jump or a game-over's reload as well as before the first
+    // load (run cont215: after the party's defeats, every jump Ann's bot asked for waited "busy", state word 3,
+    // shown 0, no event). The bot asks only from the field.
+    int busy = !world_loaded(st) || world_event();
+    if (busy || (word & 0x40)) {
+        // says once per request, after 5 s, what holds it (run cont211: a bot's jump waited 20 s and was given up
+        // with no word of why)
+        uint64_t now = plat_now_ns();
+        if (said_for != map + 1) said_for = map + 1, asked = now;
+        else if (asked && now - asked > 5000000000ull) {
+            asked = 0;
+            rt_log("tour: Skip Travel to map %u from outside waits: %s (state word %08x)", map,
+                   busy ? "the world is loading or in an event" : "a battle", word);
+            if (st) state_log("Skip Travel waits", st);
+        }
+        return;
+    }
     uint32_t formation = tour_jump_formation;
     tour_jump_map = 0;
+    said_for = 0;
     rt_log("tour: Skip Travel to map %u, landmark formation %08x, asked from outside the game", map, formation);
     world_jump(c, self, map, formation);
 }

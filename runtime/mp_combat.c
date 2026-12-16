@@ -24,6 +24,7 @@
 // has played: past this since the last choice, its game has stopped taking part (chain_round_picker).
 #define CHAIN_PICKER_LOST_NS (CHAIN_STALL_NS + PICK_AUTO_NS + 30 * SEC_NS)
 #define CHAIN_PICKER_LEFT_NS (5 * SEC_NS)
+#define CHAIN_ABORT_STUCK_NS (20 * SEC_NS)   // an aborted Chain Attack standing in one phase this long is closed (mp_chain_share)
 #define CHAIN_TP_REMOTE (UINT64_C(1) << 63)
 #define CHAIN_TP_READY (UINT64_C(1) << 62)
 #define CHAIN_TP_CUE (UINT64_C(1) << 61)
@@ -184,6 +185,8 @@ typedef struct {
     uint64_t behind_at;   // since when this joined game is behind the starter's and stands still (round, choice, phase)
     uint32_t behind_key;  // this game's round << 16 | choices << 8 | phase then
     uint8_t behind_said;  // the state was logged after 10 s of it
+    uint64_t stuck_at;    // since when an aborted Chain Attack has stood in its phase (stuck_phase)
+    uint8_t stuck_phase, stuck_said;
     uint8_t art_busy;     // the native answer of phase 105's poll, before the wait for the picker's outcome (mp_game_chain_score)
     uint8_t finisher_ready;
     uint8_t roster_set;
@@ -3837,6 +3840,23 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         }
         // Every menu an aborted Chain Attack reaches closes. XC3 must finish the intro or current Art before aborting.
         if (ch.aborted && choosing) state[CHAIN_BITS + 2] |= 0x10;
+        // An aborted Chain Attack that stands in one phase for CHAIN_ABORT_STUCK_NS goes to CHAIN_END, the native end.
+        // Run cont222: Cal's game left the shared Chain Attack at round 1 choice 6 in phase 56, which has no entry in the
+        // native phase dispatch (main+0x1a4d94: the default keeps the phase) and is no menu, so the exit bit above never
+        // came; it stood there for fifteen minutes, and its copy of t2492, which it ran, held every game's battle open.
+        // Phase 201 written by hand into that game ended its Chain Attack (201, 203, then 0) within two seconds.
+        if (!ch.aborted || ch.stuck_phase != *phase) {
+            ch.stuck_phase = *phase;
+            ch.stuck_at = now ? now : 1;
+            ch.stuck_said = 0;
+        } else if (mp_elapsed_ns(now, ch.stuck_at) >= CHAIN_ABORT_STUCK_NS) {
+            if (!ch.stuck_said) {
+                ch.stuck_said = 1;
+                rt_log("mp: chain attack: this game left the shared Chain Attack and has stood in phase %u for %u s: ending it",
+                       *phase, (unsigned)(CHAIN_ABORT_STUCK_NS / SEC_NS));
+            }
+            if (*phase < CHAIN_END) *phase = CHAIN_END;
+        }
         // The active picker owns native TP and fighter reactivation rolls for this order.
         uint8_t used_mask = (1u << MP_CHARS) - 1, alive_mask = 0;
         int settled = (*phase == CHAIN_NEXT || *phase == CHAIN_FINISH) && same_pick && committed;
