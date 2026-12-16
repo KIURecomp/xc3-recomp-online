@@ -854,7 +854,12 @@ static uint64_t quest_reach(uint64_t qm, uint64_t data, const char *wanted, cons
             }
             p = quest_u(row + 8, 2);                                    // NextPurposeA; 0x7530 and 0x7531 end the quest
             if (!p || p >= 0x7530) {
-                if (past) entry = e, take = 1;
+                // The end of the quest the main-story purpose waits for is a way on too: once it is done, the main
+                // quest's purpose moves on, and the event comes from the purpose after it. In run cont228 quest 5
+                // purpose 132 waited for quest 126 ("Castle Access"), whose last purpose (748) is a talk with no event;
+                // Ann's game went on through ev05182100 (purpose 133) and the scenes of points 1307 to 1309, while
+                // Bea's and Cal's games stayed at 1306 with "no main-story purpose within reach calls it".
+                if (past || (via && !member && !wanted)) entry = e, take = 1;
                 break;
             }
             if (member && steps + 1 == QUEST_STEPS_MAX) {               // the rest at the next attempt
