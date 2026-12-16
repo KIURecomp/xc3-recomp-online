@@ -2064,6 +2064,18 @@ static void fade_audit(Cpu *c, uint64_t g, const MpView *v, int me_idx, uint8_t 
     }
 }
 
+// The HP to write for a member's character on this game: the holder's, except that a game in no battle fells nobody.
+// A character with 0 HP outside a battle lies down with the knock-out glow, and only a battle's end or a revive in a
+// battle stands it up again; writing the holder's HP back once it is revived there raises the number and not the body.
+// The watcher's game, which was in none of the party's fights, kept Lanz and Noah down with the glow after their
+// holders' games had revived them (reported from run cont182, "Lanz fell on the game of Cal, 299 m away: down here
+// too"). Out of battle such a character keeps this game's HP, or 1 if it has none.
+static uint32_t mate_hp_here(Cpu *c, uint64_t g, uint32_t h, uint32_t hp, int fights) {
+    if (hp || fights) return hp;
+    uint32_t mine = mp_hp_get(c, g, h);
+    return mine ? mine : 1;
+}
+
 // The health of the characters a member holds whose pose is out of range (farther than MP_SHOW_LEAVE_M on this map).
 // mp_mates_show used to skip such a pose: the hold on each character ended and the body went back to this game's AI
 // with whatever HP this game had. In run cont38, Ann's Noah fell on her game 156 m from Bea, and Bea's game had Noah
@@ -2087,7 +2099,7 @@ static void mates_far_health(Cpu *c, uint64_t g, const MpView *v, const MpPose *
         // battle that the party lost. In run cont145 the whole party fell at (-835, -48, 555); Cal's game had its game
         // over first, and Ann's and Bea's games, given Lanz and Sena at full HP from 790 m away, stood in the battle
         // with every character of theirs down and no game over.
-        uint32_t hp = m->hp;
+        uint32_t hp = mate_hp_here(c, g, h, m->hp, fights);
         if (fights && hp && !mp_hp_get(c, g, h)) {
             if (!combat.far_kept[m->slot])
                 rt_log("mp: %s stands again on the game of %s, %.0f m away and out of this battle: down here until it ends",
@@ -2108,11 +2120,12 @@ static void mates_far_health(Cpu *c, uint64_t g, const MpView *v, const MpPose *
             rt_log("mp: %s's member %s is %.0f m away, out of range: this game's AI moves the character, with %u of %u HP as on "
                    "%s's game (this game had %u)", who, peer_name, far, m->hp, m->max_hp, peer_name, was.hp);
         else if (!m->hp && !combat.far_down[m->slot])
-            rt_log("mp: %s fell on the game of %s, %.0f m away: down here too", who, peer_name, far);
+            rt_log("mp: %s fell on the game of %s, %.0f m away: %s", who, peer_name, far,
+                   hp ? "this game is in no battle, so it stands here" : "down here too");
         else if (m->hp && combat.far_down[m->slot] && hp)
             rt_log("mp: %s stands again on the game of %s (%u of %u HP), %.0f m away: here too", who, peer_name, m->hp, m->max_hp, far);
         combat.far_ns[m->slot] = now_ns | 1;
-        combat.far_down[m->slot] = hp == 0;
+        combat.far_down[m->slot] = m->hp == 0;
     }
 }
 
@@ -2174,7 +2187,7 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
             // them: also while the body is still this game's AI's (the hand-over below), hidden or only waiting.
             if (combat.hp_held[m->slot] && combat.hp_held[m->slot] != h) mp_mate_vitals_release(c, g, combat.hp_held[m->slot], &combat.hp_hold[m->slot]);
             MpVitalsWas was;
-            mp_mate_vitals_set(c, g, h, m->hp, m->max_hp, &combat.hp_hold[m->slot], &was);
+            mp_mate_vitals_set(c, g, h, mate_hp_here(c, g, h, m->hp, fights), m->max_hp, &combat.hp_hold[m->slot], &was);
             vitals_seen(v->party.mode, m->slot, peer_name, m, &was, fights);
             combat.hp_held[m->slot] = h;
             vitals[m->slot] = 1;
@@ -4545,13 +4558,16 @@ void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *al
                         yaw_out = fsm->sm.yaw;
                     }
                 }
-                // A player with no character in the party only watches: the enemies of the members' battles are shown
-                // on its game, not joined to a battle of its own. Its game cannot fight them, and a battle there ended
-                // only once every enemy in it had left: in run cont96 the members' next fights joined before the last
-                // defeated ones had gone (two to seven minutes on the watcher's game, seconds on theirs), the watcher's
-                // game stayed in battle for over half an hour, and the battle kept its clock stopped and its queued
-                // quest scene from playing (quest_queue_watch), so its story stayed behind the party's.
-                int engage = is_ally && !spectating && (shared || mp_dist2(me->pos, f->pos) <= JOIN_FIGHT_RANGE * JOIN_FIGHT_RANGE);
+                // A player with no character in the party only watches. Its game joins the battle of the member whose
+                // character it watches (that member's pose is at the watched character, mp_game.c own_characters), so
+                // the watcher sees the fight as the party does: the battle, its HUD, the enemies' health, knock-outs
+                // and revives. Shown outside a battle of its own, the fight was out of step there and a fallen
+                // character kept its knock-out glow (reported from run cont182). The other members' battles are only
+                // shown: in run cont96, when the watcher's game joined every member's fight, their next fights joined
+                // before the last defeated enemies had gone, and its battle lasted over half an hour, its clock
+                // stopped and its queued quest scene held (quest_queue_watch).
+                int viewed = !spectating || (fights[i]->pose.chr == me->chr && !fights[i]->pose.watching);
+                int engage = is_ally && viewed && (shared || mp_dist2(me->pos, f->pos) <= JOIN_FIGHT_RANGE * JOIN_FIGHT_RANGE);
                 uint8_t local_ak = 2, local_rf = 0, local_rc = 0;
                 uint64_t actor = mp_battle_actor(c, matched.handle);
                 int read_action = foe_action_read(c, actor, &local_ak, &local_rf, &local_rc);

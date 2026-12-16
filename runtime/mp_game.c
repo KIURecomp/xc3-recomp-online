@@ -1904,7 +1904,8 @@ enum { SCENE_SETTLE_MS = 2000 };
 #define SCENE_SETTLE_NS (SCENE_SETTLE_MS * 1000000ull)
 
 // Returns 1 when this player has no playable owned character and is temporarily spectating.
-static int own_characters(Cpu *c, uint64_t g, const MpParty *party, const MpPose *me) {
+static int own_characters(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
+    const MpParty *party = &v->party;
     uint64_t now = plat_now_ns(), at;
     int i = mp_me_in(party), cur = mp_slot_of(me->chr);
     plat_mutex_lock(&ui_lock);
@@ -1969,7 +1970,36 @@ static int own_characters(Cpu *c, uint64_t g, const MpParty *party, const MpPose
 
     if (party->owner[cur] == i && !displaced && ((!cur_down && !(avoid >> cur & 1)) || fallen >= 0)) return 0;
 
-    int next = spectating && (watch_req || (mp_test_enabled("XC3_MP_WATCH") &&
+    // The characters the members' players control now (each member's pose names theirs). Out of battle a watcher views
+    // only one of those: a member's other character follows that member as this game's AI follower does, which the
+    // member's pose does not place, and the watcher's own game, whose leader the watched character is, lagged it far
+    // behind the party (reported from run cont183). In battle every character a member holds is fought by its
+    // member's game and shown from its pose, so any can be watched there. When a fight ends on another character the
+    // view goes to its holder's controlled one (or the first one controlled).
+    unsigned led = 0;
+    for (int k = 0; k < party->n; k++) {
+        if (k == i) continue;
+        for (int j = 0; j < v->peers_n; j++) {
+            const MpPose *pp = &v->peers[j].pose;
+            int s = mp_slot_of(pp->chr);
+            if (mp_name_eq(v->peers[j].name, party->m[k].name) && s >= 0 && s < n && pp->map == me->map &&
+                party->owner[s] == k && !mp_pose_watches(pp, s) && mp_member_of(g, s))
+                led |= 1u << s;
+        }
+    }
+    int to_led = spectating && !battle && led && !(led >> cur & 1);
+    if (to_led && want < 0) {
+        int o = party->owner[cur];
+        for (int s = 0; s < n && want < 0; s++)
+            if ((led >> s & 1) && o >= 0 && party->owner[s] == o) want = s;
+        for (int s = 0; s < n && want < 0; s++)
+            if (led >> s & 1) want = s;
+        if (want >= 0 && (!own_st.asked_at || own_st.asked_want != want))
+            rt_log("mp: this player watches %s, which no player controls out of battle: the view goes to %s, %s's",
+                   mp_char_name(party->mode, cur), mp_char_name(party->mode, want), party->m[party->owner[want]].name);
+    }
+
+    int next = spectating && !to_led && (watch_req || (mp_test_enabled("XC3_MP_WATCH") &&
                                             (!own_st.asked_at || mp_elapsed_ns(now, own_st.asked_at) > 5 * SWITCH_WAIT)));
     if (next) {
         for (int pass = 0; pass < 2 && want < 0; pass++) {
@@ -1981,7 +2011,7 @@ static int own_characters(Cpu *c, uint64_t g, const MpParty *party, const MpPose
                     if (lf >= 0 && lf != s) continue;
                 }
                 uint32_t mh = mp_member_of(g, s);
-                if (p.owner[s] >= 0 && mh && (pass || !battle || mp_hp_get(c, g, mh))) want = s;
+                if (p.owner[s] >= 0 && mh && (battle || !led || (led >> s & 1)) && (pass || !battle || mp_hp_get(c, g, mh))) want = s;
             }
         }
     }
@@ -1995,7 +2025,7 @@ static int own_characters(Cpu *c, uint64_t g, const MpParty *party, const MpPose
     own_st.asked_at = plat_now_ns();
     own_st.asked_cur = cur;
     own_st.asked_want = want;
-    if (next) return spectating;
+    if (next || to_led) return spectating;
 
     int reason = displaced ? MP_SW_INTERLINK : (cur_down && party->owner[cur] == i ? MP_SW_DOWN : MP_SW_OTHER);
     int was = displaced ? lead_f : cur;
@@ -2291,7 +2321,7 @@ static void peers_update(Cpu *c, uint64_t self, MpPose *me) {
         return;
     }
     mp_links_share(c, self, v, me);
-    int spectating = own_characters(c, self, &v->party, me);
+    int spectating = own_characters(c, self, v, me);
     // This frame's movers (mp_body_claim). The character this player controls is moved by this player alone; a
     // member who only watches moves nobody, the watched character's holder does. own_characters does not look during
     // a chain attack and says 0 there, so the watch kept through it decides too: in runs cont46, cont48 and cont49
