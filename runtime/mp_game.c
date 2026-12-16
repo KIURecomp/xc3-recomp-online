@@ -1361,6 +1361,9 @@ static void region_read(uint64_t g, uint16_t out[2]) {
         }
 }
 
+// The game keeps a visited bit per location row at FLAG_VISITED + row - 1 of the 1-bit flags. FLAG_VISITED was 64 too
+// high until run cont208: on Eve's game the City's rows 1201..1248 (map 24) had their bits at 1137..1184, among them
+// City Entrance, where the party had come back after every defeat.
 static int been_to(uint64_t g, const uint16_t region[2]) {
     uint64_t data = mp_game_system(g, SYS_DATA);
     if (!data || !region[0] || !region[1]) return 0;

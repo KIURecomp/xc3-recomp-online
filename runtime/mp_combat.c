@@ -54,9 +54,9 @@ typedef struct {
     float home[3];
     int ran, had_owner;
     char owner[MP_NAME];
-    uint8_t defeated;
+    uint8_t defeated, both_said;   // both_said: another game also runs this enemy, logged once (mp_fight_together)
     uint8_t nth, owner_react_init, owner_react_seq, last_combo;
-    uint64_t last_combo_ns, chain_grace_ns, local_status_rows, reaction_sample_ns;
+    uint64_t last_combo_ns, chain_grace_ns, local_status_rows, reaction_sample_ns, both_since_ns;
     uint64_t local_st_grace[MP_STATUS_ROW_MAX + 1];
 } Copy;
 
@@ -64,8 +64,8 @@ typedef struct {
     char name[MP_NAME];
     uint32_t handle;
     MpFoe foe;
-    uint8_t seen;
-    uint64_t last_seen_ns;
+    uint8_t seen, gap_said;
+    uint64_t last_seen_ns, gap_since_ns;   // a member's copy far below this game's HP since (mp_fight_together)
 } Taken;
 
 typedef struct { uint32_t handle, type, max_hp; float home[3]; uint8_t nth, level, ready, seen; uint64_t spawn_ns; } SpawnedFoe;
@@ -3687,6 +3687,14 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         for (int k = 0; chooser && !chain_has_outcome(&chain_result.received) && k < MP_CHAIN_PAST; k++)
             if (chain_has_outcome(&chooser->chain_past[k])) chain_result.received = chooser->chain_past[k], chain_result.received_from = 2;
         if (chooser && chooser->chain_reactivation.round == ch.round) chain_result.received_reactivation = chooser->chain_reactivation;
+        // A choice the picker's game took to the next one without scoring (its fighter made no Art there: phases
+        // 101 > 112) still gets an outcome, the score as it stands, for the games that played an Art for it and wait
+        // in the score phase. Run cont205: Ann's choice 2 went 55 > 101 > 112, Bea's game played it to phase 105,
+        // waited 8 s for an outcome Ann's never sent, and left the Chain Attack.
+        if (chain_result.controller > 0 && !ch.aborted && ch.picks && *phase == CHAIN_NEXT && !chain_has_outcome(&chain_result.outcome)) {
+            chain_result.outcome = (MpChainOutcome){.round = ch.round, .pick = ch.picks, .status = 1, .tp = ch.score};
+            memcpy(&chain_result.outcome.ratio, state + CHAIN_RATIO, sizeof chain_result.outcome.ratio);
+        }
         me->chain_outcome = chain_result.outcome;
         if (chain_result.outcome.status) chain_result.past[chain_result.outcome.pick % MP_CHAIN_PAST] = chain_result.outcome;
         memcpy(me->chain_past, chain_result.past, sizeof me->chain_past);
@@ -3762,6 +3770,11 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         me->chain_checked = ch.checked;
         me->chain_ended = ch.ended;
         memcpy(me->picker, ch.picker, sizeof me->picker);
+        // A game that left the shared Chain Attack gets no more picks from the others: its own player picks (and its
+        // bot presses) until the native Chain Attack ends. Run cont204: Cal's game left at round 1 choice 4 (phase 56,
+        // waiting for a fighter), its pose still named Bea as the picker, and its Chain Attack stood for twelve minutes
+        // while its copy of t2492, which it ran, kept 13922 HP that the other games had already taken.
+        if (ch.aborted) snprintf(me->picker, sizeof me->picker, "%s", mp_client_name());
         memcpy(me->orders, ch.offers, sizeof ch.offers);
         if (!starter && ch.joined == CHAIN_ACTIVE) {
             ch.aborted = 1;
@@ -5020,6 +5033,22 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
         if (runs && !follow_now && !x.ran && !runner_plays)
             rt_log("mp: enemy %u/%u: %s's game ran it, and %s only watches; this game's member plays, so this game runs it "
                    "from now on and the battles of the members near see it", x.type, x.nth, runs_name, runs_name);
+        // Each game counts only the hits of the games that follow it: two runners never see each other's damage. The
+        // game ranked second gives way a frame later; a pair that stays is logged once, and its end with its length.
+        if (!follow_now && runs) {
+            if (!x.both_since_ns) x.both_since_ns = now_ns;
+            if (!x.both_said && mp_elapsed_ns(now_ns, x.both_since_ns) > 3 * SEC_NS) {
+                x.both_said = 1;
+                rt_log("mp: enemy %u/%u: %s's game has run it as well as this one for 3 s, at %u of %u HP there and %u "
+                       "here: neither counts the other's hits", x.type, x.nth, runs_name, runs->hp, runs->max_hp, f->hp);
+            }
+        } else if (x.both_since_ns) {
+            if (x.both_said)
+                rt_log("mp: enemy %u/%u: run by two games for %.0f s; now %s", x.type, x.nth,
+                       mp_elapsed_ns(now_ns, x.both_since_ns) / 1e9, follow_now ? "this game follows" : "this game alone runs it");
+            x.both_since_ns = 0;
+            x.both_said = 0;
+        }
         if (!follow_now) {
             // Owner: accumulate verified peer dealt/shield_dealt/dispel/wake deltas.
             for (int p = 0; p < peer_n; p++) {
@@ -5031,6 +5060,20 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
                 uint32_t sd = t->shield_dealt - (t->shield_dealt < tk->foe.shield_dealt ? 0 : tk->foe.shield_dealt);
                 dealt += d;
                 shield_dealt += sd;
+                // A member's copy that stays a tenth of the maximum or more below this game's HP while its damage
+                // stops coming: its hits are lost on the way. Run cont202: Cal's copy of 2487/0 went from 17019 to 0
+                // in a minute while Bea's game, which ran it, stayed at 15920; it came back at full strength on Cal's.
+                if (f->max_hp && t->hp + f->max_hp / 10 < f->hp && !d) {
+                    if (!tk->gap_since_ns) tk->gap_since_ns = now_ns;
+                    if (!tk->gap_said && mp_elapsed_ns(now_ns, tk->gap_since_ns) > 5 * SEC_NS) {
+                        tk->gap_said = 1;
+                        rt_log("mp: enemy %u/%u: %s's copy has %u of %u HP and this game, which runs it, %u; no damage "
+                               "from it for 5 s (its count %u, taken %u, its copy runs %u)", x.type, x.nth, tk->name,
+                               t->hp, f->max_hp, f->hp, t->dealt, tk->foe.dealt, t->runs);
+                    }
+                } else {
+                    tk->gap_since_ns = 0;
+                }
                 peer_dispel |= t->dispel_seq && t->dispel_seq != tk->foe.dispel_seq;
                 peer_wake |= t->wake_seq && t->wake_seq != tk->foe.wake_seq;
             }
@@ -5057,6 +5100,9 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
             // HP on Ann's and Bea's games and L45 with 107227 on Cal's and Dee's.
             if (runs->level && runs->max_hp && (runs->level != f->level || runs->max_hp != f->max_hp))
                 foe_level_set(c, g, x.handle, runs->level, runs->max_hp, f, x.type, x.nth, runs_name);
+            if (!f->hp && runs->hp && !x.defeated && x.hp)
+                rt_log("mp: enemy %u/%u: at 0 HP here while %s's game, which runs it, has %u of %u (sent here: %u dealt)",
+                       x.type, x.nth, runs_name, runs->hp, runs->max_hp, x.dealt);
             int in_chain_grace = chain_now || (x.chain_grace_ns && now_ns < x.chain_grace_ns);
             if (in_chain_grace) {
                 x.hp = runs->hp;
