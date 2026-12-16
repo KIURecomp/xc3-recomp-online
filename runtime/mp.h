@@ -218,8 +218,11 @@ int mp_client_tutorial_passed(uint16_t tutorial, uint16_t step, const char *from
 // MP_LESSON_FLAG_FIRST on, one byte of the flag words per entry (bit k of lessons[i] is flag MP_LESSON_FLAG_FIRST +
 // 8i + k): a lesson's "done" flag (20958 + its SYS_Tutorial index) and what the lessons and menus record (mp_sync.c
 // lessons_follow). On the wire: u16 n, the bytes of the first n bits, u8 active_n, then u16 quest, u16 purpose and
-// u8 ready for each, then u8 count and that many bytes of lessons.
-enum { MP_QUESTS_MAX = 1024, MP_QUESTS_ACTIVE = 40, MP_LESSON_FLAG_FIRST = 20952, MP_LESSON_FLAG_BYTES = 72 };
+// u8 ready for each, then u8 count and that many bytes of lessons, then u8 count and that many bytes of doors: the
+// 1-bit game flags from MP_DOOR_FLAG_FIRST on, as for the lessons, which are the doors open on that game (a door's flag,
+// mp_game.h DOOR_FLAG_FIRST, is set while it stands open).
+enum { MP_QUESTS_MAX = 1024, MP_QUESTS_ACTIVE = 40, MP_LESSON_FLAG_FIRST = 20952, MP_LESSON_FLAG_BYTES = 72,
+       MP_DOOR_FLAG_FIRST = 10848, MP_DOOR_FLAG_BYTES = 126 };
 typedef struct {
     char from[MP_NAME];
     uint16_t n;
@@ -228,6 +231,8 @@ typedef struct {
     struct { uint16_t quest, purpose; uint8_t ready; } active[MP_QUESTS_ACTIVE];
     uint8_t lessons_n;
     uint8_t lessons[MP_LESSON_FLAG_BYTES];
+    uint8_t doors_n;
+    uint8_t doors[MP_DOOR_FLAG_BYTES];
 } MpQuests;
 void mp_quests_put(MpOut *out, const MpQuests *quests);
 int mp_quests_get(MpQuests *quests, MpIn *in);

@@ -943,6 +943,54 @@ static void quests_read(uint64_t qm, uint64_t data, MpQuests *out) {
     }
     out->lessons_n = plat_mem_read(data + FLAGS_1BIT + MP_LESSON_FLAG_FIRST / 8, out->lessons, sizeof out->lessons)
                      ? (uint8_t)sizeof out->lessons : 0;
+    out->doors_n = plat_mem_read(data + FLAGS_1BIT + MP_DOOR_FLAG_FIRST / 8, out->doors, sizeof out->doors)
+                   ? (uint8_t)sizeof out->doors : 0;
+}
+
+// A door a party member on this map has open is opened on this game too, as the game opens a door at the player's A
+// (mp_game.h DOOR_VTABLE): each game keeps its own doors, and the party goes through one door. Run cont165: Dee's
+// game, whose player only watches, had its quest's purposes finished for it (doors 1055 and 1056 of the Keves Castle
+// hangar are Gimmick tasks of quest 4's purposes 198 and 199), and the doors Ann had opened stood shut there while the
+// watched Taion walked through them; in run cont157 the slide door 1057 stood shut on Cal's game across his way while
+// Ann's was open. A Gimmick task on the door counts when it opens here, as at the player's A (the game's gimmick watch
+// sees the door's state change). A door whose model is not loaded cannot open yet and is tried again later.
+static void doors_follow(Cpu *c, uint64_t g, const MpView *v, const MpPose *me, const MpQuests *own) {
+    static uint8_t refused[MP_DOOR_FLAG_BYTES];   // doors that did not open when asked: said once
+    static const char *by[MP_DOOR_FLAG_BYTES * 8];
+    uint8_t add[MP_DOOR_FLAG_BYTES] = {0};
+    int any = 0;
+    for (int i = 0; i < v->peers_n; i++) {
+        const MpPeer *p = &v->peers[i];
+        static MpQuests them;
+        if (p->pose.map != me->map || mp_party_find(&v->party, p->name) < 0 || !mp_client_quests_of(p->name, &them)) continue;
+        for (int k = 0; k < them.doors_n && k < own->doors_n; k++) {
+            uint8_t more = (uint8_t)(them.doors[k] & ~own->doors[k] & ~add[k]);
+            for (int b = 0; b < 8; b++)
+                if (more >> b & 1) by[8 * k + b] = p->name;
+            add[k] |= more;
+            any |= more;
+        }
+    }
+    uint64_t manager = any ? mp_game_system(g, SYS_GIMMICKS) : 0, vt = world_rd64(MOD_MAIN_BASE + DOOR_VTABLE);
+    uint64_t levels = manager ? world_rd64(manager + 0x260) : 0;
+    for (uint64_t k = 0; k < levels && k < 32; k++) {
+        uint64_t level = world_rd64(manager + 0x60 + 8 * k), group = level ? world_rd64(level + 0x240) : 0;
+        uint64_t door = group ? world_rd64(group + 0x120) : 0, end = group ? world_rd64(group + 0x128) : 0;
+        for (int n = 0; door && door < end && n < 512; door += 0x190, n++) {
+            if (!(quest_u(door + 0x20, 1) & 1) || world_rd64(door) != vt + 16) continue;
+            uint64_t info = world_rd64(door + 0x18);
+            uint32_t index = info ? quest_u(info + 0xa, 2) : 0, flag = DOOR_FLAG_FIRST + index - MP_DOOR_FLAG_FIRST;
+            if (!index || flag >= MP_DOOR_FLAG_BYTES * 8 || !(add[flag / 8] >> (flag % 8) & 1)) continue;
+            if (quest_u(door + 0x176, 1) || !world_rd64(door + 0x180)) continue;
+            rt_call(c, MOD_MAIN_BASE + FN_DOOR_OPEN, 2, door, (uint64_t)0);
+            int open = quest_u(door + 0x176, 1) != 0, said = refused[flag / 8] >> (flag % 8) & 1;
+            if (open || !said)
+                rt_log("mp: door %u (flag %u) stands open on %s's game on this map: %s", index, DOOR_FLAG_FIRST + index,
+                       by[flag], open ? "opened here too" : "asked to open here, and it stays shut");
+            if (open) refused[flag / 8] &= (uint8_t)~(1u << (flag % 8));
+            else refused[flag / 8] |= (uint8_t)(1u << (flag % 8));
+        }
+    }
 }
 
 #define LESSON_FLAG_FIRST 20959   // the "done" flag of SYS_Tutorial index 1: 20958 + the row's index (+8)
@@ -1861,6 +1909,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         story.quests_at = now_ns ? now_ns : 1;
         quests_read(qm, data, &own);
         mp_client_quests(&own);
+        doors_follow(c, g, v, me, &own);
         // A lesson on screen goes first, for the quests and for the way back: finishing quest 120 started lesson 19
         // (the Quests menu) on the members' games in run cont73, and the Skip Travel in the middle of it left the
         // lesson waiting for a menu X no longer opened.

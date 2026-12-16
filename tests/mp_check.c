@@ -1420,6 +1420,7 @@ static void tutorial_actions(PlatSock peer, const MpParty *party) {
     mine.active[0].quest = 125, mine.active[0].purpose = 743, mine.active[0].ready = 1;
     mine.active[1].quest = 120, mine.active[1].purpose = 722;
     mine.lessons_n = MP_LESSON_FLAG_BYTES, mine.lessons[3] = 0x40, mine.lessons[63] = 0x80;   // flags 20982 and 21463
+    mine.doors_n = MP_DOOR_FLAG_BYTES, mine.doors[5] = 0x30, mine.doors[125] = 0x01;   // doors 41 and 42 (flags 10892, 10893), 997
     mp_client_quests(&mine);
     CHECK(expect(peer, MP_QUESTS));
     in = (MpIn){rbuf, rbuf + rn, 0};
@@ -1431,6 +1432,7 @@ static void tutorial_actions(PlatSock peer, const MpParty *party) {
     CHECK(mp_quest_done(&heard, 1) && !mp_quest_done(&heard, 2) && mp_quest_done(&heard, 3) && mp_quest_done(&heard, 289) &&
           !mp_quest_done(&heard, 290) && !mp_quest_done(&heard, 0) && !mp_quest_done(&heard, 301));
     CHECK(heard.lessons_n == MP_LESSON_FLAG_BYTES && heard.lessons[3] == 0x40 && heard.lessons[63] == 0x80 && !heard.lessons[4]);
+    CHECK(heard.doors_n == MP_DOOR_FLAG_BYTES && heard.doors[5] == 0x30 && heard.doors[125] == 0x01 && !heard.doors[4]);
     MpQuests alices = {.n = 120};
     alices.done[14] = 0x80;   // quest 120
     out.n = 0;

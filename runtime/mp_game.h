@@ -158,6 +158,14 @@
 #define FN_FIELD_FREE    0x1a08d8ull    // no battle, chain attack or interlink holds the field ()
 #define FN_GIMMICK_HELD  0x4adc28ull    // the gimmick of the request the gimmick event manager holds, 0 for none (manager)
 #define FN_STATE_HOLD    0x44d650ull    // sets or ends a hold on a world state bit (hold object, on): manager +0xac8
+// Doors (the 'DOOR' gimmicks of a map's level file, main+0x469d6c): the GimmickManager keeps each loaded level at
+// +0x60 + 8k (the u64 count at +0x260); a level's door group is at +0x240, and the group keeps its doors themselves,
+// 0x190 bytes each, from +0x120 to +0x128 (main+0x46a414). A door: +0x20 bit 0 once set up, +0x18 its INFO record of
+// the level file (+0xa its door flag index, 1 to 1000), +0x176 open (1) or shut (0), +0x180 its map object (0 while its
+// model is not loaded: it cannot open then). Opening sets 1-bit game flag DOOR_FLAG_FIRST + the index (main+0x303cfc).
+#define DOOR_VTABLE      0x1b51bb0ull   // GOT slot: the door class's vtable; a door points 16 bytes in
+#define FN_DOOR_OPEN     0x468b44ull    // opens a door (door, bit 0 instant): its animation, its flag, its A prompt off
+#define DOOR_FLAG_FIRST  10851          // + a door's flag index: its flag, in the FLAGS_1BIT numbering
 #define FN_WEATHER       0x4510a4ull    // transition weather (weather_sys, &row)
 #define FN_TARGET_SET    0xe8a5e8ull    // switch active combat target (world, target_handle)
 #define FN_BATTLE_ENTRY  0xe68728ull    // request battle on the actor's native side (world, handle, on)
