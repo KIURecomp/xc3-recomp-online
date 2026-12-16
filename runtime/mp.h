@@ -463,15 +463,19 @@ enum {
     MP_SHOW_PEER_OUT,   // the member is gone: the body stands still where it was last seen and fades out
     MP_SHOW_AI_IN,      // the body is back with this game's party, the AI moves it, and it fades in
 };
-enum { MP_SHOW_FADE_MS = 250, MP_SHOW_DWELL_MS = 1000, MP_SHOW_BLEND_MS = 300 };
-#define MP_SHOW_ENTER_M 140.0f   // a member this near is shown ...
-#define MP_SHOW_LEAVE_M 150.0f   // ... until they are this far, so a member at the limit does not flicker
+// A member who walks about the limit, as players do, made a body fade out and in every second or two with a band of
+// 10 m and a wait of 1 s (run cont178: Bea's game faded Noah, Mio, Lanz and Sena between her and Ann or Cal, 124 to
+// 166 m away, for minutes): the band is 40 m and a body given back to the AI stays with it for 15 s.
+enum { MP_SHOW_FADE_MS = 250, MP_SHOW_DWELL_MS = 15000, MP_SHOW_BLEND_MS = 300 };
+#define MP_SHOW_ENTER_M 120.0f   // a member this near is shown ...
+#define MP_SHOW_LEAVE_M 160.0f   // ... until they are this far, so a member at the limit does not flicker
 #define MP_SHOW_BLEND_M   6.0f   // the AI's body is at most this far from the member's place: blended, no fade
 #define MP_SHOW_WALK_M   20.0f   // the body is at most this far from this player when its member goes: the AI walks it back
 typedef struct {
     uint8_t state;
     uint64_t since_ns;      // when the state began
     uint64_t released_ns;   // when the body last went back to the AI; a fade to the member waits MP_SHOW_DWELL_MS after it
+                            // (a blend over a short gap does not wait)
 } MpShow;
 int mp_show_near(int was_near, float dist2);   // 1 while a member dist2 (metres squared) away counts as near
 // One tick. `wanted`: the member is near and reports this character. `gap`: metres from the body to where the other

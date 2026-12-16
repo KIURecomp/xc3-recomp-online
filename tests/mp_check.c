@@ -2315,12 +2315,12 @@ static void foe_runner(void) {
 // has Eunie, whom Bea plays.
 static void show(void) {
     const uint64_t ms = 1000000ull, t0 = 5000 * ms;
-    // A member at the limit of sight: shown from 140 m, kept to 150 m.
-    CHECK(!mp_show_near(0, 141.0f * 141.0f) && mp_show_near(0, 140.0f * 140.0f));
-    CHECK(mp_show_near(1, 149.0f * 149.0f) && mp_show_near(1, 150.0f * 150.0f) && !mp_show_near(1, 151.0f * 151.0f));
+    // A member at the limit of sight: shown from 120 m, kept to 160 m.
+    CHECK(!mp_show_near(0, 121.0f * 121.0f) && mp_show_near(0, 120.0f * 120.0f));
+    CHECK(mp_show_near(1, 159.0f * 159.0f) && mp_show_near(1, 160.0f * 160.0f) && !mp_show_near(1, 161.0f * 161.0f));
     int near = 0, changes = 0;
-    for (int i = 0; i < 200; i++) {                              // Bea walks back and forth across 145 m
-        int next = mp_show_near(near, (i & 1 ? 147.0f : 143.0f) * (i & 1 ? 147.0f : 143.0f));
+    for (int i = 0; i < 200; i++) {                              // Bea walks back and forth across 140 m, 15 m each way
+        int next = mp_show_near(near, (i & 1 ? 155.0f : 125.0f) * (i & 1 ? 155.0f : 125.0f));
         changes += next != near, near = next;
     }
     CHECK(changes == 0);
@@ -2344,17 +2344,17 @@ static void show(void) {
     CHECK(mp_show_step(&s, 0, 150, t1 + 250 * ms) == MP_SHOW_AI_IN && mp_show_alpha(&s, t1 + 250 * ms) == 0.0f);
     CHECK(mp_show_step(&s, 0, 2, t1 + 500 * ms) == MP_SHOW_AI && mp_show_alpha(&s, t1 + 500 * ms) == 1.0f);
 
-    // She is back at once, far from the body: the fade waits out the dwell, so the character cannot blink.
+    // She is back at once, far from the body: the fade waits out the 15 s dwell, so the character cannot blink.
     CHECK(mp_show_step(&s, 1, 80, t1 + 600 * ms) == MP_SHOW_AI);
-    CHECK(mp_show_step(&s, 1, 80, t1 + 1249 * ms) == MP_SHOW_AI);
-    CHECK(mp_show_step(&s, 1, 80, t1 + 1251 * ms) == MP_SHOW_AI_OUT);
+    CHECK(mp_show_step(&s, 1, 80, t1 + 15249 * ms) == MP_SHOW_AI);
+    CHECK(mp_show_step(&s, 1, 80, t1 + 15251 * ms) == MP_SHOW_AI_OUT);
     // Gone again during the fade out: the body is still the AI's and fades back in where it stands.
-    CHECK(mp_show_step(&s, 0, 80, t1 + 1300 * ms) == MP_SHOW_AI_OUT);
-    CHECK(mp_show_step(&s, 0, 80, t1 + 1501 * ms) == MP_SHOW_AI_IN);
-    CHECK(mp_show_step(&s, 0, 80, t1 + 1751 * ms) == MP_SHOW_AI);
+    CHECK(mp_show_step(&s, 0, 80, t1 + 15300 * ms) == MP_SHOW_AI_OUT);
+    CHECK(mp_show_step(&s, 0, 80, t1 + 15501 * ms) == MP_SHOW_AI_IN);
+    CHECK(mp_show_step(&s, 0, 80, t1 + 15751 * ms) == MP_SHOW_AI);
 
     // Side by side (a scene or a battle ended): a gap within 6 m is blended, with no fade and no wait.
-    uint64_t t2 = t1 + 1800 * ms;
+    uint64_t t2 = t1 + 15800 * ms;
     CHECK(mp_show_step(&s, 1, 6, t2) == MP_SHOW_PEER && mp_show_alpha(&s, t2) == 1.0f && mp_show_follows(&s));
     // Her pose stops 12 m from Ann (she opened a scene): the AI takes the body where it stands and walks it back.
     CHECK(mp_show_step(&s, 0, 12, t2 + 100 * ms) == MP_SHOW_AI && mp_show_alpha(&s, t2 + 100 * ms) == 1.0f);
