@@ -348,10 +348,13 @@ Event gimmicks on a point. Every `gev_gmk_coop_*` gimmick stands on a place of s
 no trigger area for it. In run cont36 (story 1073, `gev_gmk_coop_ma01a_0170`, the boulders), the event went on
 standby on every party game, and none of them started it while their players stood within 1.4 m of the spot for
 twelve minutes. The solo player's game started it two seconds after she reached the spot. A party game therefore
-starts such a gimmick itself when its leader stands within 4 m of the spot for one second (0.2 s when the game moved
-the leader there for a member). It uses the gimmick's own start, which checks the gimmick's condition and makes its
-access report. If the gimmick's manager still holds the request six seconds later, the log names the check that
-refuses it.
+starts such a gimmick itself when its leader stands still within 4 m of the spot for three seconds (0.2 s when the
+game moved the leader there for a member). It uses the gimmick's own start, which checks the gimmick's condition and
+makes its access report. If the gimmick's manager still holds the request six seconds later, the log names the check
+that refuses it. Some point gimmicks have a start of their own that does come in a party, and a leader who walks past
+the spot is left to it. The Keves Castle hangar's cargo lift (`gev_gimmick_ma09a_castle_001`) is one: the leader's
+own game starts it as she walks onto the lift. In run cont159 a one-second count started it from 3.9 m away while she
+walked past, before her game did, and the event left a wall across the lift that nobody could pass.
 
 Access points. The game passes A at an access point (an ether channel, a collection point, a container, a gimmick
 started with A) to the gimmick only while its gimmick event manager holds no request. A request lasts from a gimmick's

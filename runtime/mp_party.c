@@ -540,13 +540,19 @@ int mp_field_event(const MpFieldEvent *e) {
     return MP_EV_JOIN;
 }
 
-int mp_gimmick_due(const float spot[3], const float leader[3], int joined, uint64_t *since_ns, uint64_t now_ns) {
+int mp_gimmick_due(const float spot[3], const float leader[3], int joined, float at[3], uint64_t *since_ns, uint64_t now_ns) {
     float dx = leader[0] - spot[0], dz = leader[2] - spot[2], dy = leader[1] - spot[1];
     if (dx * dx + dz * dz > MP_GIMMICK_REACH_M * MP_GIMMICK_REACH_M || dy > MP_GIMMICK_RISE_M || dy < -MP_GIMMICK_RISE_M) {
         *since_ns = 0;
         return 0;
     }
-    if (!*since_ns) *since_ns = now_ns ? now_ns : 1;
+    // A leader walking past is not standing at the spot: the count starts again wherever they stop.
+    float mx = leader[0] - at[0], mz = leader[2] - at[2];
+    if (*since_ns && mx * mx + mz * mz > MP_GIMMICK_STILL_M * MP_GIMMICK_STILL_M) *since_ns = 0;
+    if (!*since_ns) {
+        *since_ns = now_ns ? now_ns : 1;
+        memcpy(at, leader, 3 * sizeof *at);
+    }
     uint64_t wait = (joined ? MP_GIMMICK_JOINED_MS : MP_GIMMICK_DWELL_MS) * 1000000ull;
     return now_ns >= *since_ns && now_ns - *since_ns >= wait;
 }

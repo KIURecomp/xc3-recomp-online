@@ -104,7 +104,8 @@ typedef struct {
         uint32_t row;                  // the GMK_Event row of this game's gimmick for it, 0 none loaded yet
         uint64_t looked;               // when its gimmick was last looked for
         uint64_t since;                // since when the leader stands at its spot (mp_gimmick_due), 0 not there
-        uint64_t asked;                // when this game asked its gimmick to start it, 0 not since the leader came
+        float at[3];                   // where the leader stopped there
+        uint64_t asked;               // when this game asked its gimmick to start it, 0 not since the leader came
     } gimmick;
     struct {
         char name[64];                 // the event of the request the gimmick event manager holds, "" none
@@ -1274,6 +1275,12 @@ static int story_talk(const char *event, uint32_t id) {
 // spot; Ann, Bea and Cal stood within 1.4 m of the spot for twelve minutes, out of battle, and their games kept it on
 // standby. A party game therefore starts such a gimmick itself, through the gimmick's own start, when its leader
 // stands at the spot (mp_gimmick_due): the gimmick checks its condition and makes the access report as it would.
+// Other point gimmicks have a start of their own that does come in a party. The Keves Castle hangar's cargo lift
+// (gev_gimmick_ma09a_castle_001, story 1253) is started by Ann's own game as she walks past its spot onto the lift
+// (runs cont157 and cont158), and the bridge it makes stays. In run cont159 she walked past 3.9 m from the spot for a
+// second, this game started it before hers did, and the event left a wall across the lift (z 968) on her game and on
+// Cal's, who joined it: nobody could cross to the castle's elevator. So only a leader who stands still at the spot,
+// for longer than a game that starts the gimmick itself takes, has it started here.
 
 enum { GIMMICK_SAID_STARTED = 1, GIMMICK_SAID_REFUSED = 2, GIMMICK_SAID_BUSY = 4, GIMMICK_SAID_STUCK = 8 };
 #define GIMMICK_STUCK_NS 6000000000ull   // a request this old that started nothing is looked into once
@@ -1433,7 +1440,7 @@ static void gimmick_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me,
     if (!f.gimmick || f.target == 1 || (f.shape >= 2 && f.shape <= 4)) return;
     uint64_t requests = gimmick_requests(f.gimmick);
     int joined = story.join_active && *story.with;
-    int due = mp_gimmick_due(f.spot, me->pos, joined, &story.gimmick.since, now_ns);
+    int due = mp_gimmick_due(f.spot, me->pos, joined, story.gimmick.at, &story.gimmick.since, now_ns);
     if (story.gimmick.asked) {
         if (!story.gimmick.since) story.gimmick.asked = 0;   // the leader left the spot: coming back asks again
         else if (!(story.gimmick.said & GIMMICK_SAID_STUCK) && requests && mp_elapsed_ns(now_ns, story.gimmick.asked) >= GIMMICK_STUCK_NS) {
@@ -1469,7 +1476,7 @@ static void gimmick_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me,
     if (joined)
         rt_log("mp: event gimmick %s started by %s: this game was brought to its spot and its own gimmick starts it there", event, story.with);
     else if (!(story.gimmick.said & GIMMICK_SAID_STARTED))
-        rt_log("mp: event gimmick %s started by %s: the leader stood %.1f m from its spot (%.1f, %.1f, %.1f) for %.1f s and "
+        rt_log("mp: event gimmick %s started by %s: the leader stood still %.1f m from its spot (%.1f, %.1f, %.1f) for %.1f s and "
                "this game asks the gimmick to start it; party members near join it", event, mp_client_name(),
                sqrtf(dx * dx + dz * dz), f.spot[0], f.spot[1], f.spot[2], MP_GIMMICK_DWELL_MS / 1000.0);
     story.gimmick.said |= GIMMICK_SAID_STARTED;

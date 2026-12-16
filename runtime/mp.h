@@ -421,15 +421,18 @@ typedef struct {
 } MpFieldEvent;
 enum { MP_EV_OWN, MP_EV_LATER, MP_EV_STAY_POINT, MP_EV_STAY_DONE, MP_EV_JOIN };   // what this game does
 int mp_field_event(const MpFieldEvent *e);
-// A party game starts its event gimmick itself when its leader stands at the gimmick's spot (within
-// MP_GIMMICK_REACH_M across, MP_GIMMICK_RISE_M up or down) for MP_GIMMICK_DWELL_MS, or MP_GIMMICK_JOINED_MS when
-// it was brought there for a member who plays that event. mp_gimmick_due keeps the arrival time in *since_ns (0: not
-// at the spot) and returns 1 once the leader has stood there long enough.
+// A party game starts its event gimmick itself when its leader stands still at the gimmick's spot (within
+// MP_GIMMICK_REACH_M across, MP_GIMMICK_RISE_M up or down, moving no more than MP_GIMMICK_STILL_M) for
+// MP_GIMMICK_DWELL_MS, or MP_GIMMICK_JOINED_MS when it was brought there for a member who plays that event. The dwell
+// is longer than the two seconds a game that starts the gimmick itself takes (mp_sync.c, gimmick_share), so such a
+// game always starts it first. mp_gimmick_due keeps the time and place the leader stopped in *since_ns (0: not at the
+// spot) and at, and returns 1 once the leader has stood there long enough.
 #define MP_GIMMICK_REACH_M 4.0f
 #define MP_GIMMICK_RISE_M 3.0f
-#define MP_GIMMICK_DWELL_MS 1000
+#define MP_GIMMICK_STILL_M 1.0f
+#define MP_GIMMICK_DWELL_MS 3000
 #define MP_GIMMICK_JOINED_MS 200
-int mp_gimmick_due(const float spot[3], const float leader[3], int joined, uint64_t *since_ns, uint64_t now_ns);
+int mp_gimmick_due(const float spot[3], const float leader[3], int joined, float at[3], uint64_t *since_ns, uint64_t now_ns);
 // The access gate of a game in a party. The game hands the player's A at an access point (an ether channel, a
 // collection point, a container, a gimmick started with A) to the gimmick only while its gimmick event manager holds
 // no request of a gimmick that still exists (mp_sync.c, access_gate). A request is held from a gimmick's start until

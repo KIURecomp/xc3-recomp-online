@@ -939,9 +939,15 @@ static void Check_Gimmick_Events(void) {
     local_x = 20.0f;   // in its 15 m ring, not at the spot
     for (int k = 0; k < 5; k++, clock_ns += 1000000000) Tick(0, 0);
     assert(!gimmick_starts);
+    // Walking past the spot asks nothing; standing still there for the dwell does.
+    for (int k = 0; k < 8; k++, clock_ns += 500000000) {
+        local_x = 8.0f - 1.5f * (float)k;
+        Tick(0, 0);
+    }
+    assert(!gimmick_starts);
     local_x = 5.3f;
     Tick(0, 0);
-    clock_ns += 900000000;
+    clock_ns += (MP_GIMMICK_DWELL_MS - 100) * 1000000ull;
     Tick(0, 0);
     assert(!gimmick_starts);
     clock_ns += 200000000;
@@ -964,7 +970,7 @@ static void Check_Gimmick_Events(void) {
     local_x = 5.0f;
     memset(gimmick_requests_block, 0, sizeof gimmick_requests_block);
     Tick(0, 0);
-    clock_ns += 1100000000;
+    clock_ns += (MP_GIMMICK_DWELL_MS + 100) * 1000000ull;
     Tick(0, 0);
     assert(gimmick_starts == 2);
     // The event plays, then is over: the field is not free meanwhile.
@@ -978,7 +984,7 @@ static void Check_Gimmick_Events(void) {
     Gimmick_Wait();
     local_x = 5.0f;
     logged = NULL;
-    for (int k = 0; k < 4; k++, clock_ns += 600000000) Tick(0, 0);
+    for (int k = 0; k < 8; k++, clock_ns += 600000000) Tick(0, 0);
     assert(!gimmick_starts && logged && strstr(logged, "does not hold"));
     gimmick_holds = 1;
     // A gimmick with a trigger area, or one the player presses A at, is the game's own to start.

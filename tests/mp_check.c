@@ -2212,17 +2212,25 @@ static void field_events(void) {
     const float spot[3] = {-1115.1f, -8.3f, 1081.9f};
     const uint64_t ms = 1000000ull, t0 = 7000 * ms;
     uint64_t since = 0;
-    CHECK(!mp_gimmick_due(spot, (float[3]){-1100.0f, -8.3f, 1081.9f}, 0, &since, t0) && !since);   // 15 m off
-    CHECK(!mp_gimmick_due(spot, (float[3]){-1115.4f, -8.3f, 1081.9f}, 0, &since, t0) && since == t0);
-    CHECK(!mp_gimmick_due(spot, (float[3]){-1115.4f, -8.3f, 1081.9f}, 0, &since, t0 + 900 * ms));
-    CHECK(mp_gimmick_due(spot, (float[3]){-1115.4f, -8.3f, 1081.9f}, 0, &since, t0 + 1000 * ms));
+    float at[3] = {0};
+    CHECK(!mp_gimmick_due(spot, (float[3]){-1100.0f, -8.3f, 1081.9f}, 0, at, &since, t0) && !since);   // 15 m off
+    CHECK(!mp_gimmick_due(spot, (float[3]){-1115.4f, -8.3f, 1081.9f}, 0, at, &since, t0) && since == t0);
+    CHECK(!mp_gimmick_due(spot, (float[3]){-1115.4f, -8.3f, 1081.9f}, 0, at, &since, t0 + 2900 * ms));
+    CHECK(mp_gimmick_due(spot, (float[3]){-1115.6f, -8.3f, 1082.0f}, 0, at, &since, t0 + 3000 * ms));   // a step is still
     // Eve's game started it from 3.3 m; a ledge 5 m above or below is not the spot.
     since = 0;
-    CHECK(!mp_gimmick_due(spot, (float[3]){-1118.4f, -8.3f, 1081.7f}, 0, &since, t0) && since == t0);
-    CHECK(!mp_gimmick_due(spot, (float[3]){-1115.1f, -3.3f, 1081.9f}, 0, &since, t0 + 2000 * ms) && !since);
+    CHECK(!mp_gimmick_due(spot, (float[3]){-1118.4f, -8.3f, 1081.7f}, 0, at, &since, t0) && since == t0);
+    CHECK(!mp_gimmick_due(spot, (float[3]){-1115.1f, -3.3f, 1081.9f}, 0, at, &since, t0 + 2000 * ms) && !since);
     // Leaving the spot starts the count again; a game brought there for a member's event waits only a moment.
-    CHECK(!mp_gimmick_due(spot, spot, 1, &since, t0 + 3000 * ms) && since == t0 + 3000 * ms);
-    CHECK(mp_gimmick_due(spot, spot, 1, &since, t0 + 3200 * ms));
+    CHECK(!mp_gimmick_due(spot, spot, 1, at, &since, t0 + 3000 * ms) && since == t0 + 3000 * ms);
+    CHECK(mp_gimmick_due(spot, spot, 1, at, &since, t0 + 3200 * ms));
+    // Run cont159: Ann walked past the cargo lift's spot (100.5, 46.9, 980.5) at 3.9 m and the count reached its end
+    // before her own game started the gimmick. Walking on within the reach starts the count again at each metre.
+    const float lift[3] = {100.5f, 46.9f, 980.5f};
+    since = 0;
+    for (int k = 0; k <= 7; k++)
+        CHECK(!mp_gimmick_due(lift, (float[3]){97.0f + k, 46.0f, 983.0f - 0.5f * k}, 0, at, &since, t0 + (uint64_t)k * 400 * ms));
+    CHECK(since == t0 + 2800 * ms);
 
     // The access gate. Run cont38: Ann pressed A at the ether channel of quest 121 for fifteen minutes and nothing
     // answered. A manager that holds no request passes every press.
