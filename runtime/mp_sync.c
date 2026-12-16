@@ -18,6 +18,7 @@
 #define CATCH_UP_NS 3000000000ull       // between attempts to catch up with a party member who went on
 #define STEPS_GRACE_NS 20000000000ull   // how long the leader's main-story purpose is ahead before a member's game follows it
 #define STEPS_ALL_NS 120000000000ull    // ... and before it follows through every task type (a talk too), not the safe ones only
+#define STEPS_NEAR 10                   // story points the leader may be ahead for that without this game having seen it level
 #define QUESTS_NS 2000000000ull         // between reads of this game's finished quests (mp_client_quests)
 #define BACK_IDLE_NS 6000000000ull      // with no quest left to follow for this long, a game a quest scene moved goes back
 #define BACK_FAR_M 200.0f               // farther than this from where it was, or on another map, it travels back
@@ -2186,7 +2187,8 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         // with the leader's, so the step's own talk is gone. In run cont171 Bea's game joined Ann's camp rest
         // (ev05170100, points 1299 to 1302) without its talk to Colony 15's residential guard (quest 5 purpose 130,
         // "Talk to the residential guard, then rest"); at point 1302 the guard no longer answered, and Bea's and
-        // Cal's games stayed at that purpose for over an hour.
+        // Cal's games stayed at that purpose for over an hour. Such a game need not have seen the leader level in this
+        // session (run cont177 began with Ann three points ahead), only within STEPS_NEAR points.
         int watcher = mp_game_spectating(), leader = v->party.n && mp_name_eq(v->party.m[0].name, name);
         int steps_differ = leader && p->story == now && p->purpose[1] && me->purpose[1] && p->purpose[1] != me->purpose[1];
         if (leader && !steps_differ) story.steps_at = 0;
@@ -2198,7 +2200,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         int every = behind && mp_elapsed_ns(now_ns, story.behind_at) >= STEPS_ALL_NS;
         if (idx >= 0 && mine >= 0 && mp_party_find(&v->party, name) >= 0 && p->story && p->story <= now && !steps_on) story.seen[idx].level = now;
         else if (idx >= 0 && mine >= 0 && mp_party_find(&v->party, name) >= 0 && can_join && !*story.with &&
-                 (p->story > now || steps_on) && (story.seen[idx].level == now || watcher) &&
+                 (p->story > now || steps_on) && (story.seen[idx].level == now || watcher || (every && p->story - now <= STEPS_NEAR)) &&
                  mp_elapsed_ns(now_ns, story.catch_at) >= CATCH_UP_NS) {
             story.catch_at = now_ns;
             const uint32_t *member = (watcher || steps_on) && leader && p->purpose[1] ? p->purpose : NULL;
