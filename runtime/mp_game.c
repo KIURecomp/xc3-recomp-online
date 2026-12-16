@@ -1248,6 +1248,21 @@ static int evt_row(const Table *t, const char *event, size_t len) {
     return -1;
 }
 
+int mp_event_name(uint64_t g, uint32_t id, char *out, size_t size) {
+    const Table *found;
+    int ok = id && size ? evt_lists(g, &found) : 0;
+    for (int l = 0; ok && l < EVT_LISTS; l++) {
+        const Table *t = &found[l];
+        Col at = column(t, EVT_NAME);
+        if (!(ok >> l & 1) || at.size != 4 || id < t->h[2] || id - t->h[2] >= t->h[1]) continue;
+        char name[64] = "";
+        if (!plat_mem_read(t->at + t->h[8] + cell(t, id - t->h[2], at), name, sizeof name - 1) || !name[0]) return 0;
+        snprintf(out, size, "%s", name);
+        return 1;
+    }
+    return 0;
+}
+
 uint32_t mp_event_story_set(uint64_t g, const char *event) {
     const Table *found;
     int ok = event ? evt_lists(g, &found) : 0;

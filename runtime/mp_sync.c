@@ -2048,6 +2048,13 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
     for (int k = 0; k < v->peers_n; k++) {
         const MpPose *p = &v->peers[k].pose;
         const char *name = v->peers[k].name, *event = p->event;
+        // The pose's name is cut to MP_NAME - 1 characters: run cont165 got "gev_gimmick_ma09a_castl" for
+        // gev_gimmick_ma09a_castle_002, which names no GMK_Event row, so the device's event was taken for a scene
+        // and joined whatever this game's quest said. The full name comes from the event's id (evt.bdat).
+        char full[64];
+        if (p->event_id && strlen(event) >= MP_NAME - 1 && mp_event_name(g, p->event_id, full, sizeof full) &&
+            !strncmp(full, event, strlen(event)))
+            event = full;
         int mate = mine >= 0 && p->map == me->map && mp_in_range(me->pos, p->pos) && mp_party_find(&v->party, name) >= 0;
         int idx = -1, free_idx = -1;
         for (int t = 0; t < MP_SEEN; t++) {

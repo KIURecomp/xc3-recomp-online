@@ -385,6 +385,9 @@ uint32_t mp_event_setting(uint64_t g, uint32_t after, uint32_t upto, char *out, 
 // ev04120100 and the four scenes linked after it, then the talk sq000600f that starts quest 125): its id, with its name
 // copied to out; 0 when the event links to nothing. *self gets the event's own id (0 when no list has it).
 uint32_t mp_event_link(uint64_t g, const char *event, uint32_t *self, char *out, size_t size);
+// The file name of event `id` in the evt.bdat lists (EVT_listEv, EVT_listFev, EVT_listQst), copied to out; 0 when no
+// loaded list has the id. A pose carries an event's name cut to MP_NAME - 1 characters, and its id whole.
+int mp_event_name(uint64_t g, uint32_t id, char *out, size_t size);
 
 // ---- story / builds / items / tutorials subsystem (mp_sync.c)
 void mp_sync_reset(Cpu *c, uint64_t g);
