@@ -158,7 +158,40 @@ const RtConfig *rt_config(void) { return &cfg; }
 
 // ---- runtime services the generated code calls (cpu.h)
 volatile int g_fnprof = 0;
-void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) { (void)addr, (void)lr, (void)x0; }
+
+// XC3_FNWATCH=<addr>[@<caller>][,...] (guest addresses in hex, up to 16): every entry into one of those functions is
+// logged with its caller and first argument, the first 64 times each (with @<caller>, only the entries whose return
+// address is that one: a function the whole game calls is watched from one call site), for finding which check in the game's code turns an
+// input away. Every guest function then pays a call here, so the game runs slower while it is set.
+static uint64_t fnwatch_at[16], fnwatch_lr[16];
+static uint32_t fnwatch_hits[16];
+static int fnwatch_n;
+
+void fnprof_hit(uint64_t addr, uint64_t lr, uint64_t x0) {
+    for (int i = 0; i < fnwatch_n; i++)
+        if (fnwatch_at[i] == addr && (!fnwatch_lr[i] || fnwatch_lr[i] == lr)) {
+            uint32_t n = __atomic_add_fetch(&fnwatch_hits[i], 1, __ATOMIC_RELAXED);
+            if (n <= 64) rt_log("fnwatch: %llx #%u from %llx x0 %llx", (unsigned long long)addr, n, (unsigned long long)lr,
+                                (unsigned long long)x0);
+            return;
+        }
+}
+
+static void parse_fnwatch(void) {
+    const char *e = cfg_get("XC3_FNWATCH");
+    for (const char *p = e; p && *p && fnwatch_n < 16;) {
+        char *end;
+        unsigned long long a = strtoull(p, &end, 16);
+        if (end == p) break;
+        fnwatch_lr[fnwatch_n] = *end == '@' ? strtoull(end + 1, &end, 16) : 0;
+        fnwatch_at[fnwatch_n++] = a;
+        p = end + (*end == ',');
+    }
+    if (fnwatch_n) {
+        rt_log("XC3_FNWATCH: logging entries into %d functions", fnwatch_n);
+        g_fnprof = 1;
+    }
+}
 
 void rt_brk(Cpu *c, uint32_t imm, uint64_t pc) {
     char at[128], lr[128];
@@ -683,6 +716,7 @@ int main(int argc, char **argv) {
     AddVectoredExceptionHandler(0, diag_handler);
 #endif
     parse_trace();
+    parse_fnwatch();
     prof_start();
     // Timed guest waits (kernel.c block_inner) sleep in whole milliseconds; at the default 15.6 ms tick a 1 ms wait
     // costs a full tick. XC3_TIMER_1MS=0 keeps the default for comparison.
