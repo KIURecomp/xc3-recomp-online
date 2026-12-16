@@ -20,3 +20,4 @@ void gfx_window_closed(void);              // the player closed the window: save
 void gfx_window_set_refresh(double hz);    // the refresh rate of the window's monitor, 0 unknown
 int gfx_cfg_fullscreen(void);              // XC3_FULLSCREEN
 void gfx_cfg_window_size(int *w, int *h);  // XC3_WINDOW_SIZE, the default when unparsable or out of range
+int gfx_cfg_window_pos(int *x, int *y);    // XC3_WINDOW_POS: 1 and the window's top-left corner when set, else 0

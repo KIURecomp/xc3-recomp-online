@@ -74,15 +74,22 @@ void gfx_window_closed(void) {
 }
 
 // XC3_FULLSCREEN=1: borderless window over the monitor. XC3_WINDOW_SIZE=<w>x<h>: client area of the window (the
-// swapchain follows the window; the game image is scaled to it).
+// swapchain follows the window; the game image is scaled to it), from 320x180: test runs tile five games on a
+// 1024x768 desktop. XC3_WINDOW_POS=<x>,<y>: the desktop position of the window's top-left corner (frame included)
+// when it opens; unset, the system places it.
 int gfx_cfg_fullscreen(void) { return cfg_bool("XC3_FULLSCREEN"); }
 
 void gfx_cfg_window_size(int *w, int *h) {
     int x = 0, y = 0;
-    if (sscanf(cfg_value("XC3_WINDOW_SIZE"), "%dx%d", &x, &y) != 2 || x < 640 || y < 360 || x > 7680 || y > 4320)
+    if (sscanf(cfg_value("XC3_WINDOW_SIZE"), "%dx%d", &x, &y) != 2 || x < 320 || y < 180 || x > 7680 || y > 4320)
         sscanf(cfg_meta("WINDOW_SIZE")->def, "%dx%d", &x, &y);   // unparsable or out of range: the default
     *w = x;
     *h = y;
+}
+
+int gfx_cfg_window_pos(int *x, int *y) {
+    const char *v = cfg_get("XC3_WINDOW_POS");   // no row in the settings table: a test setting, no default
+    return v && sscanf(v, "%d,%d", x, y) == 2;
 }
 
 // The refresh rate of the window's monitor (XC3_FPS_LIMIT=display), measured by the back end's window thread when the

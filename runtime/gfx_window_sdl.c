@@ -254,6 +254,8 @@ static void open_window(void *arg) {
         return;
     }
     set_pixel_size(w, h);   // w x h were window units; the setting is in pixels
+    int px, py;
+    if (gfx_cfg_window_pos(&px, &py)) SDL_SetWindowPosition(g_win, px, py);
     density_update();
     note_applied();
     refresh_rate_update();
