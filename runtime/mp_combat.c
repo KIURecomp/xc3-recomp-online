@@ -365,6 +365,32 @@ static uint32_t foe_vitals(Cpu *c, uint64_t g, uint32_t handle, uint32_t *max_hp
     return hp;
 }
 
+// Gives an enemy this game follows another game for that game's level and maximum HP (the HP itself follows).
+static void foe_level_set(Cpu *c, uint64_t g, uint32_t handle, uint8_t level, uint32_t max_hp, MpFoe *f, uint32_t type,
+                          uint8_t nth, const char *runner) {
+    // Once for each enemy and level: should the level not take, the next frames do not set it again and again.
+    static struct { uint32_t handle; uint8_t level; } done[32];
+    static unsigned done_n;
+    for (unsigned k = 0; k < 32; k++)
+        if (done[k].handle == handle && done[k].level == level) return;
+    done[done_n++ % 32] = (__typeof__(done[0])){handle, level};
+    uint64_t side = mp_side_of(c, g, handle);
+    if (!side) return;
+    uint8_t was_level = f->level;
+    uint32_t was_max = f->max_hp;
+    if (level != f->level) rt_call(c, MOD_MAIN_BASE + FN_SET_LEVEL, 2, side, (uint64_t)level);
+    uint64_t st = rt_call(c, world_rd64(world_rd64(side) + 0x38), 1, side);
+    if (st) memcpy((void *)(uintptr_t)(st + HP_MAX), &max_hp, 4);
+    // FN_SET_LEVEL works the stats out again; the HP read now is what the follow below goes on from (it takes the
+    // lower of this and the runner's, and writes it when it differs from this).
+    uint32_t hp = 0;
+    if (st && plat_mem_read(st + HP, &hp, 4)) f->hp = hp;
+    f->level = level;
+    f->max_hp = max_hp;
+    rt_log("mp: enemy %u/%u has level %u and %u HP at most on %s's game, which runs it (this game had level %u and %u): set here",
+           type, nth, level, max_hp, runner, was_level, was_max);
+}
+
 void mp_foes_hud_tick(Cpu *c, uint64_t g, const uint8_t *state) {
     uint32_t req = __atomic_exchange_n(&foe_target_req, 0, __ATOMIC_ACQ_REL);
     int battle = world_loaded(state) && mp_in_battle_now(g) && !mp_in_chain() && !world_staged(g, state);
@@ -5025,6 +5051,12 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
                 fh->direct_dealt = fh->shield_dealt = 0;
                 fh->runs = 0;
             }
+            // The level and maximum HP are the running game's: each game rolls a field enemy's level within its
+            // placement's range when it spawns it, so one enemy can be of two levels and two maxima on two games, and
+            // the HP the runner sends filled its bar to another fraction here. In run cont187 t2492 was L46 with 113220
+            // HP on Ann's and Bea's games and L45 with 107227 on Cal's and Dee's.
+            if (runs->level && runs->max_hp && (runs->level != f->level || runs->max_hp != f->max_hp))
+                foe_level_set(c, g, x.handle, runs->level, runs->max_hp, f, x.type, x.nth, runs_name);
             int in_chain_grace = chain_now || (x.chain_grace_ns && now_ns < x.chain_grace_ns);
             if (in_chain_grace) {
                 x.hp = runs->hp;
