@@ -19,6 +19,7 @@
 #define CHAIN_ART_MASK  ((1u << B_X) | (1u << B_Y) | (1u << B_B))
 #define CHAIN_BARRIER_NS (5 * SEC_NS)
 #define CHAIN_STALL_NS (60 * SEC_NS)   // the longest a choice waits for a game that does not catch up
+#define CHAIN_STALL_SURE_NS (8 * SEC_NS)   // the same once the picker's pose shows the wait cannot end (mp_chain_share)
 // A remote picker's choice comes within CHAIN_STALL_NS + PICK_AUTO_NS of the menu, which opens after the previous Art
 // has played: past this since the last choice, its game has stopped taking part (chain_round_picker).
 #define CHAIN_PICKER_LOST_NS (CHAIN_STALL_NS + PICK_AUTO_NS + 30 * SEC_NS)
@@ -204,6 +205,7 @@ typedef struct {
     uint16_t hp_mask;
     uint8_t wait_result;
     int controller; // 1 local, -1 remote, 0 outside shared playback
+    uint8_t received_from; // where received was taken: 1 the picker's latest outcome, 2 its past ones (chain_trace)
     struct { char name[MP_NAME]; uint32_t damage; } peers[MP_PLAYERS];
 } ChainResult;
 
@@ -237,6 +239,56 @@ void mp_combat_actions_open(int open) {
 }
 static ChainState ch = {.last = MP_CHARS};
 static ChainResult chain_result;
+// One line per Chain Attack choice on every game (chain_trace_step): the phases the choice went through, this game's
+// part in it, and the outcome it scored with. In run cont171 a member's game stood in round 1's score phase for an
+// outcome the picker's pose never carried, and two games went back to the fighter menu after the round's last choice;
+// the stall lines (mp_chain_share) could not say which choice numbering, role or outcome each game had used.
+static struct {
+    uint32_t key, session;      // round << 8 | choice of the line being gathered (0: none), and its Chain Attack
+    char path[112];             // the phases, '>'-separated
+    uint8_t last_phase, full;
+    int8_t ctl_lo, ctl_hi;      // chain_result.controller seen during the choice
+    int8_t rated;               // mp_game_chain_rating's answer (-1: not called)
+    int8_t checked;             // mp_game_chain_check: -1 not called, else resolved << 1 | ended
+    uint8_t scored_from;        // mp_game_chain_score: 0 not past its poll, 1/2 the picker's latest/past outcome, 3 native
+    MpChainOutcome scored;      // the outcome a joined game scored this choice with
+    char picker[MP_NAME];
+} ctr;
+
+static void chain_trace_flush(void) {
+    if (!ctr.key) return;
+    static const char *from[] = {"not scored", "the picker's latest outcome", "the picker's past outcomes", "its own score"};
+    const MpChainOutcome *o = &chain_result.outcome;
+    int mine = o->status && ((uint32_t)o->round << 8 | o->pick) == ctr.key;
+    rt_log("mp: chain trace: round %u choice %u: phases %s%s; picker %s, role %d..%d; scored with %s (round %u choice %u "
+           "status %u TP %u); rating %d; done check %d; outcome sent: %s%u/%u status %u TP %u",
+           ctr.key >> 8, ctr.key & 0xff, ctr.path, ctr.full ? ">..." : "", ctr.picker[0] ? ctr.picker : "-", ctr.ctl_lo,
+           ctr.ctl_hi, from[ctr.scored_from < 4 ? ctr.scored_from : 0], ctr.scored.round, ctr.scored.pick,
+           ctr.scored.status, ctr.scored.tp, ctr.rated, ctr.checked, mine ? "" : "none, last ", o->round, o->pick,
+           o->status, o->tp);
+    ctr.key = 0;
+}
+
+static void chain_trace_step(uint8_t phase) {
+    uint32_t key = (uint32_t)ch.round << 8 | ch.picks;
+    if (key != ctr.key || ch.session != ctr.session) {
+        chain_trace_flush();
+        memset(&ctr, 0, sizeof ctr);
+        ctr.key = key ? key : 0x10000;      // round 0 (the intro) still gets a line
+        ctr.session = ch.session;
+        ctr.ctl_lo = ctr.ctl_hi = (int8_t)chain_result.controller;
+        ctr.rated = ctr.checked = -1;
+    }
+    if (chain_result.controller < ctr.ctl_lo) ctr.ctl_lo = (int8_t)chain_result.controller;
+    if (chain_result.controller > ctr.ctl_hi) ctr.ctl_hi = (int8_t)chain_result.controller;
+    snprintf(ctr.picker, sizeof ctr.picker, "%s", ch.picker);
+    if (phase != ctr.last_phase || !ctr.path[0]) {
+        size_t n = strlen(ctr.path);
+        if (n + 5 < sizeof ctr.path) snprintf(ctr.path + n, sizeof ctr.path - n, "%s%u", n ? ">" : "", phase);
+        else ctr.full = 1;
+        ctr.last_phase = phase;
+    }
+}
 static _Thread_local const uint32_t *sChainArtReply;
 // HUD commands carry the round/pick above a local session ID or a remote grade's TP.
 static uint64_t sChainDisplayTp, sChainGradeTp;
@@ -3155,9 +3207,11 @@ void mp_game_chain_rating(Cpu *c) {
             memcpy((void *)(uintptr_t)result, outcome->data, sizeof outcome->data);
         }
         c->x[0] = outcome->status == 2;
+        ctr.rated = (int8_t)c->x[0];
         return;
     }
     uint64_t qualified = rt_call(c, MOD_MAIN_BASE + FN_CHAIN_RATING, 3, chain, order, result);
+    ctr.rated = (int8_t)(qualified & 1);
     if (chain_result.controller > 0) {
         MpChainOutcome *outcome = &chain_result.outcome;
         *outcome = (MpChainOutcome){.round = ch.round, .pick = ch.picks, .status = 1 + (qualified & 1)};
@@ -3317,6 +3371,7 @@ void mp_game_chain_pair_exit(Cpu *c) {
 void mp_game_chain_score(Cpu *c) {
     uint64_t busy = rt_call(c, MOD_MAIN_BASE + FN_CHAIN_ART_BUSY, 3, c->x[0], c->x[1], c->x[2]);
     ch.art_busy = (uint8_t)(busy & 1);
+    if (!(busy & 1) && chain_result.controller >= 0 && !ctr.scored_from) ctr.scored_from = 3;
     if (!(busy & 1) && chain_result.controller > 0) {
         uint64_t battle = world_rd64(world_rd64(MOD_MAIN_BASE + BATTLE));
         ch.score = (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_CHAIN_SCORE, 1, c->x[19]);
@@ -3327,6 +3382,7 @@ void mp_game_chain_score(Cpu *c) {
             busy = 1;
         } else {
             uint64_t battle = world_rd64(world_rd64(MOD_MAIN_BASE + BATTLE));
+            if (!ctr.scored_from) ctr.scored = chain_result.received, ctr.scored_from = chain_result.received_from;
             ch.score = chain_result.received.tp;
             ch.scored = ch.picks;
             rt_call(c, MOD_MAIN_BASE + FN_CHAIN_SET_TP, 2, world_rd64(battle + 8), (uint64_t)ch.score);
@@ -3367,6 +3423,7 @@ void mp_game_chain_check(Cpu *c) {
         ch.ended = (uint8_t)(ended & 1);
     }
     c->x[0] = ended;
+    ctr.checked = (int8_t)(resolved << 1 | (ended & 1));
 }
 
 void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_on, uint64_t *take_buttons) {
@@ -3581,7 +3638,7 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         me->chain_cur[0] = cur_key;
         me->chain_cur[1] = choosing ? cur_pos : 0xff;
         if (chain_result.session != me->chain_session) chain_result = (ChainResult){.session = me->chain_session};
-        if (chooser && chain_has_outcome(&chooser->chain_outcome)) chain_result.received = chooser->chain_outcome;
+        if (chooser && chain_has_outcome(&chooser->chain_outcome)) chain_result.received = chooser->chain_outcome, chain_result.received_from = 1;
         // The picker's pose carries its last outcomes too: a game still in the score phase of an earlier choice takes
         // its own from there. With only the latest outcome on the pose, a member's game that reached that phase after
         // the picker's had moved to the next choice waited for an outcome that never came: in run cont142 Bea's and
@@ -3589,7 +3646,7 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         // Ethel and Cammuravi took over three minutes, each of Ann's choices waiting out CHAIN_STALL_NS, and the
         // members' games left them.
         for (int k = 0; chooser && !chain_has_outcome(&chain_result.received) && k < MP_CHAIN_PAST; k++)
-            if (chain_has_outcome(&chooser->chain_past[k])) chain_result.received = chooser->chain_past[k];
+            if (chain_has_outcome(&chooser->chain_past[k])) chain_result.received = chooser->chain_past[k], chain_result.received_from = 2;
         if (chooser && chooser->chain_reactivation.round == ch.round) chain_result.received_reactivation = chooser->chain_reactivation;
         me->chain_outcome = chain_result.outcome;
         if (chain_result.outcome.status) chain_result.past[chain_result.outcome.pick % MP_CHAIN_PAST] = chain_result.outcome;
@@ -3597,6 +3654,7 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         me->chain_reactivation = chain_result.reactivation;
         int shared = me->chain_session && ch.round && idx >= 0 && v->party.n > 1 && !ch.aborted;
         chain_result.controller = shared && who >= 0 ? (who == idx ? 1 : -1) : 0;
+        chain_trace_step(*phase);
         if (chain_result.pair_waiting && (*phase == CHAIN_PAIR_END || *phase == CHAIN_PAIR_END - 1)) {
             chain_close_pair(c, state);
             me->chain_phase = *phase;
@@ -3696,11 +3754,28 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                        po ? "" : "(no picker's pose)", po ? po->round : 0, po ? po->pick : 0, po ? po->status : 0,
                        got->round, got->pick, got->status, ch.art_busy);
             }
-            if (mp_elapsed_ns(now, ch.behind_at) >= CHAIN_STALL_NS) {
+            // The wait cannot end when the picker's game is in a later round while this one stands in a menu or the
+            // score phase of this round (the picker makes no more choices here, and chain_pick_for takes a record only
+            // of this round), or when this one waits in the score phase for an outcome the picker's pose has passed:
+            // its past outcomes hold later choices of this round but not this one. Run cont171: games waited the full
+            // CHAIN_STALL_NS each time, and the picker's game waited for them (wait_finish), a minute per choice.
+            int waits = choosing || *phase == CHAIN_SCORE;
+            int past_mine = 0, past_later = 0;
+            for (int k = 0; chooser && k < MP_CHAIN_PAST; k++) {
+                const MpChainOutcome *q = &chooser->chain_past[k];
+                if (!q->status || q->round != ch.round) continue;
+                if (q->pick == ch.picks) past_mine = 1;
+                else if (q->pick > ch.picks) past_later = 1;
+            }
+            int sure = waits && ((chooser && chooser->round > ch.round) ||
+                                 (*phase == CHAIN_SCORE && !chain_has_outcome(&chain_result.received) && past_later && !past_mine));
+            uint64_t limit = sure ? CHAIN_STALL_SURE_NS : CHAIN_STALL_NS;
+            if (mp_elapsed_ns(now, ch.behind_at) >= limit) {
                 if (!ch.aborted)
                     rt_log("mp: chain attack: %s's game is at round %u choice %u and this one has stood at round %u choice %u "
-                           "(phase %u) for %u s: this game leaves the Chain Attack", ch.starter, starter->round, starter->picks,
-                           ch.round, ch.picks, *phase, (unsigned)(CHAIN_STALL_NS / SEC_NS));
+                           "(phase %u) for %u s%s: this game leaves the Chain Attack", ch.starter, starter->round, starter->picks,
+                           ch.round, ch.picks, *phase, (unsigned)(limit / SEC_NS),
+                           sure ? ", and the picker's game has gone past what it waits for" : "");
                 ch.aborted = 1;
                 ch.ended = 1;
                 ch.checked = ch.picks;
@@ -3880,6 +3955,7 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         memcpy(me->pick, ch.made, sizeof ch.made);
         memcpy(ch.terminal, (const uint8_t *)me + offsetof(MpPose, round), sizeof ch.terminal);
     } else {
+        chain_trace_flush();
         if (ch.session && ch.joined != CHAIN_PENDING) {
             ch.finished_session = ch.session;
             ch.session = 0;
