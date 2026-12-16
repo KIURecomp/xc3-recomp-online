@@ -139,6 +139,7 @@
 #define TAB_QST_LIST     0xdc           // ids of the BDAT tables the game keeps under SYS_DATA + 0x23a000
 #define TAB_QST_PURPOSE  0xdd
 #define TAB_QST_TASK     0xde
+#define TAB_QST_TASK_GMK 0xe9          // QST_TaskGimmick: +4 the gimmick id (QST_Task slot type 9 names a row)
 #define TAB_QST_TASK_COND 0xeb          // QST_TaskCondition (the table ids are places in the list of table names at main+0x14d2954)
 #define TAB_FLD_COND_LIST 0x9b          // FLD_ConditionList
 #define TAB_FLD_COND_QUEST 0x9d         // FLD_ConditionQuest

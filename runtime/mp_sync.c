@@ -1328,8 +1328,9 @@ static int gimmick_load(Cpu *c, uint64_t g, uint32_t id, GimmickFound *f) {
 }
 
 // This game's event gimmick for `event`: one whose condition holds is taken first. Returns 1 when a GMK_Event row
-// names the event (it is a gimmick event), with f->gimmick 0 when this game has no gimmick of it loaded.
-static int gimmick_find(Cpu *c, uint64_t g, const char *event, GimmickFound *f) {
+// names the event (it is a gimmick event), with f->gimmick 0 when this game has no gimmick of it loaded; `rows` (may be
+// NULL) gets the GMK_Event row ids, GIMMICK_ROWS_MAX at most, and `*n_rows` their number.
+static int gimmick_find_rows(Cpu *c, uint64_t g, const char *event, GimmickFound *f, uint32_t *rows, int *n_rows) {
     uint64_t data = mp_game_system(g, SYS_GIMMICKS) ? mp_game_system(g, SYS_DATA) : 0;
     uint32_t ids[GIMMICK_ROWS_MAX];
     int n = data && *event && *event != '#' ? gimmick_rows(data, event, ids, GIMMICK_ROWS_MAX) : 0;
@@ -1338,7 +1339,48 @@ static int gimmick_find(Cpu *c, uint64_t g, const char *event, GimmickFound *f) 
         GimmickFound here;
         if (gimmick_load(c, g, ids[k], &here)) *f = here;
     }
+    if (rows) memcpy(rows, ids, sizeof(uint32_t) * (size_t)n);
+    if (n_rows) *n_rows = n;
     return n != 0;
+}
+
+static int gimmick_find(Cpu *c, uint64_t g, const char *event, GimmickFound *f) {
+    return gimmick_find_rows(c, g, event, f, NULL, NULL);
+}
+
+// Whether a purpose's task row has a counted Gimmick task (slot type 9) on gimmick `id` (QST_TaskGimmick +4).
+static int purpose_names_gimmick(uint64_t data, uint64_t purpose_row, uint32_t id) {
+    uint64_t task = quest_row(data, TAB_QST_TASK, quest_u(purpose_row + 6, 2), NULL);
+    for (int k = 0; task && k < 4; k++) {
+        uint64_t slot = task + 5 + 11ull * k;
+        if (quest_u(slot, 1) != 9 || !quest_u(slot + 5, 1)) continue;
+        uint64_t row = quest_row(data, TAB_QST_TASK_GMK, quest_u(slot + 1, 2), NULL);
+        if (row && quest_u(row + 4, 4) == id) return 1;
+    }
+    return 0;
+}
+
+// Whether a purpose after the current one of an active quest of this game (NextPurposeA, 64 at most) has a Gimmick task
+// on gimmick `id`, while no current purpose has one: this game has that gimmick's step ahead of it, with other steps
+// between. The Keves Castle hangar (story 1253): quest 4's purposes 198 and 199 open the doors 1056 and 1055 (Gimmick
+// tasks on the doors), and 200 is the device castle_002 (a Gimmick task on its event gimmick, which moves the hangar's
+// bridges). In run cont154 Ann used the device while Bea's and Cal's games were still at 198 with door 1056 shut in
+// front of them; both were brought to her and their own gimmicks played gev_gimmick_ma09a_castle_002. Its task did not
+// count there (not their current purpose), the gimmick never waits again, and their doors stayed shut: in run cont163
+// Bea's game (at 199) had door 1055 beyond its raised bridge, and Cal's (at 200) a device that will not start again.
+static int gimmick_task_later(uint64_t qm, uint64_t data, uint32_t id) {
+    int later = 0;
+    for (uint64_t node = world_rd64(qm + 0x70), guard = 0; node && guard < 1024; node = world_rd64(node), guard++) {
+        uint32_t p = quest_u(node + 0x18 + 8, 4);
+        uint64_t row = quest_row(data, TAB_QST_PURPOSE, p, NULL);
+        if (row && purpose_names_gimmick(data, row, id)) return 0;
+        for (int k = 0; row && k < 64 && !later; k++) {
+            p = quest_u(row + 8, 2);                                    // NextPurposeA; 0x7530 and 0x7531 end the quest
+            row = p && p < 0x7530 ? quest_row(data, TAB_QST_PURPOSE, p, NULL) : 0;
+            later = row && purpose_names_gimmick(data, row, id);
+        }
+    }
+    return later;
 }
 
 // The kind of the event `event` a party member plays now (mp.h, MpFieldEvent), and whether this game still has it
@@ -1362,9 +1404,18 @@ static MpFieldEvent field_event(Cpu *c, uint64_t g, const char *event, uint32_t 
         return e;
     }
     GimmickFound f;
-    if (gimmick_find(c, g, event, &f)) {
+    uint32_t rows[GIMMICK_ROWS_MAX];
+    int n_rows = 0;
+    if (gimmick_find_rows(c, g, event, &f, rows, &n_rows)) {
         e.kind = MP_EV_GIMMICK;
         e.ahead = !f.gimmick || f.waits;   // not loaded here yet: it can still wait, as far as this game can tell
+        // A gimmick that a later purpose of this game's quests is about (gimmick_task_later) is that purpose's to
+        // start: played now, its task would not count, and the steps before it (a door to open) would be skipped.
+        for (int k = 0; qm && k < n_rows && !e.later; k++) {
+            uint64_t row = quest_row(data, TAB_GMK_EVENT, rows[k], NULL);
+            e.later = row && gimmick_task_later(qm, data, quest_u(row, 4));
+        }
+        if (e.later) e.ahead = 0;
     }
     return e;
 }
@@ -2028,6 +2079,9 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         if (rule == MP_EV_STAY_POINT) {
             rt_log("mp: %s plays the %s %s from point %u of the story; this game is at %u and does not", name,
                    kind.kind == MP_EV_GIMMICK ? "event gimmick" : "story event", event, p->story, story.point);
+        } else if (rule == MP_EV_STAY_DONE && kind.kind == MP_EV_GIMMICK && kind.later) {
+            rt_log("mp: event gimmick %s started by %s: this game's quest has steps to play before the one this gimmick is "
+                   "about, so this player stays where they are and plays it at that step", event, name);
         } else if (rule == MP_EV_STAY_DONE && kind.kind == MP_EV_GIMMICK) {
             rt_log("mp: event gimmick %s started by %s: this game's gimmick for it does not wait for it (this game played it "
                    "before), so this player stays where they are", event, name);

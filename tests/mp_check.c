@@ -2201,6 +2201,9 @@ static void field_events(void) {
     CHECK(mp_field_event(&(MpFieldEvent){MP_EV_GIMMICK, 1, 1}) == MP_EV_JOIN);
     CHECK(mp_field_event(&(MpFieldEvent){MP_EV_GIMMICK, 1, 0}) == MP_EV_STAY_DONE);
     CHECK(mp_field_event(&(MpFieldEvent){MP_EV_GIMMICK, 0, 1}) == MP_EV_STAY_POINT);
+    // Story 1253: Ann uses the hangar's device castle_002 (quest 4 purpose 200); Bea's game, at 198 with door 1056
+    // still to open, has the device's step later on its quest (field_event: ahead 0, later 1) and stays.
+    CHECK(mp_field_event(&(MpFieldEvent){MP_EV_GIMMICK, 1, 0, 1}) == MP_EV_STAY_DONE);
     // A quest step's scene: joined only by a game whose quest leads to it (cont24); any other scene: joined.
     CHECK(mp_field_event(&(MpFieldEvent){MP_EV_QUEST_STEP, 1, 1}) == MP_EV_JOIN);
     CHECK(mp_field_event(&(MpFieldEvent){MP_EV_QUEST_STEP, 1, 0}) == MP_EV_STAY_DONE);

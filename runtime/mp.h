@@ -418,6 +418,8 @@ typedef struct {
     uint8_t kind;         // MP_EV_*
     uint8_t same_point;   // the member plays it from this game's story point
     uint8_t ahead;        // quest step: this game's quest leads to it; gimmick: this game's gimmick still waits for it
+                          // and no purpose of this game's quests after their current ones names the gimmick
+    uint8_t later;        // gimmick: a purpose after one of this game's current ones names it (a quest task on it)
 } MpFieldEvent;
 enum { MP_EV_OWN, MP_EV_LATER, MP_EV_STAY_POINT, MP_EV_STAY_DONE, MP_EV_JOIN };   // what this game does
 int mp_field_event(const MpFieldEvent *e);
