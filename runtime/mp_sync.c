@@ -17,6 +17,7 @@
 #define JOIN_TIMEOUT_NS 5000000000ull   // max wait for a peer's event to start in our story before reverting
 #define CATCH_UP_NS 3000000000ull       // between attempts to catch up with a party member who went on
 #define STEPS_GRACE_NS 20000000000ull   // how long the leader's main-story purpose is ahead before a member's game follows it
+#define STEPS_ALL_NS 120000000000ull    // ... and before it follows through every task type (a talk too), not the safe ones only
 #define QUESTS_NS 2000000000ull         // between reads of this game's finished quests (mp_client_quests)
 #define BACK_IDLE_NS 6000000000ull      // with no quest left to follow for this long, a game a quest scene moved goes back
 #define BACK_FAR_M 200.0f               // farther than this from where it was, or on another map, it travels back
@@ -52,6 +53,7 @@ typedef struct {
     uint32_t together_id;          // the event this game last played together with the member it follows
     uint32_t purpose[2];           // this game's main-story purposes, as quest_main last read them in the field
     uint64_t steps_at;             // since when the leader's purposes differ from this game's at the same story point
+    uint64_t behind_at;            // since when the leader's purposes differ from this game's, the leader level or ahead
     uint64_t quests_at;            // the last read of this game's finished quests
     // Where the first scene quests_follow started took this game from, and since when no quest is left to follow.
     uint64_t back_at, back_idle;
@@ -1173,7 +1175,9 @@ static int quest_stop(const char *why, const char *event, int done) {
 // game afterwards (lessons_follow).
 // `member` and `watcher` are for the catch-up of a game whose player only watches (quest_reach): the purposes run up to
 // the member's, and every task type is forced, as the watcher's game finishes none by its own play (a supply crate to
-// open, a person to talk to). Such a game keeps the party's story and has nothing of its own to miss.
+// open, a person to talk to). Such a game keeps the party's story and has nothing of its own to miss. A playing
+// member's game gets `watcher` too once the leader has been a purpose ahead for STEPS_ALL_NS, at its story point or a
+// later one (quest_reach's caller).
 // `upto`, when not 0, is the story point of the member this game catches up with (the catch-up, event NULL): the
 // purposes are left alone while the scene at the end of the path sets a later point (evt.bdat, mp_event_story_set),
 // as the member has not played it yet. In run cont39 Bea's game, at point 1076, completed four purposes (resting at
@@ -2178,18 +2182,27 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         // follows the leader's steps at the same story point after STEPS_GRACE_NS, through the task types safe to
         // force only (a battle, a place, a scene, a condition): in run cont69 Ann rested at the Colony 4 Barracks and
         // announced the departure, and Bea's and Cal's games, which went with her, still asked them to rest there.
+        // After STEPS_ALL_NS every task type is forced, a talk too: the step's scene may have played on this game
+        // with the leader's, so the step's own talk is gone. In run cont171 Bea's game joined Ann's camp rest
+        // (ev05170100, points 1299 to 1302) without its talk to Colony 15's residential guard (quest 5 purpose 130,
+        // "Talk to the residential guard, then rest"); at point 1302 the guard no longer answered, and Bea's and
+        // Cal's games stayed at that purpose for over an hour.
         int watcher = mp_game_spectating(), leader = v->party.n && mp_name_eq(v->party.m[0].name, name);
         int steps_differ = leader && p->story == now && p->purpose[1] && me->purpose[1] && p->purpose[1] != me->purpose[1];
         if (leader && !steps_differ) story.steps_at = 0;
         else if (steps_differ && !story.steps_at) story.steps_at = now_ns ? now_ns : 1;
         int steps_on = steps_differ && (watcher || mp_elapsed_ns(now_ns, story.steps_at) >= STEPS_GRACE_NS);
+        int behind = leader && p->story >= now && p->purpose[1] && me->purpose[1] && p->purpose[1] != me->purpose[1];
+        if (leader && !behind) story.behind_at = 0;
+        else if (behind && !story.behind_at) story.behind_at = now_ns ? now_ns : 1;
+        int every = behind && mp_elapsed_ns(now_ns, story.behind_at) >= STEPS_ALL_NS;
         if (idx >= 0 && mine >= 0 && mp_party_find(&v->party, name) >= 0 && p->story && p->story <= now && !steps_on) story.seen[idx].level = now;
         else if (idx >= 0 && mine >= 0 && mp_party_find(&v->party, name) >= 0 && can_join && !*story.with &&
                  (p->story > now || steps_on) && (story.seen[idx].level == now || watcher) &&
                  mp_elapsed_ns(now_ns, story.catch_at) >= CATCH_UP_NS) {
             story.catch_at = now_ns;
             const uint32_t *member = (watcher || steps_on) && leader && p->purpose[1] ? p->purpose : NULL;
-            int done = quest_step_complete(c, g, NULL, p->story, member, watcher && member);
+            int done = quest_step_complete(c, g, NULL, p->story, member, (watcher && member) || every);
             if (done && member)
                 rt_log("mp: %s leads the party at purpose %u (quest purpose %u) and this game's quest was at %u (%u); this player "
                        "%s, so %d of its purposes are finished here", name, p->purpose[1], p->purpose[0], me->purpose[1],
