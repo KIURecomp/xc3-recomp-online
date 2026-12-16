@@ -128,6 +128,9 @@ static void script_load(void) {
 // The map-jump tour's input (tour.c), nav waypoint steerer (mp_game.c), and native UI mouse click pulse (ui_mouse.c).
 static uint64_t tour_buttons;
 static int32_t tour_rx, tour_lx, tour_ly;
+// The right stick's y: never written here, only from outside the process by a test tool that tilts the camera
+// (xc3-play campitch.py), so it is volatile and kept.
+__attribute__((used)) static volatile int32_t tour_ry;
 static PlatMutex ui_pulse_lock = PLAT_MUTEX_INIT;
 static uint64_t ui_pulse_btn;
 static uint64_t ui_pulse_until_ns[64];
@@ -661,10 +664,11 @@ static void poll_merged(uint64_t *buttons, int32_t *lx, int32_t *ly, int32_t *rx
     }
     script_apply(&b, sl, sr);
     uint64_t tb = __atomic_load_n(&tour_buttons, __ATOMIC_RELAXED);
-    int32_t trx = __atomic_load_n(&tour_rx, __ATOMIC_RELAXED);
+    int32_t trx = __atomic_load_n(&tour_rx, __ATOMIC_RELAXED), try_ = __atomic_load_n(&tour_ry, __ATOMIC_RELAXED);
     int32_t tlx = __atomic_load_n(&tour_lx, __ATOMIC_RELAXED), tly = __atomic_load_n(&tour_ly, __ATOMIC_RELAXED);
     b |= tb;
     if (trx) sr[0] = trx;
+    if (try_) sr[1] = try_;
     if (tlx || tly) sl[0] = tlx, sl[1] = tly;
     plat_mutex_lock(&ui_pulse_lock);
     if (ui_pulse_btn) {
