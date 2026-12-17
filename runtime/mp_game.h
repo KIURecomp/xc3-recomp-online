@@ -347,6 +347,7 @@ void mp_mates_release(Cpu *c, uint64_t g);
 void mp_enemy_defeated(Cpu *c, uint64_t g, const MpEncounter *event);
 int mp_combat_defeat_all(Cpu *c, uint64_t g);
 void mp_combat_watch_lost(void);
+int mp_combat_party_lost_within(uint64_t within);
 uint32_t mp_combat_boss_fight(Cpu *c, uint64_t g);
 void mp_rematch_started(void);
 void mp_combat_take_defeats(Cpu *c, uint64_t g);

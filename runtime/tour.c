@@ -26,6 +26,7 @@
 #include "host.h"
 #include "input.h"
 #include "layout.h"
+#include "mp_game.h"
 #include "nvn_api.h"
 #include "platform/platform.h"
 #include "world.h"
@@ -100,7 +101,30 @@ static float time_scale(void) {
     return scale;
 }
 
+// An outside jump whose load has not finished this long logs the world state and every guest thread's wait once. Run
+// cont252: Eve's game, asked to jump within map 22 from inside the Erythia relay base, held state word 0008000b (a map
+// loading, bit 0x80000 that world_loaded does not test) with its clock stopped for minutes while it went on presenting
+// frames.
+#define JUMP_LOAD_DUMP_NS (30 * 1000000000ull)
+static uint64_t jumped_at;   // when the last outside jump was made (0: its load finished or was reported)
+
 static void outside_jump(Cpu *c, uint64_t self) {
+    if (jumped_at) {
+        const uint8_t *js = world_state(c, self);
+        uint64_t t = plat_now_ns();
+        uint32_t jw = 0;
+        if (js) memcpy(&jw, js + 0xe8, 4);
+        if (world_loaded(js) && !(jw & 0x80000u) && time_scale() != 0.0f && t - jumped_at > 2000000000ull) {
+            rt_log("tour: the outside jump's load finished after %llu s", (unsigned long long)((t - jumped_at) / 1000000000ull));
+            jumped_at = 0;
+        } else if (t - jumped_at > JUMP_LOAD_DUMP_NS) {
+            rt_log("tour: the outside jump's load has not finished after %llu s: every thread's wait follows",
+                   (unsigned long long)((t - jumped_at) / 1000000000ull));
+            if (js) state_log("jump load", js);
+            kern_hang_dump();
+            jumped_at = 0;
+        }
+    }
     uint32_t map = tour_jump_map;
     if (!map) return;
     const uint8_t *st = world_state(c, self);
@@ -111,7 +135,10 @@ static void outside_jump(Cpu *c, uint64_t self) {
     // shown 0, no event). The bot asks only from the field.
     int busy = !world_loaded(st) || world_event();
     uint64_t now = plat_now_ns();
-    int held = time_scale() == 0.0f;
+    // The battle manager's own flag as well: it stays on after state bit 0x40 has cleared while the enemies the battle
+    // listed are still out. Runs cont252 and cont253: Eve's and Ann's jumps were made 24 s after the bit cleared with
+    // the flag still on, and each game stood at state word 0008000b with its clock stopped from then on.
+    int held = time_scale() == 0.0f || mp_in_battle_now(0);
     if (busy || (word & HOLD_BITS) || held) calm_since = 0;
     else if (!calm_since) calm_since = now ? now : 1;
     if (busy || (word & HOLD_BITS) || held || now - calm_since < CALM_NS) {
@@ -123,7 +150,7 @@ static void outside_jump(Cpu *c, uint64_t self) {
             rt_log("tour: Skip Travel to map %u from outside waits: %s (state word %08x)", map,
                    busy ? "the world is loading or in an event" : (word & 0x40) ? "a battle" :
                    (word & HOLD_BITS) ? "a menu, a tutorial or a field pause" :
-                   held ? "the world's time, held at 0" : "the world to stay free for 3 s", word);
+                   held ? "the world's time, held at 0, or the battle manager" : "the world to stay free for 3 s", word);
             if (st) state_log("Skip Travel waits", st);
         }
         return;
@@ -133,6 +160,7 @@ static void outside_jump(Cpu *c, uint64_t self) {
     said_for = 0;
     rt_log("tour: Skip Travel to map %u, landmark formation %08x, asked from outside the game", map, formation);
     world_jump(c, self, map, formation);
+    jumped_at = now ? now : 1;
 }
 
 void tour_tick(Cpu *c, uint64_t self) {

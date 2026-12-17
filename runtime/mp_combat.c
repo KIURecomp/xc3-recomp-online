@@ -107,6 +107,7 @@ typedef struct {
     uint64_t party_down_ns;            // since when every playable character is down in this game's battle (mp_mates_show)
     uint64_t party_down_seen_ns;       //   and when that was last read
     uint64_t watch_lost_ns;            // when a watcher's fight was found lost (mp_combat_watch_lost)
+    uint64_t mates_down_ns;            // when this game, in a battle, last saw no playable party character standing
     uint32_t slot_h[MP_CHARS][3];      // [0] human, [1] active body, [2] recent un-interlinked Ouroboros
     uint64_t slot_old_until[MP_CHARS];
     int16_t slot_actor_idx[MP_CHARS];
@@ -2430,6 +2431,7 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
     combat.fighting_mates = fighting_mates;
     combat.mates_up = mates_up;
     if (mates_up) combat.mates_up_ns = now_ns;
+    else if (fights) combat.mates_down_ns = now_ns;
     // The party is down when every character in this battle is: this player's own and those of the members whose games
     // are in it. A member out of range or in no battle here has characters this game's AI only walks, at the holder's
     // health, and they fight nothing here. In run cont148 Bea's Eunie and Taion were down for 18 minutes against t1662,
@@ -2484,6 +2486,12 @@ static int party_fights_on(void) {
 // story battle the party had lost: in run cont141, after the party's second wipe against Ethel and Cammuravi, Dee's game
 // entered their battle on its own, counted both defeated, and the party's games followed its story past the battle.
 void mp_combat_watch_lost(void) { combat.watch_lost_ns = plat_now_ns(); }
+
+// Whether this game, in a battle, saw every playable character of the party down within the last `within` ns: a
+// fight the party left then was lost by them, not won (mp_sync.c spectator_fight).
+int mp_combat_party_lost_within(uint64_t within) {
+    return combat.mates_down_ns && mp_elapsed_ns(plat_now_ns(), combat.mates_down_ns) < within;
+}
 
 // The FLD_EnemyData id of a story boss (mp_foe_category 1) in this game's own battle, or 0 when it has none.
 uint32_t mp_combat_boss_fight(Cpu *c, uint64_t g) {

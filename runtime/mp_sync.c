@@ -606,6 +606,15 @@ static void spectator_fight(Cpu *c, uint64_t g, const MpPose *me) {
     // This game's story point as mp_story_share last read it: the pose comes here before mp_story_share fills its
     // story, which says 0 (run cont143: "past this game's 0" in every watcher's fight).
     uint32_t point = story.point, boss = mp_combat_boss_fight(c, g);
+    // A fight the party has just lost is lost here too, field enemies or not: in run cont254 the party wiped at the
+    // Erythia relay base, their games went back to the landmark, and Dee's game, with the Hero still standing, counted
+    // the five enemies they had lost to as defeated and sent those defeats to every member.
+    if (mp_combat_party_lost_within(60 * SEC_NS)) {
+        mp_combat_watch_lost();
+        rt_log("mp: no party member is in this game's fight and its player only watches; every playable character of "
+               "the party was down in it within the last minute, so the party lost it: it is lost here, not won for nobody");
+        return;
+    }
     if (boss && (!point || ahead <= point)) {
         if (!point) return;   // this game's story point is not read yet: decided once it is
         mp_combat_watch_lost();
