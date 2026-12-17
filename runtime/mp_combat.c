@@ -26,6 +26,9 @@
 #define CHAIN_PICKER_LEFT_NS (5 * SEC_NS)
 #define CHAIN_ABORT_STUCK_NS (20 * SEC_NS)   // an aborted Chain Attack standing in one phase this long is closed (mp_chain_share)
 #define CHAIN_STARTER_ENDED_NS (10 * SEC_NS) // a starter's game past CHAIN_END this long is gone for a joined game (mp_chain_share)
+// Any Chain Attack standing at one round, choice and phase this long is closed: longer than the longest wait for a remote
+// picker (CHAIN_PICKER_LOST_NS) and for a joined game (CHAIN_STALL_NS).
+#define CHAIN_STUCK_NS (150 * SEC_NS)
 #define CHAIN_TP_REMOTE (UINT64_C(1) << 63)
 #define CHAIN_TP_READY (UINT64_C(1) << 62)
 #define CHAIN_TP_CUE (UINT64_C(1) << 61)
@@ -188,7 +191,8 @@ typedef struct {
     uint32_t behind_key;  // this game's round << 16 | choices << 8 | phase then
     uint8_t behind_said;  // the state was logged after 10 s of it
     uint64_t stuck_at;    // since when an aborted Chain Attack has stood in its phase (stuck_phase)
-    uint8_t stuck_phase, stuck_said;
+    uint8_t stuck_phase, stuck_said, stuck_aborted;
+    uint32_t stuck_key;   // round << 16 | choices << 8 | phase when stuck_at was set
     uint8_t art_busy;     // the native answer of phase 105's poll, before the wait for the picker's outcome (mp_game_chain_score)
     uint8_t finisher_ready;
     uint8_t roster_set;
@@ -3865,17 +3869,29 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         // native phase dispatch (main+0x1a4d94: the default keeps the phase) and is no menu, so the exit bit above never
         // came; it stood there for fifteen minutes, and its copy of t2492, which it ran, held every game's battle open.
         // Phase 201 written by hand into that game ended its Chain Attack (201, 203, then 0) within two seconds.
-        if (!ch.aborted || ch.stuck_phase != *phase) {
+        // Any Chain Attack that stands at one round, choice and phase for CHAIN_STUCK_NS goes there too. Run cont251:
+        // Cal's game started a Chain Attack of its own on t3391, which Ann's game ran and defeated during it; Cal's copy
+        // followed to 0 HP, the defeat waited for the Chain Attack's end (mp_combat_take_defeats), and the Chain Attack
+        // stood in phase 54 (who fights next, no menu shown) at round 1 choice 5 for fourteen minutes.
+        uint32_t stuck_key = (uint32_t)ch.round << 16 | (uint32_t)ch.picks << 8 | *phase;
+        uint64_t stuck_limit = ch.aborted ? CHAIN_ABORT_STUCK_NS : CHAIN_STUCK_NS;
+        if (ch.stuck_phase != *phase || ch.stuck_key != stuck_key || ch.stuck_aborted != ch.aborted) {
             ch.stuck_phase = *phase;
+            ch.stuck_key = stuck_key;
+            ch.stuck_aborted = ch.aborted;
             ch.stuck_at = now ? now : 1;
             ch.stuck_said = 0;
-        } else if (mp_elapsed_ns(now, ch.stuck_at) >= CHAIN_ABORT_STUCK_NS) {
+        } else if (*phase < CHAIN_END && mp_elapsed_ns(now, ch.stuck_at) >= stuck_limit) {
             if (!ch.stuck_said) {
                 ch.stuck_said = 1;
-                rt_log("mp: chain attack: this game left the shared Chain Attack and has stood in phase %u for %u s: ending it",
-                       *phase, (unsigned)(CHAIN_ABORT_STUCK_NS / SEC_NS));
+                if (ch.aborted)
+                    rt_log("mp: chain attack: this game left the shared Chain Attack and has stood in phase %u for %u s: ending it",
+                           *phase, (unsigned)(stuck_limit / SEC_NS));
+                else
+                    rt_log("mp: chain attack: this game's Chain Attack has stood at round %u choice %u (phase %u, picker %s) for "
+                           "%u s: ending it", ch.round, ch.picks, *phase, ch.picker, (unsigned)(stuck_limit / SEC_NS));
             }
-            if (*phase < CHAIN_END) *phase = CHAIN_END;
+            *phase = CHAIN_END;
         }
         // The active picker owns native TP and fighter reactivation rolls for this order.
         uint8_t used_mask = (1u << MP_CHARS) - 1, alive_mask = 0;
@@ -4888,7 +4904,12 @@ void mp_enemy_defeated(Cpu *c, uint64_t g, const MpEncounter *event) {
     uint32_t handle;
     if (nearest) {
         if (nearest->defeated) return;
-        if (nearest->had_owner ? !mp_name_eq(nearest->owner, event->from) : mp_name_cmp(mp_client_name(), event->from) < 0) {
+        // A copy this game took over from the sender's game (its owner name stays that game's after the takeover in
+        // mp_fight_together) takes the sender's defeat: it comes after the pose that no longer showed the enemy.
+        // Run cont251: Bea's game took 2684/0 over from Cal's at 2041 HP and refused Cal's defeat a moment later as
+        // "runs itself"; in run cont250 such an enemy, 3777/0 at 26406 HP, held Cal in a fight of his own for minutes.
+        int was_theirs = !nearest->had_owner && nearest->owner[0] && mp_name_eq(nearest->owner, event->from);
+        if (!was_theirs && (nearest->had_owner ? !mp_name_eq(nearest->owner, event->from) : mp_name_cmp(mp_client_name(), event->from) < 0)) {
             rt_log("mp: %s defeated enemy %u/%u, which this game %s: the defeat is not taken here (%u HP left)", event->from,
                    event->id, event->nth, nearest->had_owner ? "follows from another game" : "runs itself", nearest->hp);
             if (nearest->had_owner) rt_log("mp: enemy %u/%u is run here by %s's game", event->id, event->nth, nearest->owner);
@@ -4898,6 +4919,15 @@ void mp_enemy_defeated(Cpu *c, uint64_t g, const MpEncounter *event) {
     }
     else {
         handle = encounter_enemy(combat.held_foes, (int)combat.held_n, event, distance);
+        // A copy of the same enemy farther than 12 m from the home the defeat names: said, as the defeat then waits in
+        // the queue (mp_fight_together takes it when the runner stops showing the enemy).
+        for (int index = 0; index < combat.last_n; index++) {
+            const Copy *copy = &combat.last[index];
+            if (copy->type != event->id || copy->nth != event->nth) continue;
+            rt_log("mp: %s defeated enemy %u/%u, whose copy here stands %.1f m from the home the defeat names: queued", event->from,
+                   event->id, event->nth, mp_apart(copy->home, event->home));
+            break;
+        }
     }
     if (!handle || mp_foe_proxy_ordinal(handle) >= 0) {
         // A native spawn or a one-hit defeat can precede the next battle snapshot.
@@ -5066,6 +5096,26 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
 
         int runner_plays = runs ? plays[runs_peer] : 1;
         int follow_now = !mp_foe_runs_here(name, me_plays, x.ran, runs_name, runner_plays);
+        // An enemy whose runner no longer shows it and whose defeat by that runner waits in the queue (mp_enemy_defeated
+        // found no copy within 12 m of the home the defeat names) is defeated here, not run. Run cont250: Ann's game
+        // defeated 3777/0 and sent the defeat; Cal's game logged nothing of it, took the enemy over at 26406 of 126539
+        // HP, and fought it alone while the party waited for him.
+        if (!runs && x.had_owner && !x.defeated && f->hp) {
+            for (int q = 0; q < combat.pending_n; q++) {
+                const PendingDefeat *pd = &combat.pending[q];
+                if (pd->event.map != me->map || pd->event.id != x.type || pd->event.nth != x.nth || !mp_name_eq(pd->event.from, x.owner)) continue;
+                uint32_t left = 0;
+                if (apply_defeat(c, g, x.handle, &left, NULL) && !left) {
+                    rt_log("mp: enemy %u/%u: %s's game ran it, no longer shows it, and sent its defeat (home %.1f m from this "
+                           "game's copy): defeated here", x.type, x.nth, x.owner, mp_apart(pd->event.home, x.home));
+                    x.defeated = 1;
+                    x.hp = f->hp = 0;
+                    dead_mark(f, x.handle, 0, now_ns);
+                    combat.pending[q] = combat.pending[--combat.pending_n];
+                }
+                break;
+            }
+        }
         // At 0 HP the enemy is already dying here (run cont78: a respawned 971/1 that Cal's game had defeated).
         if (!runs && x.had_owner && !x.defeated && f->hp)
             rt_log("mp: enemy %u/%u: %s's game ran it and no longer shows it (defeated there, left behind, or out of range): "

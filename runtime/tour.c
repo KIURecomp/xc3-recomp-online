@@ -74,8 +74,8 @@ void world_jump(Cpu *c, uint64_t self, uint32_t map, uint32_t formation) {
 // A Skip Travel asked from outside the game by a test tool (the xc3-play bots, for a landmark their player has
 // discovered): it writes the landmark's formation hash (SYS_MapJumpList FormationID) to tour_jump_formation, then its
 // map to tour_jump_map. The first world tick after the world has been loaded, with no event, battle (state bit 0x40;
-// the game's own Skip Travel is refused in a battle too), menu or field pause, for CALM_NS makes the jump and clears
-// tour_jump_map.
+// the game's own Skip Travel is refused in a battle too), menu or field pause and its time running, for CALM_NS makes
+// the jump and clears tour_jump_map.
 static volatile uint32_t tour_jump_formation, tour_jump_map;
 static uint64_t asked;      // when the waiting request was first seen held (0: said already)
 static uint32_t said_for;   // its map + 1, 0 after a jump
@@ -86,6 +86,19 @@ static uint64_t calm_since; // since when the world has been free for the jump (
 #define CALM_NS 3000000000ull
 // State word bits of a menu, a tutorial or a field pause (xc3-play team.py world_word), and of a battle.
 #define HOLD_BITS (0x02422000u | 0x40u)
+// The time manager's pointer (through its GOT slot) and its world time scale: 0 while something holds the world. A
+// battle's end holds it for some seconds with none of HOLD_BITS set; in run cont250 a jump made 3 s into such a hold
+// left Eve's field frozen as well.
+#define TIME_MANAGER_GOT 0x1b4c820ull   // main offset
+#define TIME_SCALE 0x4cc
+
+// The world's time scale, or -1 when it cannot be read.
+static float time_scale(void) {
+    uint64_t manager = world_rd64(world_rd64(MOD_MAIN_BASE + TIME_MANAGER_GOT));
+    float scale = -1.0f;
+    if (!manager || !plat_mem_read(manager + TIME_SCALE, &scale, sizeof scale)) return -1.0f;
+    return scale;
+}
 
 static void outside_jump(Cpu *c, uint64_t self) {
     uint32_t map = tour_jump_map;
@@ -98,9 +111,10 @@ static void outside_jump(Cpu *c, uint64_t self) {
     // shown 0, no event). The bot asks only from the field.
     int busy = !world_loaded(st) || world_event();
     uint64_t now = plat_now_ns();
-    if (busy || (word & HOLD_BITS)) calm_since = 0;
+    int held = time_scale() == 0.0f;
+    if (busy || (word & HOLD_BITS) || held) calm_since = 0;
     else if (!calm_since) calm_since = now ? now : 1;
-    if (busy || (word & HOLD_BITS) || now - calm_since < CALM_NS) {
+    if (busy || (word & HOLD_BITS) || held || now - calm_since < CALM_NS) {
         // says once per request, after 5 s, what holds it (run cont211: a bot's jump waited 20 s and was given up
         // with no word of why)
         if (said_for != map + 1) said_for = map + 1, asked = now;
@@ -108,7 +122,8 @@ static void outside_jump(Cpu *c, uint64_t self) {
             asked = 0;
             rt_log("tour: Skip Travel to map %u from outside waits: %s (state word %08x)", map,
                    busy ? "the world is loading or in an event" : (word & 0x40) ? "a battle" :
-                   (word & HOLD_BITS) ? "a menu, a tutorial or a field pause" : "the world to stay free for 3 s", word);
+                   (word & HOLD_BITS) ? "a menu, a tutorial or a field pause" :
+                   held ? "the world's time, held at 0" : "the world to stay free for 3 s", word);
             if (st) state_log("Skip Travel waits", st);
         }
         return;
