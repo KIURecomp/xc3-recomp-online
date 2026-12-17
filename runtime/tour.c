@@ -73,11 +73,19 @@ void world_jump(Cpu *c, uint64_t self, uint32_t map, uint32_t formation) {
 
 // A Skip Travel asked from outside the game by a test tool (the xc3-play bots, for a landmark their player has
 // discovered): it writes the landmark's formation hash (SYS_MapJumpList FormationID) to tour_jump_formation, then its
-// map to tour_jump_map. The next world tick with the world loaded and shown, no event and no battle (state bit 0x40;
-// the game's own Skip Travel is refused in a battle too) makes the jump and clears tour_jump_map.
+// map to tour_jump_map. The first world tick after the world has been loaded, with no event, battle (state bit 0x40;
+// the game's own Skip Travel is refused in a battle too), menu or field pause, for CALM_NS makes the jump and clears
+// tour_jump_map.
 static volatile uint32_t tour_jump_formation, tour_jump_map;
 static uint64_t asked;      // when the waiting request was first seen held (0: said already)
 static uint32_t said_for;   // its map + 1, 0 after a jump
+static uint64_t calm_since; // since when the world has been free for the jump (0: not free)
+// The world stays free this long before the jump is made: the end of a battle clears state bit 0x40 before its own
+// transition is over. Run cont249: Eve's bot asked for Skip Travel a second after her battle ended, the jump was made
+// on the first tick without the bit, and her game's world stood still from then on (the field drawn, its clock stopped).
+#define CALM_NS 3000000000ull
+// State word bits of a menu, a tutorial or a field pause (xc3-play team.py world_word), and of a battle.
+#define HOLD_BITS (0x02422000u | 0x40u)
 
 static void outside_jump(Cpu *c, uint64_t self) {
     uint32_t map = tour_jump_map;
@@ -89,15 +97,18 @@ static void outside_jump(Cpu *c, uint64_t self) {
     // load (run cont215: after the party's defeats, every jump Ann's bot asked for waited "busy", state word 3,
     // shown 0, no event). The bot asks only from the field.
     int busy = !world_loaded(st) || world_event();
-    if (busy || (word & 0x40)) {
+    uint64_t now = plat_now_ns();
+    if (busy || (word & HOLD_BITS)) calm_since = 0;
+    else if (!calm_since) calm_since = now ? now : 1;
+    if (busy || (word & HOLD_BITS) || now - calm_since < CALM_NS) {
         // says once per request, after 5 s, what holds it (run cont211: a bot's jump waited 20 s and was given up
         // with no word of why)
-        uint64_t now = plat_now_ns();
         if (said_for != map + 1) said_for = map + 1, asked = now;
         else if (asked && now - asked > 5000000000ull) {
             asked = 0;
             rt_log("tour: Skip Travel to map %u from outside waits: %s (state word %08x)", map,
-                   busy ? "the world is loading or in an event" : "a battle", word);
+                   busy ? "the world is loading or in an event" : (word & 0x40) ? "a battle" :
+                   (word & HOLD_BITS) ? "a menu, a tutorial or a field pause" : "the world to stay free for 3 s", word);
             if (st) state_log("Skip Travel waits", st);
         }
         return;

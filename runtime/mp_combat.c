@@ -25,6 +25,7 @@
 #define CHAIN_PICKER_LOST_NS (CHAIN_STALL_NS + PICK_AUTO_NS + 30 * SEC_NS)
 #define CHAIN_PICKER_LEFT_NS (5 * SEC_NS)
 #define CHAIN_ABORT_STUCK_NS (20 * SEC_NS)   // an aborted Chain Attack standing in one phase this long is closed (mp_chain_share)
+#define CHAIN_STARTER_ENDED_NS (10 * SEC_NS) // a starter's game past CHAIN_END this long is gone for a joined game (mp_chain_share)
 #define CHAIN_TP_REMOTE (UINT64_C(1) << 63)
 #define CHAIN_TP_READY (UINT64_C(1) << 62)
 #define CHAIN_TP_CUE (UINT64_C(1) << 61)
@@ -183,6 +184,7 @@ typedef struct {
     uint64_t picked_at;   // the round's start or its last choice on this game: chain_round_picker's limit for a remote picker
     uint64_t left_at;     // when the remote picker's game was first seen past CHAIN_END this round (chain_round_picker)
     uint64_t behind_at;   // since when this joined game is behind the starter's and stands still (round, choice, phase)
+    uint64_t starter_end_at;  // since when the starter's pose shows its Chain Attack at or past CHAIN_END (mp_chain_share)
     uint32_t behind_key;  // this game's round << 16 | choices << 8 | phase then
     uint8_t behind_said;  // the state was logged after 10 s of it
     uint64_t stuck_at;    // since when an aborted Chain Attack has stood in its phase (stuck_phase)
@@ -3784,6 +3786,24 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             ch.ended = 1;
             ch.checked = ch.picks;
         }
+        // A starter whose game has ended its Chain Attack is gone as well, though its pose keeps the session and its last
+        // round and choice (the end of mp_chain_share writes phase 204 and the terminal record). Run cont248: Cal's game
+        // started a Chain Attack and ended it at round 1 choice 5; Ann's and Bea's games, joined at the same round and
+        // choice, were not behind it and waited sixteen minutes in phase 54 for Cal's next pick. The grace lets the
+        // natural end, which the starter's game reaches a moment first, play out here.
+        if (starter && ch.joined == CHAIN_ACTIVE && starter->chain_phase >= CHAIN_END && *phase < CHAIN_END) {
+            if (!ch.starter_end_at) ch.starter_end_at = now ? now : 1;
+            else if (mp_elapsed_ns(now, ch.starter_end_at) >= CHAIN_STARTER_ENDED_NS && !ch.aborted) {
+                rt_log("mp: chain attack: %s's game ended its Chain Attack (phase %u) %u s ago and this one stands at round %u "
+                       "choice %u (phase %u): this game leaves the Chain Attack", ch.starter, starter->chain_phase,
+                       (unsigned)(CHAIN_STARTER_ENDED_NS / SEC_NS), ch.round, ch.picks, *phase);
+                ch.aborted = 1;
+                ch.ended = 1;
+                ch.checked = ch.picks;
+            }
+        } else {
+            ch.starter_end_at = 0;
+        }
         // A joined game that stands still (the same round, choice and phase) for CHAIN_STALL_NS while the starter's has
         // gone past it does not catch up: the starter's pose carries only its latest choices and scores, so the one
         // this game waits for never comes. In run cont67 Bea's game stayed at round 1's first choice (phase 105, all
@@ -4052,7 +4072,7 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         ch.roster_at = 0;
         ch.held_face = ch.auto_face = 0;
         ch.last = MP_CHARS;
-        ch.shown_at = ch.barrier_at = ch.replay_at = ch.picked_at = ch.left_at = ch.behind_at = 0;
+        ch.shown_at = ch.barrier_at = ch.replay_at = ch.picked_at = ch.left_at = ch.behind_at = ch.starter_end_at = 0;
         ch.behind_said = 0;
         chain_hud_set(0, 0, 0, "");
     }
