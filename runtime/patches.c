@@ -18,6 +18,7 @@
 //   0xed0, 0xed8, 0xef8  follower damage, Arts palette, Named Grave confirmation
 //   0xf08  mp_game.c: model swap ends the motion states first
 //   0xf18  mp_combat.c: battle state change, refused for a palette entry outside the Arts table
+//   0xda8  mp_combat.c: an action event's palette entry, replaced when the Arts table does not hold it
 //   0xf28, 0xe28  mp_combat.c: the battle's defeat check and the story battle's retry point, in a party
 //   0xdc8, 0xdc0  mp_combat.c: a field's healing tick on a battle actor, decided on the caster's game, and the
 //                 battle tutorial's "inside the healing circle" bit

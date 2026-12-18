@@ -170,6 +170,7 @@ void mp_game_init(void) {
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xef8, grave_accepted);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xf08, pc_swap_ends_states);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xf18, mp_game_attack_state);
+    rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xda8, mp_game_action_entry);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xf28, mp_game_defeat_check);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xe28, mp_game_retry_point);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xdc8, mp_game_field_hit);

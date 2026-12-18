@@ -354,6 +354,7 @@ void mp_combat_take_defeats(Cpu *c, uint64_t g);
 void mp_follower_damage(Cpu *c);
 void mp_game_action_committed(Cpu *c);
 void mp_game_attack_state(Cpu *c);
+void mp_game_action_entry(Cpu *c);
 void mp_game_defeat_check(Cpu *c);
 void mp_game_retry_point(Cpu *c);
 void mp_game_field_hit(Cpu *c);

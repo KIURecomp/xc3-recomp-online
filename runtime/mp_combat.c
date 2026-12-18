@@ -63,6 +63,8 @@ typedef struct {
     uint8_t nth, owner_react_init, owner_react_seq, last_combo;
     uint64_t last_combo_ns, chain_grace_ns, local_status_rows, reaction_sample_ns, both_since_ns;
     uint64_t local_st_grace[MP_STATUS_ROW_MAX + 1];
+    uint64_t own_sum, sums_ns;     // damage this game's characters dealt while it ran the enemy, and the last report of it
+    uint32_t sums_hp;              // the HP at that report
 } Copy;
 
 typedef struct {
@@ -71,6 +73,7 @@ typedef struct {
     MpFoe foe;
     uint8_t seen, gap_said;
     uint64_t last_seen_ns, gap_since_ns;   // a member's copy far below this game's HP since (mp_fight_together)
+    uint64_t sum;                          // the member's damage this game took off while it ran the enemy
 } Taken;
 
 typedef struct { uint32_t handle, type, max_hp; float home[3]; uint8_t nth, level, ready, seen; uint64_t spawn_ns; } SpawnedFoe;
@@ -107,7 +110,7 @@ typedef struct {
     uint64_t party_down_ns;            // since when every playable character is down in this game's battle (mp_mates_show)
     uint64_t party_down_seen_ns;       //   and when that was last read
     uint64_t watch_lost_ns;            // when a watcher's fight was found lost (mp_combat_watch_lost)
-    uint64_t mates_down_ns;            // when this game, in a battle, last saw no playable party character standing
+    uint64_t mates_down_ns;            // when this game, in a battle with a member's game in it, last saw none of their characters standing
     uint32_t slot_h[MP_CHARS][3];      // [0] human, [1] active body, [2] recent un-interlinked Ouroboros
     uint64_t slot_old_until[MP_CHARS];
     int16_t slot_actor_idx[MP_CHARS];
@@ -1271,6 +1274,41 @@ void mp_game_attack_state(Cpu *c) {
     rt_call(c, MOD_MAIN_BASE + 0x1c91d4, 4, c->x[0], c->x[1], c->x[2], c->x[3]);
 }
 
+// The palette entry for an actor's action event (main+0x195114: x0 the palette at status+0xa8, w1 the kind, w2 the
+// slot), read twice by main+0x1cfc2c before the Arts record lookup main+0x1941f0, which has no range check. A slot
+// that holds no Art on this game (a Chain Attack Art of a fighter whose palette here lacks it, or a kind past the two
+// the table has, for which the game hands back a static default entry) would read a record before the table: run
+// cont285 crashed on two member games at index -3309. Such an event plays this actor's first Art the table holds,
+// or its first auto-attack step; the Art's effect on the enemy comes from the picker's game in a party Chain Attack.
+void mp_game_action_entry(Cpu *c) {
+    uint64_t palette = c->x[0];
+    uint32_t kind = (uint32_t)c->x[1], slot = (uint32_t)c->x[2];
+    uint64_t entry = rt_call(c, MOD_MAIN_BASE + 0x195114, 3, palette, (uint64_t)kind, (uint64_t)slot);
+    uint16_t art = 0;
+    uint8_t art_kind = 0xff;
+    if (!palette || palette_entry_ok(entry, &art, &art_kind)) {
+        c->x[0] = entry;
+        return;
+    }
+    uint64_t stand_in = 0;
+    for (int i = 0; i < 16 && !stand_in; i++)
+        if (palette_entry_ok(palette + 0x90 + (uint64_t)i * 0x30, NULL, NULL)) stand_in = palette + 0x90 + (uint64_t)i * 0x30;
+    for (int i = 0; i < 3 && !stand_in; i++)
+        if (palette_entry_ok(palette + (uint64_t)i * 0x30, NULL, NULL)) stand_in = palette + (uint64_t)i * 0x30;
+    static uint64_t logged_ns;
+    static uint32_t logged_what;
+    uint64_t now = plat_now_ns();
+    uint32_t what = kind << 24 | (slot & 0xff) << 16 | art;
+    if (what != logged_what || mp_elapsed_ns(now, logged_ns) >= 5 * SEC_NS) {
+        rt_log("battle: an action event names palette kind %u slot %u (art %u of kind %u), which the Arts table does not have here; "
+               "%s (palette %#llx, chain attack %s)", kind, slot, art, art_kind,
+               stand_in ? "the actor's first Art the table holds plays instead" : "nothing in this palette is in the table: the entry stays",
+               (unsigned long long)palette, mp_in_chain() ? "on" : "off");
+        logged_what = what, logged_ns = now;
+    }
+    c->x[0] = stand_in ? stand_in : entry;
+}
+
 // Fills a BattleActor's request fields with an Art and its fusion, an auto-attack or an enemy's Enrage Roar.
 static void inject_action(uint64_t actor, uint8_t kind, uint8_t aslot, uint8_t fus, uint32_t tgt, int is_enemy) {
     if (!tgt) plat_mem_read(actor + 0xd4, &tgt, 4);
@@ -2431,7 +2469,9 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
     combat.fighting_mates = fighting_mates;
     combat.mates_up = mates_up;
     if (mates_up) combat.mates_up_ns = now_ns;
-    else if (fights) combat.mates_down_ns = now_ns;
+    // Down only with a member's game in this battle and none of its characters standing: a watcher fighting alone sees no
+    // member here at all, which is no defeat (run cont284: Dee's game lost a field fight the party had won).
+    else if (fights && joint_members) combat.mates_down_ns = now_ns;
     // The party is down when every character in this battle is: this player's own and those of the members whose games
     // are in it. A member out of range or in no battle here has characters this game's AI only walks, at the holder's
     // health, and they fight nothing here. In run cont148 Bea's Eunie and Taion were down for 18 minutes against t1662,
@@ -5158,6 +5198,7 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
                 uint32_t sd = t->shield_dealt - (t->shield_dealt < tk->foe.shield_dealt ? 0 : tk->foe.shield_dealt);
                 dealt += d;
                 shield_dealt += sd;
+                if (!chain_now && !combat.was_chain) tk->sum += d;
                 // A member's copy that stays a tenth of the maximum or more below this game's HP while its damage
                 // stops coming: its hits are lost on the way. Run cont202: Cal's copy of 2487/0 went from 17019 to 0
                 // in a minute while Bea's game, which ran it, stayed at 15920; it came back at full strength on Cal's.
@@ -5174,6 +5215,23 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
                 }
                 peer_dispel |= t->dispel_seq && t->dispel_seq != tk->foe.dispel_seq;
                 peer_wake |= t->wake_seq && t->wake_seq != tk->foe.wake_seq;
+            }
+            if (fh && !chain_now && !combat.was_chain) x.own_sum += fh->direct_dealt;
+            // Once a minute for an enemy of 100000 HP or more: whose damage this game took off, and how far the HP
+            // fell. Run cont286: the party fought Moebius Y (1881700 HP) for 35 minutes, the solo game for 13.
+            if (f->max_hp >= 100000 && mp_elapsed_ns(now_ns, x.sums_ns) >= 60 * SEC_NS) {
+                if (x.sums_ns) {
+                    char who[256];
+                    int w = snprintf(who, sizeof who, "this game's characters %llu", (unsigned long long)x.own_sum);
+                    for (int p = 0; p < peer_n && w < (int)sizeof who; p++)
+                        w += snprintf(who + w, sizeof who - (size_t)w, ", %s %llu", peer_taken[p]->name, (unsigned long long)peer_taken[p]->sum);
+                    rt_log("mp: enemy %u/%u, run here: damage in the last %.0f s outside Chain Attacks: %s; its HP went from %u to %u of %u",
+                           x.type, x.nth, mp_elapsed_ns(now_ns, x.sums_ns) / 1e9, who, x.sums_hp, f->hp, f->max_hp);
+                }
+                x.own_sum = 0;
+                for (int p = 0; p < peer_n; p++) peer_taken[p]->sum = 0;
+                x.sums_ns = now_ns;
+                x.sums_hp = f->hp;
             }
             if (fh) fh->direct_dealt = fh->shield_dealt = 0, fh->runs = 1;
             int in_chain_grace = chain_now || combat.was_chain;
