@@ -1218,7 +1218,8 @@ static float cell_f(const Table *t, uint32_t row, Col c) {
 // table's strings) and the event the game plays next in `linkID`; the first two also have the story point the scene
 // sets in `ScenarioFlag`. Returns the tables that are loaded (bit l for t[l]) and fills t[] with them.
 enum { EVT_LIST_EV = 0x23ee284b, EVT_LIST_FEV = 0x25b62687, EVT_LIST_QST = 0xbb0f57a4, EVT_LISTS = 3,
-       EVT_NAME = 0xdbaf43f0, EVT_SCENARIO_FLAG = 0xcefbb4dd, EVT_LINK = 0xb2269620 };
+       EVT_NAME = 0xdbaf43f0, EVT_SCENARIO_FLAG = 0xcefbb4dd, EVT_LINK = 0xb2269620,
+       EVT_START = 0xe081c101 };   // EVT_START: the story point the event expects when it starts (0: any)
 static int evt_lists(uint64_t g, const Table **t) {
     static const uint32_t lists[EVT_LISTS] = {EVT_LIST_EV, EVT_LIST_FEV, EVT_LIST_QST};
     static uint64_t found_data;
@@ -1313,17 +1314,23 @@ uint32_t mp_event_link(uint64_t g, const char *event, uint32_t *self, char *out,
 uint32_t mp_event_setting(uint64_t g, uint32_t after, uint32_t upto, char *out, size_t size) {
     const Table *found;
     int ok = evt_lists(g, &found);
+    // An event that starts at this very point comes first, then the one setting the nearest later point. Run cont292:
+    // after point 1466 the story goes on with ev07040100 (starts at 1466, sets 1471), but the movie mv07030100, which
+    // sets 1470 on another map and expects no point, was asked for again and again, and the watcher's game stayed at 1466.
     uint32_t best = 0;
+    int best_starts = 0;
     for (int l = 0; ok && l < 2; l++) {
         const Table *t = &found[l];
-        Col at = column(t, EVT_NAME), set = column(t, EVT_SCENARIO_FLAG);
+        Col at = column(t, EVT_NAME), set = column(t, EVT_SCENARIO_FLAG), start = column(t, EVT_START);
         if (!(ok >> l & 1) || at.size != 4 || set.size != 2) continue;
         for (uint32_t row = 0; row < t->h[1] && row < 0x4000; row++) {
             uint32_t point = cell(t, row, set);
-            if (point <= after || point > upto || (best && point >= best)) continue;
+            int starts = start.size && cell(t, row, start) == after;
+            if (point <= after || point > upto || (best && (best_starts > starts || (best_starts == starts && point >= best)))) continue;
             char name[40] = "";
             if (!plat_mem_read(t->at + t->h[8] + cell(t, row, at), name, sizeof name - 1) || !name[0]) continue;
             best = point;
+            best_starts = starts;
             snprintf(out, size, "%s", name);
         }
     }
