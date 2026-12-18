@@ -18,6 +18,7 @@
 #define CHAIN_FACE_MASK ((1u << B_A) | (1u << B_B) | (1u << B_X) | (1u << B_Y))
 #define CHAIN_ART_MASK  ((1u << B_X) | (1u << B_Y) | (1u << B_B))
 #define CHAIN_BARRIER_NS (5 * SEC_NS)
+#define CHAIN_GAUGE_REST_NS (10 * SEC_NS)   // after a Chain Attack, members' gauges are not taken for this long
 #define CHAIN_STALL_NS (60 * SEC_NS)   // the longest a choice waits for a game that does not catch up
 #define CHAIN_STALL_SURE_NS (8 * SEC_NS)   // the same once the picker's pose shows the wait cannot end (mp_chain_share)
 // A remote picker's choice comes within CHAIN_STALL_NS + PICK_AUTO_NS of the menu, which opens after the previous Art
@@ -103,6 +104,7 @@ typedef struct {
     uint8_t held;                      // the party slots this game's member plays (mp_mates_read)
     uint64_t field_inside[MP_CHARS];   // when a member's heal last reached this game's character (mp_heals_take)
     uint8_t mates_up;                  // characters other members play in this game's battle and report standing
+    uint8_t hero_ai;                   // the party is Noah's: the Hero (slot 6) is each game's own AI (mp_show_ai_only)
     uint64_t mates_up_ns;              // when mp_mates_show last found one
     char joint_why[MP_SEEN][64];       // for each member mp_mates_show last saw: why their fight counts or not here
     int joint_n;                       //   (for the log of a defeat the party's fight did not hold, mp_game_defeat_check)
@@ -869,7 +871,8 @@ static int filter_hit(uint64_t target_actor, uint64_t hit) {
     FoeHit *fh = foe_hit_find(tgt);
     if (fh && !fh->runs) {
         // Non-owner enemy: DoTs tick only on owner; remote mates, enemy self-damage/fall/heal and orphaned by==0 drop.
-        if (by_remote || (hf & HF_DOT) || !by || by == tgt) return 1;
+        // The Hero fights on every game (each game's own AI): its hits count on the game that runs the enemy alone.
+        if (by_remote || (hf & HF_DOT) || !by || by == tgt || (by_slot == 6 && combat.hero_ai)) return 1;
         if ((hf & HF_SMASH) && !by_local) return 1;
         return 0;
     }
@@ -2390,7 +2393,9 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
             combat.mate_handle[m->slot] = h;
             combat.mate_body[m->slot] = body;
             now[m->slot] = 1;
-            if (joint) fighting_mates |= (uint8_t)(1u << m->slot);
+            // The Hero is each game's own AI (mp_show_ai_only), so its holder's game decides nothing for it here: in run
+            // cont288 the Hero waited for Dee's game, where it never drew its weapon, and dealt no damage on any game.
+            if (joint && !(v->party.mode == MP_MODE_BASE && m->slot == 6)) fighting_mates |= (uint8_t)(1u << m->slot);
             snprintf(next_holder[m->slot], MP_NAME, "%s", peer_name);
         }
         // The waiting bodies: the member is near, but this pose has no place for a character that follows them (a
@@ -2467,6 +2472,7 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
     if (!chain) fade_audit(c, g, v, i, skip);
     memcpy(combat.mate_of, now, sizeof now);
     combat.fighting_mates = fighting_mates;
+    combat.hero_ai = v->party.mode == MP_MODE_BASE;
     combat.mates_up = mates_up;
     if (mates_up) combat.mates_up_ns = now_ns;
     // Down only with a member's game in this battle and none of its characters standing: a watcher fighting alone sees no
@@ -3584,8 +3590,12 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
     int fights = battle && (me->flags & MP_POSE_BATTLE);
     if (battle) {
         float *gauge = (float *)(uintptr_t)(battle + GAUGE);
-        if (ch.chained && !active) *gauge = 0;
-        else if (fights && !active && most > *gauge) *gauge = most;
+        // A member's gauge is taken only CHAIN_GAUGE_REST_NS after this game's last Chain Attack: the games leave it
+        // frames apart, and one still showing its full gauge filled this game's again at once. Run cont287: the party
+        // started a Chain Attack 11 s after the last one ended, three in four minutes, and Moebius Y lost no HP to them.
+        static uint64_t chain_left_ns;
+        if (ch.chained && !active) *gauge = 0, chain_left_ns = now;
+        else if (fights && !active && most > *gauge && (!chain_left_ns || mp_elapsed_ns(now, chain_left_ns) >= CHAIN_GAUGE_REST_NS)) *gauge = most;
         if (best_starter && ((offered && !own) || (starter && *(uint8_t *)(uintptr_t)(chain + CHAIN_PHASE) == CHAIN_FINISH))) {
             // Native order generation checks the remaining gauge before offering another round.
             *gauge = best_starter->gauge;
