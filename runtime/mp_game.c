@@ -1906,6 +1906,9 @@ static int switch_character(Cpu *c, uint64_t g, uint32_t current, uint32_t next,
 
 enum { SCENE_SETTLE_MS = 2000 };
 #define SCENE_SETTLE_NS (SCENE_SETTLE_MS * 1000000ull)
+// The last frame the world was staged (an event, its loading, a fixed camera): set by the frame update, which does not
+// reach own_characters while staged, so world_event() is never seen there.
+static uint64_t staged_seen_ns;
 
 // Returns 1 when this player has no playable owned character and is temporarily spectating.
 static int own_characters(Cpu *c, uint64_t g, const MpView *v, const MpPose *me) {
@@ -1925,8 +1928,11 @@ static int own_characters(Cpu *c, uint64_t g, const MpView *v, const MpPose *me)
     // A story event can change the party as it ends (run cont110: the guest went from character 8 to 9 as the party
     // came into Colony Lambda), and the field takes some frames to settle on the new members: no switch until
     // SCENE_SETTLE_NS after the last frame of an event (switch_character checks the field's own character as well).
+    // Run cont289: the watcher's switch to Eunie went out on the first free frame after ev07040100, the game swapped
+    // the party's bodies while the request waited, and the switch (main+0xd5c668) read the transform of neither.
     static uint64_t event_seen;
     if (world_event()) event_seen = now;
+    if (staged_seen_ns && (!event_seen || staged_seen_ns > event_seen)) event_seen = staged_seen_ns;
     if (i < 0 || cur < 0 || mp_in_chain() || world_event() || (event_seen && mp_elapsed_ns(now, event_seen) < SCENE_SETTLE_NS)) return 0;
 
     int n = mp_chars(party->mode), battle = (me->flags & MP_POSE_BATTLE) != 0;
@@ -2589,6 +2595,7 @@ void mp_game_tick(Cpu *c, uint64_t self) {
     }
     was_loaded = 1;
     int staged = world_staged(self, st) && !mp_in_chain();
+    if (staged) staged_seen_ns = plat_now_ns();
     int paused = !staged && world_paused(st) && !mp_in_battle_now(self);
     {   // Say why the world counts as staged or paused whenever that changes: a game that stays so shows nothing else.
         static uint32_t told = ~0u;
