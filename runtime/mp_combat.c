@@ -5159,13 +5159,45 @@ static void retry_defeats(Cpu *c, uint64_t g, const MpView *v, MpPose *me, uint6
     combat.pending_n = kept;
 }
 
+// Defeats this game's battle reached during a Chain Attack, sent when the chain ends (send_defeat, flushed by
+// defeats_after_chain). An enemy's HP reaches 0 in the chain's round that empties it, but XC3 ends the enemy only
+// after the chain's last round. The watcher's game, which is in no battle, took the defeat at once: in run cont355,
+// Ann's game sent the defeat of the boss 531/0 in round 4 of a chain that went on for about 90 s more, and Dee's game
+// counted the boss beaten and played the following story scene (ev07270100) 90 s before the party's games.
+static struct {
+    MpEncounter event[MP_FOES];
+    int n;
+} defeat_wait;
+
+static void defeat_out(const MpEncounter *event) {
+    MpOut out = {0};
+    mp_encounter_put(&out, event);
+    mp_client_send(MP_DEFEAT, &out);
+    rt_log("mp: shared defeat of enemy %u/%u", event->id, event->nth);
+}
+
 static void send_defeat(uint32_t map, uint32_t type, uint8_t nth, const float home[3]) {
     MpEncounter event = {.kind = MP_DEFEAT, .map = map, .id = type, .nth = nth};
     memcpy(event.home, home, sizeof event.home);
-    MpOut out = {0};
-    mp_encounter_put(&out, &event);
-    mp_client_send(MP_DEFEAT, &out);
-    rt_log("mp: shared defeat of enemy %u/%u", event.id, event.nth);
+    if (!in_chain_now()) {
+        defeat_out(&event);
+        return;
+    }
+    for (int i = 0; i < defeat_wait.n; i++)
+        if (defeat_wait.event[i].id == type && defeat_wait.event[i].nth == nth && defeat_wait.event[i].map == map) return;
+    if (defeat_wait.n == MP_FOES) {
+        defeat_out(&event);
+        return;
+    }
+    defeat_wait.event[defeat_wait.n++] = event;
+    rt_log("mp: enemy %u/%u is at 0 HP in a Chain Attack: its defeat is shared when the chain ends", type, nth);
+}
+
+// Sends the defeats send_defeat held back once the Chain Attack is over (called each frame by mp_fight_together).
+static void defeats_after_chain(void) {
+    if (!defeat_wait.n || in_chain_now()) return;
+    for (int i = 0; i < defeat_wait.n; i++) defeat_out(&defeat_wait.event[i]);
+    defeat_wait.n = 0;
 }
 
 // How long a follower's copy of an enemy may stand far under the HP of the game that runs it before it takes that HP
@@ -5175,6 +5207,7 @@ static void send_defeat(uint32_t map, uint32_t type, uint8_t nth, const float ho
 void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
     const char *name = mp_client_name();
     Copy now[MP_FOES];
+    defeats_after_chain();
     int chain_now = mp_in_chain();
     uint64_t now_ns = plat_now_ns();
     uint8_t seen_remote_foe[MP_FOES] = {0};
