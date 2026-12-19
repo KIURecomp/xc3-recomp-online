@@ -1162,6 +1162,21 @@ int mp_client_tutorial_kept_take(MpTutorialAction *out, uint16_t tutorial, uint1
     return found;
 }
 
+// Whether a defeat of enemy type/nth on map that the member from sent waits in the encounter queue, not taken yet
+// (mp_combat_take_defeats takes none during a Chain Attack).
+int mp_client_defeat_queued(uint32_t map, uint32_t type, uint8_t nth, const char *from) {
+    int found = 0;
+    plat_mutex_lock(&lock);
+    for (const Message *m = encounters.first; m && !found; m = m->next) {
+        if (m->type != MP_DEFEAT || m->size < sizeof(MpEncounter)) continue;
+        MpEncounter e;
+        memcpy(&e, m->data, sizeof e);
+        found = e.map == map && e.id == type && e.nth == nth && mp_name_eq(e.from, from);
+    }
+    plat_mutex_unlock(&lock);
+    return found;
+}
+
 int mp_client_encounter_take(MpEncounter *event, int defeats_only) {
     int head = mp_client_encounter_head();
     if (!head || (defeats_only && head != MP_DEFEAT)) return 0;

@@ -61,6 +61,7 @@ typedef struct {
     int ran, had_owner;
     char owner[MP_NAME];
     uint8_t defeated, both_said;   // both_said: another game also runs this enemy, logged once (mp_fight_together)
+    uint8_t defeat_wait_said;      // its runner's defeat waits in the queue during a Chain Attack, logged once
     uint8_t nth, owner_react_init, owner_react_seq, last_combo;
     uint64_t last_combo_ns, chain_grace_ns, local_status_rows, reaction_sample_ns, both_since_ns;
     uint64_t local_st_grace[MP_STATUS_ROW_MAX + 1];
@@ -5313,6 +5314,21 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
                 }
                 break;
             }
+        }
+        // The same while that defeat still waits in the encounter queue, which mp_combat_take_defeats does not read during
+        // this game's Chain Attack: the copy keeps following its runner, untouched, until the chain ends and the defeat is
+        // taken. Run cont357: Cal's game was in a chain when Ann's game defeated the boss 531/0 outside one; it took the
+        // boss over at 101421 HP and fought it alone for 40 s while the party's games played the next story scene.
+        if (!runs && x.had_owner && !x.defeated && f->hp && mp_client_defeat_queued(me->map, x.type, x.nth, x.owner)) {
+            if (!x.defeat_wait_said) {
+                x.defeat_wait_said = 1;
+                rt_log("mp: enemy %u/%u: %s's game ran it, no longer shows it, and its defeat waits in the queue until this "
+                       "game's Chain Attack ends: not taken over", x.type, x.nth, x.owner);
+            }
+            if (fh) fh->runs = 0;
+            for (int p = 0; p < peer_n; p++) peer_taken[p]->foe = *peer_foes[p];
+            now[i] = x;
+            continue;
         }
         // At 0 HP the enemy is already dying here (run cont78: a respawned 971/1 that Cal's game had defeated).
         if (!runs && x.had_owner && !x.defeated && f->hp)

@@ -181,6 +181,7 @@ void mp_encounter_put(MpOut *o, const MpEncounter *event);
 int mp_encounter_get(MpEncounter *event, int kind, MpIn *in);
 int mp_client_encounter_head(void);
 int mp_client_encounter_take(MpEncounter *event, int defeats_only);
+int mp_client_defeat_queued(uint32_t map, uint32_t type, uint8_t nth, const char *from);
 typedef struct {
     char from[MP_NAME];
     uint32_t map, enemy;
