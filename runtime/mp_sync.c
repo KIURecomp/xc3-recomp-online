@@ -976,7 +976,29 @@ static void quests_read(uint64_t qm, uint64_t data, MpQuests *out) {
 // hangar are Gimmick tasks of quest 4's purposes 198 and 199), and the doors Ann had opened stood shut there while the
 // watched Taion walked through them; in run cont157 the slide door 1057 stood shut on Cal's game across his way while
 // Ann's was open. A Gimmick task on the door counts when it opens here, as at the player's A (the game's gimmick watch
-// sees the door's state change). A door whose model is not loaded cannot open yet and is tried again later.
+// sees the door's state change). A door whose model is not loaded cannot open yet and is tried again later; one this
+// game would shut again at once (door_shuts_here) is opened once its player comes within the door's range.
+// Whether this game shuts `door` again on its next door update once it is open: the game's own rule for a door that
+// shuts behind the party (the update of a level's doors, main+0x46a83c). A door of that kind (+0x177 is 2) that stands
+// open is shut when nothing holds the field (world byte +0x622 clear), nobody stands in the door's area (+0x172, the
+// count of those who came in less those who left) and the player is farther from it than its range (+0x17c, the
+// range squared, from the door table's range in metres). Opened from far it only shuts again: in run cont350 the party
+// stood on both sides of Origin's door 77 (map 25, gimmick 24b15d5b, range 30 m), some members' players at the dead end
+// 100 m north of it and some back at its south side, and each game opened its copy from another member's and shut it
+// again, 39 times on Ann's game and 18 to 45 times on the others.
+static int door_shuts_here(uint64_t door, const MpPose *me) {
+    uint32_t range_bits = quest_u(door + 0x17c, 4);
+    float range2;
+    memcpy(&range2, &range_bits, 4);
+    uint64_t at = world_rd64(door + 0x10), up = world_rd64(door + 8), field = 0;
+    up = up ? world_rd64(up + 8) : 0;
+    field = up ? world_rd64(up + 0x10) : 0;   // as main+0x4a9580 finds it for the update
+    float pos[3];
+    if (quest_u(door + 0x177, 1) != 2 || !(range2 > 0.0f) || quest_u(door + 0x172, 2) || !at || !field ||
+        quest_u(field + 0x622, 1) || !plat_mem_read(at, pos, sizeof pos)) return 0;
+    return mp_dist2(me->pos, pos) > range2;
+}
+
 static void doors_follow(Cpu *c, uint64_t g, const MpView *v, const MpPose *me, const MpQuests *own) {
     static uint8_t refused[MP_DOOR_FLAG_BYTES];   // doors that did not open when asked: said once
     static const char *by[MP_DOOR_FLAG_BYTES * 8];
@@ -1004,7 +1026,7 @@ static void doors_follow(Cpu *c, uint64_t g, const MpView *v, const MpPose *me, 
             uint64_t info = world_rd64(door + 0x18);
             uint32_t index = info ? quest_u(info + 0xa, 2) : 0, flag = DOOR_FLAG_FIRST + index - MP_DOOR_FLAG_FIRST;
             if (!index || flag >= MP_DOOR_FLAG_BYTES * 8 || !(add[flag / 8] >> (flag % 8) & 1)) continue;
-            if (quest_u(door + 0x176, 1) || !world_rd64(door + 0x180)) continue;
+            if (quest_u(door + 0x176, 1) || !world_rd64(door + 0x180) || door_shuts_here(door, me)) continue;
             rt_call(c, MOD_MAIN_BASE + FN_DOOR_OPEN, 2, door, (uint64_t)0);
             int open = quest_u(door + 0x176, 1) != 0, said = refused[flag / 8] >> (flag % 8) & 1;
             if (open || !said)

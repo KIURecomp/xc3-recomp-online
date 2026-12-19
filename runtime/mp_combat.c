@@ -66,6 +66,7 @@ typedef struct {
     uint64_t local_st_grace[MP_STATUS_ROW_MAX + 1];
     uint64_t own_sum, sums_ns;     // damage this game's characters dealt while it ran the enemy, and the last report of it
     uint32_t sums_hp;              // the HP at that report
+    uint64_t low_since_ns;         // since when this follower's copy stands far under its runner's HP (mp_fight_together)
 } Copy;
 
 typedef struct {
@@ -106,6 +107,8 @@ typedef struct {
     uint8_t mates_up;                  // characters other members play in this game's battle and report standing
     uint8_t hero_ai;                   // the party is Noah's: the Hero (slot 6) is each game's own AI (mp_show_ai_only)
     uint64_t mates_up_ns;              // when mp_mates_show last found one
+    unsigned mine_up;                  // this player's own characters its pose reports standing (mp_mates_show)
+    uint64_t mine_up_ns;               // when mp_mates_show last found one
     char joint_why[MP_SEEN][64];       // for each member mp_mates_show last saw: why their fight counts or not here
     int joint_n;                       //   (for the log of a defeat the party's fight did not hold, mp_game_defeat_check)
     uint64_t defeat_due_ns;            // when mp_game_defeat_check last let a due defeat through (mp_game_retry_point)
@@ -2513,6 +2516,8 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
     // Down only with a member's game in this battle and none of its characters standing: a watcher fighting alone sees no
     // member here at all, which is no defeat (run cont284: Dee's game lost a field fight the party had won).
     else if (fights && joint_members) combat.mates_down_ns = now_ns;
+    combat.mine_up = i >= 0 && !spectating && fights ? mp_party_standing(&v->party, i, me) : 0;
+    if (combat.mine_up) combat.mine_up_ns = now_ns;
     // The party is down when every character in this battle is: this player's own and those of the members whose games
     // are in it. A member out of range or in no battle here has characters this game's AI only walks, at the holder's
     // health, and they fight nothing here. In run cont148 Bea's Eunie and Taion were down for 18 minutes against t1662,
@@ -2633,6 +2638,20 @@ void mp_game_defeat_check(Cpu *c) {
             return;
         }
         combat.defeat_due_ns = now;
+        return;
+    }
+    // A defeat while this player's own characters stand is the game's check reading a battle they are not in yet. In
+    // run cont348 the pack of Ann's battle joined Bea's game 22 m from her (mp: "it joins this game's battle"), and 5 s
+    // later her game went back to its landmark with Eunie and Taion at full HP while the party fought on.
+    if (mp_on && combat.in_party_multi && combat.mine_up && mp_elapsed_ns(plat_now_ns(), combat.mine_up_ns) < SEC_NS) {
+        static uint64_t said;
+        uint64_t now = plat_now_ns();
+        if (mp_elapsed_ns(now, said) >= 30 * SEC_NS) {
+            said = now;
+            rt_log("mp: the game's defeat check is due while this player's own characters stand (slots %#x): no game over",
+                   combat.mine_up);
+        }
+        c->x[0] = 0;
         return;
     }
     if (!party_fights_on()) {
@@ -5149,6 +5168,10 @@ static void send_defeat(uint32_t map, uint32_t type, uint8_t nth, const float ho
     rt_log("mp: shared defeat of enemy %u/%u", event.id, event.nth);
 }
 
+// How long a follower's copy of an enemy may stand far under the HP of the game that runs it before it takes that HP
+// (mp_fight_together): longer than this game's own hits take to reach the runner and come back in its pose.
+#define FOLLOW_LOW_NS (3ull * SEC_NS)
+
 void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
     const char *name = mp_client_name();
     Copy now[MP_FOES];
@@ -5359,6 +5382,28 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
             } else {
                 if (x.had_owner && runs->hp > x.owner_hp) x.hp = runs->hp;   // reflect owner heals / resets
                 else x.hp = f->hp < runs->hp ? f->hp : runs->hp;
+                // The lower of the two hides only this game's hits on their way to the runner. A copy that stays a
+                // tenth of the maximum or more under the runner's HP for FOLLOW_LOW_NS went apart from it (each game
+                // keeps its own copy through a game over, a runner that changed, a hit the runner never counted), and
+                // would keep the lower HP for good: it takes the runner's. In run cont349 the copies of 2526/0 on Bea's
+                // and Cal's games stood at 46485 of 56700 while Ann's game ran it at 53435; Cal's then reached its
+                // floor of 1 HP (mp_follower_damage), where every hit of his counts nothing, and the runner had 3265
+                // of his damage in all.
+                uint32_t top = runs->max_hp ? runs->max_hp : f->max_hp;
+                if (top && x.hp + top / 10 < runs->hp) {
+                    if (!x.low_since_ns) x.low_since_ns = now_ns;
+                    else if (mp_elapsed_ns(now_ns, x.low_since_ns) >= FOLLOW_LOW_NS) {
+                        static uint64_t said_ns;
+                        if (mp_log_due(&said_ns, now_ns, 10000))
+                            rt_log("mp: enemy %u/%u: this game's copy has stood at %u HP for %.0f s while %s's game, which "
+                                   "runs it, has %u of %u: the runner's HP is taken", x.type, x.nth, x.hp,
+                                   mp_elapsed_ns(now_ns, x.low_since_ns) / 1e9, runs_name, runs->hp, top);
+                        x.hp = runs->hp;
+                        x.low_since_ns = 0;
+                    }
+                } else {
+                    x.low_since_ns = 0;
+                }
                 if (runs->hp > 0 && x.hp == 0) x.hp = 1;                     // never kill before owner does
             }
             x.owner_hp = runs->hp;
