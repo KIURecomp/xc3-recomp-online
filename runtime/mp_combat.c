@@ -2207,6 +2207,14 @@ static void mates_far_health(Cpu *c, uint64_t g, const MpView *v, const MpPose *
     }
 }
 
+// A member back at its landmark after a lost fight (mp_mates_show): per party index, its place at the last tick, when its
+// characters were last seen all down in this game's battle, and when its place then jumped away.
+#define LOST_HOLDERS 8
+#define LOST_JUMP_M 20.0f                  // metres the place moves in one tick that is a jump, not a walk
+#define LOST_DOWN_NS (20ull * SEC_NS)       // how soon after being seen down the jump must come
+#define LOST_AWAY_NS (60ull * SEC_NS)       // how long the member counts as out of this battle after it
+static struct { float pos[3]; uint32_t map; uint64_t down_ns, back_ns; } lost_back[LOST_HOLDERS];
+
 void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
     uint8_t now[MP_CHARS] = {0}, skip = 0;
     uint8_t fighting_mates = 0, mates_up = 0;
@@ -2247,6 +2255,32 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
         // (their place, clip and health), but they take no part in this game's battle rules.
         int scene = p->event[0] != 0;
         int joint = fights && !scene && (p->flags & (MP_POSE_BATTLE | MP_POSE_PAUSED)) == MP_POSE_BATTLE && match_foes(me, p, matches);
+        // A member whose characters were all down in this battle and whose place then jumped away has lost it: its game
+        // went back to its landmark (mp_game_retry_point), where they stand again. For LOST_AWAY_NS they count as out of
+        // this battle, so that this game's own defeat follows (PARTY_DOWN_NS) when its characters are down too. In run
+        // cont344 Cal's game lost first, went back 46 m and was in the fight again with Lanz and Sena up, and Ann's and
+        // Bea's games, every character of theirs down, counted them as fighting on: only Dee's Hero fought, for minutes.
+        if (holder < LOST_HOLDERS) {
+            uint64_t t = plat_now_ns();
+            if (lost_back[holder].down_ns && mp_elapsed_ns(t, lost_back[holder].down_ns) < LOST_DOWN_NS &&
+                lost_back[holder].map == p->map && mp_dist2(lost_back[holder].pos, p->pos) > LOST_JUMP_M * LOST_JUMP_M) {
+                lost_back[holder].back_ns = t;
+                lost_back[holder].down_ns = 0;
+                rt_log("mp: %s's characters were all down in this battle and their place jumped %.0f m: back at the landmark "
+                       "after the defeat, out of this battle for %.0f s", peer_name, sqrtf(mp_dist2(lost_back[holder].pos, p->pos)),
+                       LOST_AWAY_NS / 1e9);
+            }
+            memcpy(lost_back[holder].pos, p->pos, sizeof lost_back[holder].pos);
+            lost_back[holder].map = p->map;
+            if (joint && lost_back[holder].back_ns && mp_elapsed_ns(t, lost_back[holder].back_ns) < LOST_AWAY_NS) {
+                joint = 0;
+                if (why) {
+                    snprintf(why, sizeof combat.joint_why[0], "%s: back at the landmark after the defeat", peer_name);
+                    why = NULL;
+                }
+            }
+            if (joint && !mp_party_standing(&v->party, holder, p)) lost_back[holder].down_ns = t;
+        }
         int watches = mp_pose_watches(p, mp_slot_of(p->chr));
         if (joint) mates_up |= (uint8_t)mp_party_standing(&v->party, holder, p);
         // a member paused in its battle here (a menu) is still in it, with its characters
