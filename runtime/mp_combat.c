@@ -173,6 +173,7 @@ typedef struct {
     int taken_n;
     SpawnedFoe spawned[MP_FOES];
     int spawned_n;
+    uint64_t join_why_ns;   // when mp_foes_show last said why an enemy of a member's battle did not join here
     DeadFoe dead[MP_FOES * 2];
     int dead_n;
     PendingDefeat pending[MP_FOES * 2];
@@ -4527,12 +4528,41 @@ static int foe_action_read(Cpu *c, uint64_t actor, uint8_t *action, uint8_t *rea
 
 // Asks the game to put the enemy into this game's battle against the character it targets on the member's game.
 // 1 when asked.
+#define STALE_REQUEST_NS (5 * SEC_NS)   // a pending battle request older than this is cleared (join_foe)
+// Why join_foe last refused, for the log of a join that does not happen (mp_foes_show).
+static const char *join_refused;
+
 static int join_foe(Cpu *c, uint64_t g, uint32_t handle, const MpFoe *foe) {
     uint64_t side = mp_side_of(c, g, handle);
     uint8_t flags = 0;
-    if (!side || !plat_mem_read(side + 0x18, &flags, 1) || (flags & 8) || !mp_hp_get(c, g, handle)) return 0;
+    join_refused = "the enemy has no side";
+    if (!side || !plat_mem_read(side + 0x18, &flags, 1)) return 0;
+    // Bit 3 is the side's pending battle request (FN_BATTLE_ENTRY sets it with 1 and clears it with 0; the enemy's
+    // own aggro code raises it too and does nothing while it is up). One that has stood STALE_REQUEST_NS without a
+    // battle beginning here is cleared, and the join asks again: run cont319, Swaroog Rhana kept the bit on the members'
+    // games through the leader's whole fight and no member's game joined it.
+    static uint32_t stale_handle;
+    static uint64_t stale_ns;
+    uint64_t now_ns = plat_now_ns();
+    if (flags & 8) {
+        if (stale_handle != handle) stale_handle = handle, stale_ns = now_ns;
+        join_refused = "the enemy's battle request is pending here";
+        if (mp_elapsed_ns(now_ns, stale_ns) < STALE_REQUEST_NS) return 0;
+        rt_call(c, MOD_MAIN_BASE + FN_BATTLE_ENTRY, 3, g + 0x208, (uint64_t)handle, (uint64_t)0);
+        flags = 0;
+        rt_log("mp: enemy %u/%u: its battle request stood %.0f s here without a battle: cleared, joining again",
+               foe->type, foe->nth, (double)mp_elapsed_ns(now_ns, stale_ns) / SEC_NS);
+        stale_ns = now_ns;
+        if (!plat_mem_read(side + 0x18, &flags, 1) || (flags & 8)) return 0;
+    } else if (stale_handle == handle) {
+        stale_handle = 0;
+    }
+    join_refused = "the enemy has no HP here";
+    if (!mp_hp_get(c, g, handle)) return 0;
     uint32_t target = foe->aggro_target < MP_CHARS ? mp_body_of(g, foe->aggro_target) : mp_leader_handle(g);
+    join_refused = "its target has no body or no HP here";
     if (!target || !mp_hp_get(c, g, target)) return 0;
+    join_refused = NULL;
     // BattleActor reads the side's target at main+0x1b41b8 before consuming its native battle request.
     memcpy((void *)(uintptr_t)(side + 0x10), &target, sizeof target);
     rt_call(c, MOD_MAIN_BASE + FN_BATTLE_ENTRY, 3, g + 0x208, (uint64_t)handle, (uint64_t)1);
@@ -4568,6 +4598,8 @@ static int held_foe(uint32_t handle) {
 
 // Metres: an enemy of a battle outside the party is watched from beyond this distance (mp_foes_show).
 #define WATCH_FROM (JOIN_FIGHT_RANGE + 10.0f)
+// Milliseconds between two logs of an enemy of a member's battle that does not join this game's (mp_foes_show).
+#define JOIN_WHY_MS 15000
 
 void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *ally, int n, const MpPose *me) {
     Enemy e[ENEMY_MAX], now[ENEMY_MAX];
@@ -4668,6 +4700,12 @@ void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *al
                     matched = (Enemy){spawn->handle, f->type, {f->home[0], f->home[1], f->home[2]}, f->nth, 0};
                     mp_hp_set(c, g, matched.handle, f->hp);
                 } else {
+                    if (is_ally && mp_dist2(me->pos, f->pos) <= JOIN_FIGHT_RANGE * JOIN_FIGHT_RANGE &&
+                        mp_log_due(&combat.join_why_ns, now_ns, JOIN_WHY_MS))
+                        rt_log("mp: enemy %u/%u of %s's battle, %.0f m from this player, does not join this game's battle: "
+                               "no enemy here matches it and it is not spawned (%s)", f->type, f->nth, fights[i]->name,
+                               sqrtf(mp_dist2(me->pos, f->pos)), !f->runs ? "their game does not run it" :
+                               dead_recent(f, now_ns) ? "it was defeated here a moment ago" : "out of reach or not a story enemy");
                     continue;
                 }
                 // A battle of a player outside this game's party is watched only from afar. Within JOIN_FIGHT_RANGE of
@@ -4732,10 +4770,22 @@ void mp_foes_show(Cpu *c, uint64_t g, const MpPeer *const *fights, const int *al
                     if (!staged && !phys_react) mp_entity_place(c, g, matched.handle, pos_out, yaw_out, is_ally ? 1 : GHOST, 1);
                     else mp_entity_fade(c, mp_entity(c, g, matched.handle), is_ally ? 1 : GHOST);
                     mute_enemy_ai(c, g, &matched, !engage);
-                    if (engage && local == me->foes_n && !(me->flags & MP_POSE_PAUSED) && !world_event() &&
-                        (fights[i]->pose.flags & (MP_POSE_BATTLE | MP_POSE_PAUSED)) == MP_POSE_BATTLE &&
-                        !fights[i]->pose.event[0] && mp_elapsed_ns(now_ns, fights[i]->ns) < SEC_NS &&
-                        join_foe(c, g, matched.handle, f) && fsm && !fsm->join_said) {
+                    // Run cont318: Ann's game fought Swaroog Rhana (enemy 562) 15 m from Bea, and Bea's game, which
+                    // had the enemy standing there, never joined and logged nothing: the party lost. Which of these
+                    // tests held the join is now said once every JOIN_WHY_MS.
+                    const char *why = NULL;
+                    if (engage && local == me->foes_n) {
+                        if (me->flags & MP_POSE_PAUSED) why = "this game is paused";
+                        else if (world_event()) why = "a story event plays here";
+                        else if ((fights[i]->pose.flags & (MP_POSE_BATTLE | MP_POSE_PAUSED)) != MP_POSE_BATTLE) why = "their pose shows no battle or a pause";
+                        else if (fights[i]->pose.event[0]) why = "their pose names an event";
+                        else if (mp_elapsed_ns(now_ns, fights[i]->ns) >= SEC_NS) why = "their pose is over 1 s old";
+                        else if (!join_foe(c, g, matched.handle, f)) why = join_refused;
+                        if (why && mp_log_due(&combat.join_why_ns, now_ns, JOIN_WHY_MS))
+                            rt_log("mp: enemy %u/%u of %s's battle, %.0f m from this player, does not join this game's battle: %s",
+                                   f->type, f->nth, fights[i]->name, sqrtf(mp_dist2(me->pos, f->pos)), why);
+                    }
+                    if (engage && local == me->foes_n && !why && fsm && !fsm->join_said) {
                         fsm->join_said = 1;
                         rt_log("mp: enemy %u/%u of %s's battle (%s), %.0f m from this player: it joins this game's battle",
                                f->type, f->nth, fights[i]->name,

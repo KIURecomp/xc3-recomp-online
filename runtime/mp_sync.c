@@ -592,11 +592,17 @@ static void spectator_fight(Cpu *c, uint64_t g, const MpPose *me) {
     looked = now;
     mp_client_view(&view);
     // mp_game_spectating is also true while every character the member plays is down: that fight is theirs to lose.
-    int mine = mp_me_in(&view.party), fought = mine < 0 || mp_party_pick(&view.party, mine, 0) >= 0;
+    int mine = mp_me_in(&view.party), fought = mine < 0 || mp_party_pick(&view.party, mine, 0) >= 0, near = 0;
     for (int m = 0; !fought && m < view.party.n; m++) {
         const MpPose *p = m == mine ? NULL : mp_find_party_peer(&view, me->map, me->pos, m);
         fought = p && (p->flags & MP_POSE_BATTLE);
+        near |= p != NULL;
     }
+    // A story boss fight with a member near is still theirs to join: in run cont309 the scene before Moebius E ended
+    // on Dee's game first, its fight began there while Ann's game still played the scene and her character walked the
+    // last 11 m, and Dee's game lost the fight alone and went back to its landmark. A party that lost the fight is back
+    // at its landmark, out of range (mp_find_party_peer), or was seen down (mp_combat_party_lost_within below).
+    if (!fought && near && mp_combat_boss_fight(c, g) && !mp_combat_party_lost_within(60 * SEC_NS)) fought = 1;
     if (fought) since = now;
     if (mp_elapsed_ns(now, since) < LESSON_RELEASE_NS) return;
     since = now;
@@ -1101,6 +1107,39 @@ static int quests_follow(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *own
     return 0;
 }
 
+#define FN_QUEST_START 0xce271cull   // start a quest (qm, QST_List row): returns at once unless its state is 0
+#define QST_LIST_PARENT 0x1b         // QST_List: the quest this one is part of (u16; quest 131's regions are 137..140)
+
+// A quest the leader's game has started and this game never has (state 0) is started here, through the game's own
+// start (main+0xce271c: its StartPurpose, the entry at qm +0x70 and the quest's flag), so that quests_progress and
+// quests_follow can then take it where the leader's is. Taken: a quest the leader has active, and one the leader has
+// finished whose parent quest is active here. Run cont319: the members' games reached quest 131's purpose 770 by the
+// catch-up and never had its region quests 137 and 140 begun, which the leader's game had (Zain's Talon done, Low
+// Maktha at its battle); their Swaroog Rhana stood with a battle request that never began a battle, no member's game
+// joined the leader's fight, and the party lost it three times. The story's own quests (category 0) are the
+// catch-up's. One quest per call; returns 1 when one was started.
+static int quests_start(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *lead, const char *leader) {
+    static uint8_t refused[MP_QUESTS_MAX / 8 + 1];   // quests the start did not begin: tried once
+    if (world_rd64(qm + 0x2d0) || world_rd64(qm + 0x1f8) || quest_u(qm + 0x374, 1) || (quest_u(qm + 0x488, 4) & 2)) return 0;
+    for (uint32_t q = 1; q <= lead->n && q <= MP_QUESTS_MAX; q++) {
+        if (refused[q / 8] >> (q % 8) & 1) continue;
+        int active = 0;
+        for (int i = 0; i < lead->active_n && !active; i++) active = lead->active[i].quest == q;
+        if (!active && !mp_quest_done(lead, q)) continue;
+        uint64_t row = quest_row(data, TAB_QST_LIST, q, NULL);
+        if (!row || quest_u(row + 6, 1) == 0 || quest_state(data, q) != 0) continue;
+        uint32_t parent = quest_u(row + QST_LIST_PARENT, 2);
+        if (!active && (!parent || quest_state(data, parent) != 1)) continue;
+        rt_call(c, MOD_MAIN_BASE + FN_QUEST_START, 2, qm, (uint64_t)q);
+        int now = quest_state(data, q);
+        if (now != 1) refused[q / 8] |= (uint8_t)(1u << (q % 8));
+        rt_log("mp: %s's game has quest %u %s (part of quest %u) and this game had never begun it: %s", leader, q,
+               active ? "active" : "finished", parent, now == 1 ? "begun here" : "the game's start did not begin it");
+        return now == 1;
+    }
+    return 0;
+}
+
 // A side quest active on this game and the leader's, which the leader's game took past this game's purpose, or whose
 // tasks it finished at the same purpose: this game's purposes up to there are finished too (one scene at a time, as
 // quests_follow does), through every task type (QUEST_PARTY). The party plays its quests together, and what the
@@ -1530,9 +1569,15 @@ static void gimmick_stuck(Cpu *c, const char *event, uint64_t requests) {
 static void gimmick_share(Cpu *c, uint64_t g, const MpView *v, const MpPose *me, int field, uint64_t now_ns) {
     WorldEventPlayer players[WORLD_EVENT_PLAYERS];
     int count = mp_me_in(&v->party) >= 0 ? world_event_players(g, players, WORLD_EVENT_PLAYERS) : 0, waiting = -1;
+    // A game brought to a member for their event gimmick starts that gimmick only, not the first one waiting there: at
+    // Zain's Talon in run cont312, Ann used sq001207f and the games of Bea and Dee, moved to her, started sq001234f,
+    // one of fourteen gimmicks on standby within 25 m of it, and played that scene instead.
+    char want[64] = "";
+    if (story.join_active && *story.with && story.join_kind == MP_EV_GIMMICK && story.join_event)
+        mp_event_name(g, story.join_event, want, sizeof want);
     for (int k = 0; k < count; k++) {
         if (!players[k].standby) waiting = -2;   // another event loads or plays: the field is not free
-        else if (waiting == -1 && players[k].kind == 3) waiting = k;
+        else if (waiting == -1 && players[k].kind == 3 && (!*want || !strcmp(players[k].name, want))) waiting = k;
     }
     if (waiting < 0) {
         if (waiting == -1) memset(&story.gimmick, 0, sizeof story.gimmick);
@@ -1937,6 +1982,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         int left = 0;
         if (!in_lesson && mine > 0 && mp_client_quests_of(v->party.m[0].name, &lead)) {
             lessons_follow(data, &own, &lead, v->party.m[0].name);
+            if (quests_start(c, qm, data, &lead, v->party.m[0].name)) quests_read(qm, data, &own);
             left = quests_follow(c, qm, data, &own, &lead, v->party.m[0].name);
             if (!left) left = quests_progress(c, qm, data, &lead, v->party.m[0].name);
         }

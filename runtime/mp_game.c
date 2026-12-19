@@ -636,6 +636,49 @@ int mp_in_chain(void) {
     return chain && plat_mem_read(chain + CHAIN_PHASE, &phase, sizeof phase) && phase && phase <= 204;
 }
 
+// A member's game in a battle while the leader's game plays a story scene out of battle ends its battle as a story
+// event's start does (the battle's handler of a field task's start, main+0x19d230 phase 0, sets byte +0x54a of the
+// battle object; main+0x19db44 then ends the battle the next frame, with no defeat and no rewards). The game starts no
+// queued story event during a battle (mp_sync.c quest_queue_watch), so the member's game cannot follow the scene while
+// its fight lasts. Run cont320: Ann's game beat Swaroog Rhana and played its movie; a level 73 enemy that only the
+// members' games had in their battle beat Bea, Cal and Dee there, and each had a game over before its catch-up played
+// the movie. After BATTLE_SCENE_NS of the leader's scene, and the byte is set back to 0 once the battle is over, as the
+// task's end (phase 1) does: while it stands no battle can begin.
+#define BATTLE_SCENE_NS (3 * SEC_NS)
+#define BATTLE_ACTIVE 0x53c       // battle object: a battle is on
+#define BATTLE_FORCE_END 0x54a    // battle object: end the battle now (main+0x19d230 phase 0 sets it, phase 1 clears it)
+static void battle_end_for_scene(uint64_t g, const MpView *v, const MpPose *me, uint64_t now_ns) {
+    static uint64_t since_ns;
+    static int forced;
+    (void)g;
+    uint64_t battle = world_rd64(world_rd64(MOD_MAIN_BASE + BATTLE));
+    if (!battle) return;
+    uint8_t on = (uint8_t)world_rd64(battle + BATTLE_ACTIVE);
+    if (forced) {
+        if (!on) {
+            *(volatile uint8_t *)(uintptr_t)(battle + BATTLE_FORCE_END) = 0;
+            forced = 0;
+            rt_log("mp: this game's battle has ended for the leader's scene");
+        }
+        return;
+    }
+    const MpPose *lead = NULL;
+    for (int i = 0; i < v->peers_n && !lead; i++)
+        if (v->party.n > 1 && mp_name_eq(v->peers[i].name, v->party.m[0].name)) lead = &v->peers[i].pose;
+    int due = lead && on && (me->flags & MP_POSE_BATTLE) && !mp_in_chain() && !world_event() && lead->event[0] &&
+              lead->event_id && lead->event_id < 16000 && !(lead->flags & MP_POSE_BATTLE) && lead->story >= me->story;
+    if (!due) {
+        since_ns = 0;
+        return;
+    }
+    if (!since_ns) since_ns = now_ns ? now_ns : 1;
+    if (mp_elapsed_ns(now_ns, since_ns) < BATTLE_SCENE_NS) return;
+    *(volatile uint8_t *)(uintptr_t)(battle + BATTLE_FORCE_END) = 1;
+    forced = 1;
+    rt_log("mp: %s's game plays story event %u (%s) out of battle and this game is still in a battle: ending it here as a "
+           "story event's start does", v->party.m[0].name, lead->event_id, lead->event);
+}
+
 uint64_t mp_side_of(Cpu *c, uint64_t g, uint32_t handle) {
     uint64_t comp = handle ? mp_component(c, mp_entity(c, g, handle), BATTLER_TYPE) : 0;
     return comp ? rt_call(c, world_rd64(world_rd64(comp) + 0x80), 1, comp) : 0;
@@ -2430,6 +2473,15 @@ static void peers_update(Cpu *c, uint64_t self, MpPose *me) {
             ally[fights_n] = member != 0;
             fights[fights_n++] = &v->peers[i];
         }
+        else if (member && p->foes_n && (p->flags & MP_POSE_BATTLE)) {
+            // A member's battle this game neither joins nor shows (run cont318: Bea's game never joined Ann's fight
+            // with Swaroog Rhana 15 m away and said nothing): why, once every 15 s.
+            static uint64_t skip_said_ns;
+            if (mp_log_due(&skip_said_ns, tick_ns, 15000))
+                rt_log("mp: %s's battle (%d enemies, %.0f m away) is not shown or joined here: their pose %s",
+                       v->peers[i].name, p->foes_n, sqrtf(mp_dist2(me->pos, p->pos)),
+                       p->event[0] ? "names an event" : "is paused");
+        }
         if (np_ok) {
             float head[3];
             int anchored = np_show && handle && (rt_call(c, MOD_MAIN_BASE + FN_HEAD_POSITION, 3, self + 0x208, (uint64_t)handle, (uint64_t)(uintptr_t)head) & 1);
@@ -2441,6 +2493,7 @@ static void peers_update(Cpu *c, uint64_t self, MpPose *me) {
             if (np.slot[i].peer[0] && !np.slot[i].seen) np_slot_release(c, &np.slot[i], 1);
     }
     mp_foes_show(c, self, fights, ally, fights_n, me);
+    battle_end_for_scene(self, v, me, tick_ns);
     // A stand-in whose player is out of sight stands where it was and fades out, then goes.
     uint64_t now_ns = plat_now_ns();
     for (int i = 0; i < MP_SEEN; i++) {
