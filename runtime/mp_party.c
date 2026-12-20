@@ -525,6 +525,16 @@ unsigned mp_party_standing(const MpParty *p, int holder, const MpPose *pose) {
     return up;
 }
 
+unsigned mp_party_counted(const MpParty *p, int holder) {
+    unsigned held = 0;
+    if (holder < 0 || holder >= p->n) return 0;
+    for (int s = 0; s < mp_chars(p->mode); s++) {
+        if (p->owner[s] != holder || (p->mode == MP_MODE_BASE && s == 6)) continue;
+        held |= 1u << s;
+    }
+    return held;
+}
+
 int mp_field_heal(int target_remote, int source_mine, int source_remote) {
     if (target_remote) return source_mine ? MP_FIELD_SEND : MP_FIELD_DROP;
     return source_remote ? MP_FIELD_DROP : MP_FIELD_KEEP;

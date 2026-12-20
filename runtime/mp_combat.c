@@ -2284,7 +2284,11 @@ void mp_mates_show(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int watch) {
                     why = NULL;
                 }
             }
-            if (joint && !mp_party_standing(&v->party, holder, p)) lost_back[holder].down_ns = t;
+            // Only a member holding a character whose health its pose counts can have them all down: a member who
+            // holds only the Hero always reads 0 standing. In run cont378 Dee, holding only the Hero, was marked all
+            // down in every tick of the battle against Z, and the move to the next scene after Z's defeat logged
+            // "Dee's characters were all down ... out of this battle for 60 s" on Cal's game.
+            if (joint && mp_party_counted(&v->party, holder) && !mp_party_standing(&v->party, holder, p)) lost_back[holder].down_ns = t;
         }
         int watches = mp_pose_watches(p, mp_slot_of(p->chr));
         if (joint) mates_up |= (uint8_t)mp_party_standing(&v->party, holder, p);
@@ -2893,6 +2897,7 @@ void mp_game_over_follow(void) {
 #define CHECKPOINT_SETTLE_NS (3ull * SEC_NS)
 #define CHECKPOINT_NAME() ((const char *)(uintptr_t)(MOD_MAIN_BASE + CHECKPOINT_EVENT))
 static uint32_t checkpoint_map;            // this game's map at its last party tick (mp_checkpoint_follow)
+static void checkpoint_reload_note(uint64_t g);
 
 static uint64_t checkpoint_sub(uint64_t g) {
     uint64_t comp = mp_game_system(g, STORY_COMPONENT);
@@ -2909,6 +2914,8 @@ void mp_game_over_dispatch(Cpu *c) {
     c->x[0] = held;
     uint64_t now = plat_now_ns();
     if (held && !bit24) {
+        uint64_t game = holder ? world_rd64(holder) : 0;
+        if (game) checkpoint_reload_note(game);
         over_jump.title_ns = now;
         over_jump.compared = 0;
         over_jump.map = checkpoint_map;
@@ -2922,6 +2929,8 @@ void mp_game_over_dispatch(Cpu *c) {
 // Replaces the bl to main+0xd668f8 (the checkpoint's reload) at main+0xd1ddd8 (the step that restores the checkpoint's
 // flags, made by a quest's action at main+0x442f58) and main+0xd26574 (the end of a jump whose +0x155 bit 2 is set).
 void mp_checkpoint_reload(Cpu *c) {
+    uint64_t game = c->x[0] ? world_rd64(c->x[0]) : 0;
+    if (game) checkpoint_reload_note(game);
     rt_log("mp: this game goes to the title scene to reload the story checkpoint (main+%#llx)",
            (unsigned long long)(c->x[30] - 4 - MOD_MAIN_BASE));
     rt_call(c, MOD_MAIN_BASE + 0xd668f8, 1, c->x[0]);
@@ -2929,12 +2938,76 @@ void mp_checkpoint_reload(Cpu *c) {
 
 // In a party, a member's game playing the checkpoint event while this game does not play it: once this game is out
 // of battle and plays no event, it takes the copy as the event's script command would have. A game that holds one
-// already, from the event or from earlier, is left as it is.
+// already, from the event or from earlier, is left as it is. The copy holds the place this game stands at when it is
+// taken, not the event's: in run cont374 Cal's game took it late, away from the event, and its reload put Cal 580 m
+// from the party, which reloaded at the event's place, and into a field fight there. So the member's place while its
+// game played the event is kept, and after a reload of a copy taken here this game goes by Skip Travel to the
+// landmark nearest that place when it stands farther than TAG_RANGE from it on that map.
+#define CHECKPOINT_PLACE_WAIT_NS (3ull * SEC_NS)       // the reloaded map read this long before the move
+#define CHECKPOINT_PLACE_GIVE_UP_NS (120ull * SEC_NS)  // no move after a reload this long ago
+static struct {
+    uint64_t copy;          // the copy this game took late (its address at the story component +0x80 +0x60), 0 none
+    float place[3];         // where the member's game played the event
+    uint32_t place_map;
+    char member[MP_NAME];
+    uint64_t reload_ns;     // when a reload of that copy started, 0 none pending
+    uint64_t map_ns;        // since when this game has read the place's map after it
+    int waiting_said;
+} late;
+
+// Called when this game reloads the checkpoint (mp_game_over_dispatch, mp_checkpoint_reload): a copy taken late here
+// is followed by the move to the event's place.
+static void checkpoint_reload_note(uint64_t g) {
+    uint64_t sub = checkpoint_sub(g), copy = sub ? world_rd64(sub + 0x60) : 0;
+    if (!late.copy || copy != late.copy) return;
+    late.copy = 0;
+    late.reload_ns = plat_now_ns();
+    late.map_ns = 0;
+    late.waiting_said = 0;
+    rt_log("mp: the checkpoint this game reloads was taken here late, away from %s's place for the event (map %u, "
+           "%.0f %.0f %.0f): once reloaded, this game goes there", late.member, late.place_map, late.place[0],
+           late.place[1], late.place[2]);
+}
+
+static void checkpoint_place(Cpu *c, uint64_t g, const MpPose *me, uint64_t now_ns) {
+    if (!late.reload_ns) return;
+    if (mp_elapsed_ns(now_ns, late.reload_ns) > CHECKPOINT_PLACE_GIVE_UP_NS) {
+        rt_log("mp: no move to the event's place %.0f s after the checkpoint's reload: this game stays where it is",
+               mp_elapsed_ns(now_ns, late.reload_ns) / 1e9);
+        late.reload_ns = 0;
+        return;
+    }
+    if (me->map != late.place_map) {
+        late.map_ns = 0;
+        return;
+    }
+    if (!late.map_ns) late.map_ns = now_ns;
+    if (mp_elapsed_ns(now_ns, late.map_ns) < CHECKPOINT_PLACE_WAIT_NS || world_event()) return;
+    float far = sqrtf(mp_dist2(me->pos, late.place));
+    if (far <= TAG_RANGE) {
+        rt_log("mp: after the checkpoint's reload this game stands %.0f m from %s's place for the event: no move", far, late.member);
+        late.reload_ns = 0;
+        return;
+    }
+    if (me->flags & MP_POSE_BATTLE) {
+        if (!late.waiting_said)
+            rt_log("mp: after the checkpoint's reload this game stands %.0f m from %s's place for the event, in a battle: "
+                   "the move waits for its end", far, late.member);
+        late.waiting_said = 1;
+        return;
+    }
+    late.reload_ns = 0;
+    int moved = mp_game_jump_near(c, g, late.place_map, late.place);
+    rt_log("mp: after the checkpoint's reload this game stands %.0f m from %s's place for the event (map %u, %.0f %.0f "
+           "%.0f): %s", far, late.member, late.place_map, late.place[0], late.place[1], late.place[2],
+           moved ? "Skip Travel to the landmark nearest it" : "the map has no landmark to go to, so it stays");
+}
+
 void mp_checkpoint_follow(Cpu *c, uint64_t g, const MpView *v, const MpPose *me, uint64_t now_ns) {
     static int due;
     static uint64_t seen_ns;
-    static char member[MP_NAME];
     if (me->map) checkpoint_map = me->map;
+    checkpoint_place(c, g, me, now_ns);
     if (v->party.n < 2 || mp_me_in(&v->party) < 0) {
         due = 0;
         return;
@@ -2943,11 +3016,17 @@ void mp_checkpoint_follow(Cpu *c, uint64_t g, const MpView *v, const MpPose *me,
     uint64_t sub = checkpoint_sub(g);
     if (!sub || !name[0]) return;
     int here = !strcmp(me->event, name);
+    if (here) late.copy = 0;   // the event's own command takes the copy here, at the event's place
     for (int k = 0; k < v->peers_n && !here; k++) {
-        if (mp_party_find(&v->party, v->peers[k].name) < 0 || strcmp(v->peers[k].pose.event, name)) continue;
+        const MpPose *p = &v->peers[k].pose;
+        if (mp_party_find(&v->party, v->peers[k].name) < 0 || strcmp(p->event, name)) continue;
         if (!due) {
             due = 1;
-            snprintf(member, sizeof member, "%s", v->peers[k].name);
+            snprintf(late.member, sizeof late.member, "%s", v->peers[k].name);
+        }
+        if (mp_name_eq(v->peers[k].name, late.member) && p->map) {
+            memcpy(late.place, p->pos, sizeof late.place);
+            late.place_map = p->map;
         }
         seen_ns = now_ns;
     }
@@ -2958,9 +3037,11 @@ void mp_checkpoint_follow(Cpu *c, uint64_t g, const MpView *v, const MpPose *me,
     if (!due || (me->flags & MP_POSE_BATTLE) || world_event() || mp_elapsed_ns(now_ns, seen_ns) < CHECKPOINT_SETTLE_NS) return;
     due = 0;
     rt_call(c, MOD_MAIN_BASE + 0xd155c8, 1, sub);
+    late.copy = late.place_map ? world_rd64(sub + 0x60) : 0;
     rt_log("mp: %s's game played %s, which takes the story checkpoint, and this game did not: it takes the checkpoint "
-           "now (%s), so a game over before the final battles reloads it here too", member, name,
-           world_rd64(sub + 0x60) ? "held" : "not taken");
+           "now (%s), so a game over before the final battles reloads it here too; the copy holds this game's place, "
+           "%.0f m from %s's for the event, which a reload of it goes to", late.member, name,
+           late.copy ? "held" : "not taken", late.place_map ? sqrtf(mp_dist2(me->pos, late.place)) : -1.0f, late.member);
 }
 
 // When the defeat check last let a defeat through and when a game-over jump last started, 0 for never (mp_game.c, a
@@ -3595,7 +3676,19 @@ static void chain_hp_share(MpPose *me, const MpPose *source, int overkill) {
         if (source) {
             int remote = matches[index];
             if (remote < 0 || !(source->chain_hit_mask & (1u << remote))) continue;
-            chain_result.hp[index] = source->foes[remote].hp;
+            // A Chain Attack never heals an enemy: the picker's HP is taken only when it is not above this game's. The
+            // picker's copy can be stale and higher. In run cont377 Dee's copy of Z stood at 1230660, where the boss's
+            // scripted floor (stats +0x18) had held it, while Ann's game, which ran Z, had it at 907168. When Dee picked
+            // in a Chain Attack, his 1230660 went to every game, twice.
+            uint32_t theirs = source->foes[remote].hp, mine = me->foes[index].hp;
+            if (theirs > mine) {
+                static uint64_t said_ns;
+                if (mp_log_due(&said_ns, plat_now_ns(), 5000))
+                    rt_log("mp: enemy %u/%u: the Chain Attack's picker reports %u HP, above this game's %u: this game's is kept",
+                           me->foes[index].type, me->foes[index].nth, theirs, mine);
+                theirs = mine;
+            }
+            chain_result.hp[index] = theirs;
             // XC3 starts overkill on the lethal hit. Let the local Art perform that transition.
             if (!chain_result.hp[index] && !overkill && index + 1 == me->chain_target && me->foes[index].hp) chain_result.hp[index] = 1;
         } else {
@@ -5735,7 +5828,33 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
         // Between pickers the encounter owner's snapshot can already contain the lethal hit.
         else if (me->chain_session && i + 1 == me->chain_target && me->chain_phase < CHAIN_END) x.hp = f->hp;
         if (x.defeated) x.hp = 0;
-        if (x.hp != f->hp) f->hp = x.hp = mp_hp_set(c, g, x.handle, x.hp);
+        // Any write that raises the HP of an enemy this game runs is said with its source.
+        if (x.ran && x.hp > f->hp && f->hp) {
+            static uint64_t raise_said_ns;
+            if (mp_log_due(&raise_said_ns, now_ns, 2000))
+                rt_log("mp: enemy %u/%u, run here: its HP is set up from %u to %u of %u (%s)", x.type, x.nth, f->hp, x.hp,
+                       f->max_hp, (chain_result.hp_mask & (1u << i)) ? "the Chain Attack's result" :
+                       me->chain_session && i + 1 == me->chain_target ? "the Chain Attack's target" : "a member's copy");
+        }
+        if (x.hp != f->hp) {
+            uint32_t want = x.hp;
+            f->hp = x.hp = mp_hp_set(c, g, x.handle, x.hp);
+            // The side's damage step (main+0x2e56ac) stops at the boss's scripted floor (stats +0x18), which only the
+            // game that runs the enemy may hold: a copy here kept 1230660 of Z's HP for minutes in run cont377 while
+            // the runner's went below it. A copy is given the value directly (main+0x2e5698, side and actor copy).
+            if (!x.ran && x.hp > want && want) {
+                uint64_t st = mp_stats(c, g, x.handle), actor = mp_battle_actor(c, x.handle);
+                uint64_t status = actor ? world_rd64(actor + 0x38) : 0;
+                uint64_t mirror = status ? rt_call(c, world_rd64(world_rd64(status) + 0x70), 1, status) : 0;
+                if (st) rt_call(c, MOD_MAIN_BASE + 0x2e5698, 2, st, (uint64_t)want);
+                if (mirror && mirror != st) rt_call(c, MOD_MAIN_BASE + 0x2e5698, 2, mirror, (uint64_t)want);
+                static uint64_t floor_said_ns;
+                if (mp_log_due(&floor_said_ns, now_ns, 10000))
+                    rt_log("mp: enemy %u/%u: this game's copy stopped at %u HP, its scripted floor, above the runner's %u: "
+                           "the runner's is written", x.type, x.nth, x.hp, want);
+                f->hp = x.hp = mp_hp_get(c, g, x.handle);
+            }
+        }
         if (x.ran && previous_hp && !x.hp && combat.in_party_multi) send_defeat(me->map, x.type, x.nth, x.home);
         if (x.hp == 0) dead_mark(f, x.handle, x.ran && !x.defeated, now_ns);
 

@@ -388,6 +388,9 @@ typedef struct {
 // The characters member `holder` plays that its pose reports standing (HP above 0), one bit per party slot. The base
 // game's Hero is left out: its holder cannot play it, each game's AI does.
 unsigned mp_party_standing(const MpParty *p, int holder, const MpPose *pose);
+// The party slots member `holder` holds that mp_party_standing can report: 0 for a member who holds only the base
+// game's Hero, whose standing characters always read 0.
+unsigned mp_party_counted(const MpParty *p, int holder);
 
 // What a game does with one healing tick of a field (a Healing Ring) on a party character standing in it. The game
 // of the member who plays the field's caster certainly has the field, and has the other members' characters where
