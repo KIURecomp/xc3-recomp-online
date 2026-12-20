@@ -632,10 +632,37 @@ static void show_return(Cpu *c, uint64_t g, int slot, uint32_t body, const MpPos
     mp_entity_place(c, g, body, spot, me->yaw, alpha, 1);
 }
 
+// An enemy AI's footstep part (vtable main+0x1b06918, object pointer +0x10). Its contact callback (main+0xb63f90,
+// reached through main+0xb650cc) appends a 32-byte step {rumble row 9, place} to the vector at +0x48..+0x50 at every
+// foot contact; its update (main+0xb63004), which the AI's update (main+0xb2d868) runs on the parts listed at AI
+// +0x2b0 (count +0x2f0, at most 8), asks the rumble queue (main+0xd6fd04) once for each step within its reach of the
+// controlled character and empties the vector. That queue holds 32 requests (+0x50..+0x150, the count at +0x150) and
+// the world's update drains it once a frame (main+0xd6f944), without a bound check on the way in.
+#define FOOTSTEP_VTABLE 0x1b06928ull
+#define AI_PARTS 0x2b0
+#define AI_PARTS_N 0x2f0
+
+// Drops the steps an AI's footstep parts hold. A muted AI is not updated (the entity's update main+0x42528 skips a
+// part whose +0x30 bit 0 is clear), but the animation this runtime plays on the enemy still sets its feet down, so the
+// steps pile up for as long as it stays muted; the first update after the unmute flushed them all into the 32-entry
+// queue at once. Run cont403: Dee's game, which only watches, held enemy 747 of Ann's battle muted 15 m from its
+// player, unmuted it when it joined the battle, and the 33rd request overwrote the queue's count, so the next one was
+// written far past the queue (access violation in main+0xd6fd04).
+static void drop_footsteps(uint64_t ai) {
+    uint64_t n = world_rd64(ai + AI_PARTS_N);
+    for (uint64_t index = 0; index < n && index < 8; index++) {
+        uint64_t part = world_rd64(ai + AI_PARTS + index * 8);
+        uint64_t begin = part && world_rd64(part) == MOD_MAIN_BASE + FOOTSTEP_VTABLE ? world_rd64(part + 0x48) : 0;
+        if (begin) memcpy((void *)(uintptr_t)(part + 0x50), &begin, sizeof begin);
+    }
+}
+
 static void mute_enemy_ai(Cpu *c, uint64_t g, Enemy *enemy, int mute) {
     if (!mute && !enemy->ai_muted) return;
     uint64_t ai = mp_entity_part(mp_entity(c, g, enemy->handle), ENEMY_AI_VTABLE);
     uint8_t flags = 0;
+    // While muted and once more before the unmute, so the AI wakes with no steps from its muted time.
+    if (ai) drop_footsteps(ai);
     if (ai && plat_mem_read(ai + 0x30, &flags, 1) && (flags & 1) == mute) {
         rt_call(c, world_rd64(world_rd64(ai) + 0x18), 2, ai, (uint64_t)!mute);
         enemy->ai_muted = (uint8_t)mute;
