@@ -113,6 +113,7 @@ typedef struct {
     char joint_why[MP_SEEN][64];       // for each member mp_mates_show last saw: why their fight counts or not here
     int joint_n;                       //   (for the log of a defeat the party's fight did not hold, mp_game_defeat_check)
     uint64_t defeat_due_ns;            // when mp_game_defeat_check last let a due defeat through (mp_game_retry_point)
+    uint64_t over_jump_ns;             // when a game-over jump last started here (mp_game_retry_point, mp_game_over_request)
     uint64_t party_down_ns;            // since when every playable character is down in this game's battle (mp_mates_show)
     uint64_t party_down_seen_ns;       //   and when that was last read
     uint64_t watch_lost_ns;            // when a watcher's fight was found lost (mp_combat_watch_lost)
@@ -2693,6 +2694,7 @@ void mp_game_defeat_check(Cpu *c) {
 void mp_game_retry_point(Cpu *c) {
     if (!mp_on || !combat.in_party_multi) return;
     uint64_t now = plat_now_ns();
+    combat.over_jump_ns = now;
     // Every jump back to the landmark in a party is said, with how long ago the battle's defeat check last let a
     // defeat through: a jump with no defeat due just before it comes from elsewhere (in run cont118, a member's game
     // jumped seconds after its characters fell off a ledge in the party's fight).
@@ -2727,6 +2729,7 @@ void mp_game_over_request(Cpu *c) {
     if (mp_on && combat.in_party_multi) {
         static uint64_t said;
         uint64_t now = plat_now_ns();
+        combat.over_jump_ns = now;
         if (mp_elapsed_ns(now, said) >= 5 * SEC_NS) {
             said = now;
             rt_log("mp: a game over of kind %u starts here outside the battle's defeat check (main+%#llx): this "
@@ -2738,6 +2741,233 @@ void mp_game_over_request(Cpu *c) {
         }
     }
     rt_call(c, MOD_MAIN_BASE + 0xd65ae8, 2, c->x[0], c->x[1]);
+}
+
+// The game-over jump, said from its request to the state it goes to. Every game over (the battle's defeat, a field
+// area, a battle's script) posts a message that main+0xd5dba0 handles: it builds the jump request on its stack (mode 2
+// at +0, the target map at +4, the kind at +0x54, flags at +0x74), with the target taken from the save's last landmark
+// (main+0x30b63c into its frame's -0x30) when that landmark is inside the landmark table's range (main+0x2c1f48 and
+// main+0x2c1f54 on the table main+0x2cbc20 gives for 0xf0), and makes the jump object with main+0xd2569c (request +0
+// to object +0x70, +0x54 to +0xc4, +0x74 to +0xe4). The jump's first state (main+0xd280ec) goes to the Game Over menu
+// (main+0xd283bc; for kind 6 it takes the retry point at once, main+0xd28bc8) when the mode is 2, the kind 1 or 6 and
+// the retry point set, else to main+0xd285ec, which goes to the map-load state (main+0xd26590, which every jump that
+// loads a map ends in, Skip Travel and a save's load too) when the mode is 3, 4 or 6, the target is 0, +0xe4 bit 7 is
+// set or the target is not the current map, and back to the landmark (main+0xd29194) otherwise; mode 5 can go to
+// main+0xd28d2c. Both store the next state at object +0x58 (main+0xd28174 and main+0xd287a4), which the hooks below
+// see. A game over can also skip this jump and reload the story checkpoint (mp_game_over_dispatch). In run cont371
+// three games of a wiped party read map 0 for over a minute while the fourth went back to its landmark; in cont373
+// the same loss showed that those three had reloaded the checkpoint.
+static struct {
+    uint64_t obj;          // the last game-over jump object, 0 none
+    uint64_t ns;           // when it was made
+    uint64_t title_ns;     // when a game over went to the title scene to reload the story checkpoint, 0 not
+    uint32_t map;          // the map this game was on then
+    int compared;          // the members' places were said after it
+} over_jump;
+
+static const char *jump_state_name(uint64_t fn) {
+    switch (fn - MOD_MAIN_BASE) {
+    case 0xd283bc: return "the Game Over menu (main+0xd283bc)";
+    case 0xd285ec: return "the jump's landmark-or-map-load choice (main+0xd285ec)";
+    case 0xd26590: return "the map-load state (main+0xd26590)";
+    case 0xd28d2c: return "the mode-5 state (main+0xd28d2c)";
+    case 0xd29194: return "the jump back to the landmark (main+0xd29194)";
+    }
+    return NULL;
+}
+
+// Replaces the bl to main+0xd2569c in main+0xd5dba0 (x0: the new object, x1: the request on the caller's stack).
+void mp_game_over_jump(Cpu *c) {
+    uint64_t req = c->x[1], fp = c->x[29];
+    uint32_t mode = *(uint32_t *)(uintptr_t)req, target = *(uint32_t *)(uintptr_t)(req + 4);
+    uint32_t kind = *(uint32_t *)(uintptr_t)(req + 0x54), req_flags = *(uint32_t *)(uintptr_t)(req + 0x74);
+    uint16_t landmark = *(uint16_t *)(uintptr_t)(fp - 0x30);
+    uint64_t game = *(uint64_t *)(uintptr_t)(fp + 0x18), obj = c->x[0];
+    c->x[0] = rt_call(c, MOD_MAIN_BASE + 0xd2569c, 2, obj, req);
+    int32_t lo = 0, hi = -1;
+    uint64_t table = rt_call(c, MOD_MAIN_BASE + 0x2cbc20, 2, rt_call(c, MOD_MAIN_BASE + 0x2fa56c, 1, game), (uint64_t)0xf0);
+    uint64_t range = table ? world_rd64(table + 0x18) : 0;
+    if (range) {
+        uint32_t n = 0;
+        plat_mem_read(range + 0x10, &lo, 4);
+        plat_mem_read(range + 0xc, &n, 4);
+        hi = lo + (int32_t)n - 1;
+    }
+    uint32_t map = 0;
+    uint64_t now_map = rt_call(c, MOD_MAIN_BASE + 0xe8a178, 1, fp + 0x18);
+    if (now_map) plat_mem_read(now_map + 0x10, &map, 4);
+    uint32_t flags = 0, flags2 = 0;
+    uint16_t retry = 0;
+    plat_mem_read(obj + 0xe4, &flags, 4);
+    plat_mem_read(obj + 0x154, &flags2, 4);
+    uint64_t story = world_rd64(obj + 0x18);
+    if (story) plat_mem_read(story + 0x80 + 0x58, &retry, 2);
+    uint64_t now = plat_now_ns();
+    over_jump.obj = obj;
+    over_jump.ns = now;
+    over_jump.title_ns = 0;
+    over_jump.map = map;
+    over_jump.compared = 0;
+    int menu = mode == 2 && (kind == 1 || kind == 6) && retry;
+    int title = (mode < 7 && ((1u << mode) & 0x58)) || !target || (flags & 0x80) || target != map;
+    rt_log("mp: a game-over jump is asked (kind %u, mode %u, target map %u, flags %#x/%#x, request flags %#x): retry point "
+           "%u; the save's last landmark %u is %s the landmark table's range %d..%d; this game is on map %u; it should go "
+           "%s", kind, mode, target, flags, flags2, req_flags, retry, landmark,
+           (int32_t)landmark >= lo && (int32_t)landmark <= hi ? "inside" : "outside", lo, hi, map,
+           menu ? (kind == 6 ? "to the Game Over menu, which takes the retry point at once" : "to the Game Over menu")
+                : title ? (mode == 5 ? "to the map load, unless mode 5's own target is this map" : "to the map load")
+                : "back to the landmark");
+    if (mp_on && combat.in_party_multi)
+        rt_log("mp: the game-over jump's party: this player's characters standing %#x, last seen %.1f s ago; members' "
+               "characters standing %#x, last seen %.1f s ago", combat.mine_up,
+               combat.mine_up_ns ? mp_elapsed_ns(now, combat.mine_up_ns) / 1e9 : -1.0, combat.mates_up,
+               combat.mates_up_ns ? mp_elapsed_ns(now, combat.mates_up_ns) / 1e9 : -1.0);
+}
+
+// Runs after the store of the next state, stp x8, xzr, [x19, #0x58], at main+0xd28174 (the jump's first state) and
+// main+0xd287a4 (its landmark-or-map-load choice); x19 is the jump object, x8 the state's code. It only reads. Other
+// jumps (Skip Travel, a story jump, a save's load) use the same states and are not said.
+void mp_game_over_next(Cpu *c) {
+    uint64_t obj = c->x[19], next = c->x[8];
+    const char *name = jump_state_name(next);
+    if (obj != over_jump.obj || !over_jump.obj) return;
+    uint32_t mode = 0, target = 0, kind = 0, flags = 0, flags2 = 0;
+    plat_mem_read(obj + 0x70, &mode, 4);
+    plat_mem_read(obj + 0x74, &target, 4);
+    plat_mem_read(obj + 0xc4, &kind, 4);
+    plat_mem_read(obj + 0xe4, &flags, 4);
+    plat_mem_read(obj + 0x154, &flags2, 4);
+    char unknown[32];
+    if (!name) {
+        snprintf(unknown, sizeof unknown, "main+%#llx", (unsigned long long)(next - MOD_MAIN_BASE));
+        name = unknown;
+    }
+    rt_log("mp: the game-over jump goes to %s (main+%#llx; kind %u, mode %u, target map %u, flags %#x/%#x)", name,
+           (unsigned long long)(c->x[30] - 4 - MOD_MAIN_BASE), kind, mode, target, flags, flags2);
+}
+
+// After a game over went to the title scene to reload the story checkpoint in a party, the members' places once it has
+// settled (mp_game.c, a game that reads no map): a member whose game still sends a place on a map went elsewhere.
+void mp_game_over_follow(void) {
+    if (!over_jump.title_ns || over_jump.compared || !mp_on) return;
+    uint64_t now = plat_now_ns();
+    if (mp_elapsed_ns(now, over_jump.title_ns) < 10 * SEC_NS) return;
+    over_jump.compared = 1;
+    static MpView v;
+    mp_client_view(&v);
+    if (v.party.n < 2) return;
+    char line[512];
+    int len = 0, elsewhere = 0, me = mp_me_in(&v.party);
+    for (int i = 0; i < v.party.n && len < (int)sizeof line - 1; i++) {
+        const char *who = v.party.m[i].name;
+        if (i == me) continue;
+        const MpPeer *p = NULL;
+        for (int k = 0; k < v.peers_n; k++)
+            if (mp_name_eq(v.peers[k].name, who)) p = &v.peers[k];
+        if (p && p->pose.map && mp_elapsed_ns(now, p->ns) < MP_PEER_NS) {
+            elsewhere = 1;
+            len += snprintf(line + len, sizeof line - len, "; %s%s is on map %u (place %.0f %.0f %.0f)", who,
+                            i == 0 ? " (the leader)" : "", p->pose.map, p->pose.pos[0], p->pose.pos[1], p->pose.pos[2]);
+        } else {
+            len += snprintf(line + len, sizeof line - len, "; %s%s sends no place", who, i == 0 ? " (the leader)" : "");
+        }
+    }
+    rt_log("mp: this game went to the title scene to reload the story checkpoint %.0f s ago from map %u%s%s",
+           mp_elapsed_ns(now, over_jump.title_ns) / 1e9,
+           over_jump.map, elsewhere ? ", while other games of the party are on a map" : "", line);
+}
+
+// The story checkpoint. A field event's script command (main+0x42198c through main+0xd66ce4) takes a copy of the whole
+// save in memory (main+0xd155c8, kept at the story component's +0x80 +0x60; the component is the one main+0xe8a264
+// finds) when the event is the one main+0xd66ce4 names (main+0x14bd88e, fev07330010: the walk up to the final
+// battles). Every game over posts the message that main+0xd19ce4 dispatches. With that copy held, and game state
+// +0xe8 bit 24 clear (main+0xd65cfc), the dispatcher skips the game-over handler (main+0xd5daf4, main+0xd5dba0) and
+// starts the checkpoint's reload (main+0xd668f8). That reload goes through the title scene (map 51, main+0xd359e4),
+// where the player presses a button, and loads the copy (a mode 3 jump to its map, main+0xd2569c), so the party is
+// back before the battle. Without the copy, the game over goes back to the landmark. In run cont373 Ann's, Bea's and
+// Dee's games had played fev07330010 and lost to Z∞ this way. Cal's game was in a battle when Ann's played it
+// (mp_game.c battle_end_for_scene) and caught up past it, so it held no copy, went back to its landmark and fought
+// on alone.
+#define CHECKPOINT_EVENT 0x14bd88eull      // main: the event name main+0xd66ce4 compares (strcmp at main+0xd66d0c)
+#define STORY_COMPONENT 0x1b517e8ull       // GOT slot: the story component's index (main+0xe8a264)
+#define CHECKPOINT_SETTLE_NS (3ull * SEC_NS)
+#define CHECKPOINT_NAME() ((const char *)(uintptr_t)(MOD_MAIN_BASE + CHECKPOINT_EVENT))
+static uint32_t checkpoint_map;            // this game's map at its last party tick (mp_checkpoint_follow)
+
+static uint64_t checkpoint_sub(uint64_t g) {
+    uint64_t comp = mp_game_system(g, STORY_COMPONENT);
+    return comp ? comp + 0x80 : 0;
+}
+
+// Replaces the bl to main+0xd68b20 (a checkpoint copy is held) at main+0xd19d1c, in the game-over branch of the
+// message dispatch: x0 is the game's holder, x20 the message (its kind at +0xc). It says which way this game over goes.
+void mp_game_over_dispatch(Cpu *c) {
+    uint64_t holder = c->x[0];
+    uint32_t kind = *(uint32_t *)(uintptr_t)(c->x[20] + 0xc);
+    uint64_t held = rt_call(c, MOD_MAIN_BASE + 0xd68b20, 1, holder) & 1;
+    uint64_t bit24 = held ? rt_call(c, MOD_MAIN_BASE + 0xd65cfc, 1, holder) & 1 : 0;
+    c->x[0] = held;
+    uint64_t now = plat_now_ns();
+    if (held && !bit24) {
+        over_jump.title_ns = now;
+        over_jump.compared = 0;
+        over_jump.map = checkpoint_map;
+    }
+    rt_log("mp: a game over of kind %u: this game %s the story checkpoint (%s); it %s", kind, held ? "holds" : "does not hold",
+           CHECKPOINT_NAME(), held && !bit24 ? "goes to the title scene and reloads the checkpoint (main+0xd668f8)"
+           : held ? "has game state +0xe8 bit 24 set, so the game-over handler takes it (main+0xd5daf4)"
+           : "goes to the game-over handler (main+0xd5daf4), which goes back to the landmark or to the Game Over menu");
+}
+
+// Replaces the bl to main+0xd668f8 (the checkpoint's reload) at main+0xd1ddd8 (the step that restores the checkpoint's
+// flags, made by a quest's action at main+0x442f58) and main+0xd26574 (the end of a jump whose +0x155 bit 2 is set).
+void mp_checkpoint_reload(Cpu *c) {
+    rt_log("mp: this game goes to the title scene to reload the story checkpoint (main+%#llx)",
+           (unsigned long long)(c->x[30] - 4 - MOD_MAIN_BASE));
+    rt_call(c, MOD_MAIN_BASE + 0xd668f8, 1, c->x[0]);
+}
+
+// In a party, a member's game playing the checkpoint event while this game does not play it: once this game is out
+// of battle and plays no event, it takes the copy as the event's script command would have. A game that holds one
+// already, from the event or from earlier, is left as it is.
+void mp_checkpoint_follow(Cpu *c, uint64_t g, const MpView *v, const MpPose *me, uint64_t now_ns) {
+    static int due;
+    static uint64_t seen_ns;
+    static char member[MP_NAME];
+    if (me->map) checkpoint_map = me->map;
+    if (v->party.n < 2 || mp_me_in(&v->party) < 0) {
+        due = 0;
+        return;
+    }
+    const char *name = CHECKPOINT_NAME();
+    uint64_t sub = checkpoint_sub(g);
+    if (!sub || !name[0]) return;
+    int here = !strcmp(me->event, name);
+    for (int k = 0; k < v->peers_n && !here; k++) {
+        if (mp_party_find(&v->party, v->peers[k].name) < 0 || strcmp(v->peers[k].pose.event, name)) continue;
+        if (!due) {
+            due = 1;
+            snprintf(member, sizeof member, "%s", v->peers[k].name);
+        }
+        seen_ns = now_ns;
+    }
+    if (here || world_rd64(sub + 0x60)) {
+        due = 0;
+        return;
+    }
+    if (!due || (me->flags & MP_POSE_BATTLE) || world_event() || mp_elapsed_ns(now_ns, seen_ns) < CHECKPOINT_SETTLE_NS) return;
+    due = 0;
+    rt_call(c, MOD_MAIN_BASE + 0xd155c8, 1, sub);
+    rt_log("mp: %s's game played %s, which takes the story checkpoint, and this game did not: it takes the checkpoint "
+           "now (%s), so a game over before the final battles reloads it here too", member, name,
+           world_rd64(sub + 0x60) ? "held" : "not taken");
+}
+
+// When the defeat check last let a defeat through and when a game-over jump last started, 0 for never (mp_game.c, a
+// game that reads no map).
+void mp_combat_defeat_times(uint64_t *due_ns, uint64_t *jump_ns) {
+    *due_ns = combat.defeat_due_ns;
+    *jump_ns = combat.over_jump_ns;
 }
 
 void mp_support_read(MpPose *me) {

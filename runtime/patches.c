@@ -19,6 +19,8 @@
 //   0xf08  mp_game.c: model swap ends the motion states first
 //   0xf18  mp_combat.c: battle state change, refused for a palette entry outside the Arts table
 //   0xda0  mp_combat.c: a game over started outside the battle's defeat check (a field area, a battle's script), said
+//   0xd98, 0xd90  mp_combat.c: a game-over jump's request and the states it goes to, said
+//   0xd88, 0xd80  mp_combat.c: a game over's way (game-over handler or the story checkpoint's reload), said
 //   0xda8  mp_combat.c: an action event's palette entry, replaced when the Arts table does not hold it
 //   0xf28, 0xe28  mp_combat.c: the battle's defeat check and the story battle's retry point, in a party
 //   0xdc8, 0xdc0  mp_combat.c: a field's healing tick on a battle actor, decided on the caster's game, and the

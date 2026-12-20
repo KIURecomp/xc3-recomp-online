@@ -290,6 +290,23 @@ site tick main d28320 7940b008 7940b008 @call:e28
 # and what the party's fight was, then makes the call (mp_combat.c, mp_game_over_request).
 site tick main d4e2e8 94005e00 @call:da0
 site tick main 198ef0 942f32fe @call:da0
+# Every game over's message is handled by main+0xd5dba0, which builds the jump request and makes the jump object with
+# main+0xd2569c; the jump then stores its next state at object +0x58 in its first state (main+0xd28174: the Game Over
+# menu or the landmark-or-title choice) and in that choice (main+0xd287a4: the title, the landmark or mode 5's state).
+# The hooks only say the request, its retry point and landmark, and each state (mp_combat.c, mp_game_over_jump and
+# mp_game_over_next); in run cont371 three games of a wiped party went to the title and one back to its landmark.
+site tick main d5de74 97ff1e0a @call:d98
+site tick main d28174 a905fe68 a905fe68 @call:d90
+site tick main d287a4 a905fe68 a905fe68 @call:d90
+# The message dispatch sends a game over to the story checkpoint's reload (main+0xd668f8, through the title scene) in
+# place of the game-over handler when a checkpoint copy is held (main+0xd68b20 at main+0xd19d1c). Two more calls start
+# that reload: the step a quest's action makes to restore it (main+0xd1ddd8) and the end of a jump that asks for it
+# (main+0xd26574). The hooks say which way the game over goes and make the calls (mp_combat.c, mp_game_over_dispatch
+# and mp_checkpoint_reload); in run cont373 three games of a wiped party reloaded it and the fourth, which held none,
+# went back to its landmark.
+site tick main d19d1c 94013b81 @call:d88
+site tick main d1ddd8 940122c8 @call:d80
+site tick main d26574 940100e1 @call:d80
 # The field manager requests a hit on every actor standing in a field when the field ticks. The hook lets the game of
 # the member who plays the field's caster decide a healing tick on a party character (mp_combat.c, mp_game_field_hit).
 site tick main 227630 97ff87f2 @call:dc8

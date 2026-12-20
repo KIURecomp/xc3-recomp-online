@@ -174,6 +174,10 @@ void mp_game_init(void) {
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xf28, mp_game_defeat_check);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xe28, mp_game_retry_point);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xda0, mp_game_over_request);
+    rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xd98, mp_game_over_jump);
+    rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xd90, mp_game_over_next);
+    rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xd88, mp_game_over_dispatch);
+    rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xd80, mp_checkpoint_reload);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xdc8, mp_game_field_hit);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xdc0, mp_game_field_bit);
     rt_register_host((uint64_t)(uintptr_t)rt_patch_page() + 0xdb8, mp_lesson_equip_refused);
@@ -2495,6 +2499,7 @@ static void peers_update(Cpu *c, uint64_t self, MpPose *me) {
     }
     mp_foes_show(c, self, fights, ally, fights_n, me);
     battle_end_for_scene(self, v, me, tick_ns);
+    mp_checkpoint_follow(c, self, v, me, tick_ns);
     // A stand-in whose player is out of sight stands where it was and fades out, then goes.
     uint64_t now_ns = plat_now_ns();
     for (int i = 0; i < MP_SEEN; i++) {
@@ -2735,6 +2740,34 @@ void mp_game_tick(Cpu *c, uint64_t self) {
             me.yaw = sLastPose.yaw;
         }
         else {
+            // No pose goes out while the game names no map (or no leader): the members' games then drop this player as
+            // gone ("not on this map or offline"). In run cont371, after the party's wipe in the battle against Z∞
+            // (story 1554), Ann's, Bea's and Dee's games read map 0 at the arena for over a minute with no game-over
+            // jump, while Cal's went back to its landmark and fought the battle again alone. Said with the defeat's
+            // times so the next such stop shows what the game waits for; past 20 s the guest fibers are dumped once.
+            if (!paused && mp_on && sLastPose.map) {
+                static uint64_t said, dumped_for;
+                uint64_t now = plat_now_ns(), due = 0, jump = 0;
+                mp_combat_defeat_times(&due, &jump);
+                mp_game_over_follow();
+                if (mp_elapsed_ns(now, said) >= 10 * SEC_NS) {
+                    said = now;
+                    uint64_t map = world_rd64(world_rd64(self + 0x1a8) + 0x4c8);
+                    uint32_t id = 0;
+                    if (map) plat_mem_read(map + 0xb8, &id, 4);
+                    rt_log("mp: this game reads no place (map object %#llx, map %u; it was on map %u): no pose goes to the "
+                           "members; the defeat check last let a defeat through %.1f s ago, a game-over jump last started "
+                           "%.1f s ago", (unsigned long long)map, id, sLastPose.map, due ? mp_elapsed_ns(now, due) / 1e9 : -1.0,
+                           jump ? mp_elapsed_ns(now, jump) / 1e9 : -1.0);
+                }
+                if (due && due != dumped_for && (!jump || jump < due) && mp_elapsed_ns(now, due) >= 20 * SEC_NS) {
+                    dumped_for = due;
+                    rt_log("mp: no game-over jump 20 s after the defeat went through, and the game reads no place: the "
+                           "guest fibers and threads follow");
+                    kern_fiber_dump();
+                    kern_hang_dump();
+                }
+            }
             if (paused && sLastPose.map) {
                 sLastPose.flags |= MP_POSE_PAUSED;
                 sLastPose.sample_ms = 0;
