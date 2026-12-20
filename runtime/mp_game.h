@@ -357,6 +357,7 @@ void mp_game_attack_state(Cpu *c);
 void mp_game_action_entry(Cpu *c);
 void mp_game_defeat_check(Cpu *c);
 void mp_game_retry_point(Cpu *c);
+void mp_game_over_request(Cpu *c);
 void mp_game_field_hit(Cpu *c);
 void mp_game_field_bit(Cpu *c);
 void mp_combat_actions_open(int open);

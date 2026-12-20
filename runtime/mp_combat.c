@@ -2713,6 +2713,33 @@ void mp_game_retry_point(Cpu *c) {
     c->x[8] = 0;
 }
 
+// Replaces the two other calls that start a game over (main+0xd65ae8, which posts the request with its kind in w1):
+// kind 3 from main+0xd4e2e8, when the controlled character touches one of the areas the field tests every tick
+// (main+0xd4e040; another party character there is only put back, main+0xd22104), and kinds 5 and 6 from
+// main+0x198ef0, which a battle's script flags start (battle +0x544 and +0x546, set through main+0x1a0c18). The
+// battle's own defeat (kind 1, mp_game_defeat_check) is the third. The jump that follows reads the retry point only
+// for kinds 1 and 6 (main+0xd28110), so a kind 3 or 5 jump says nothing in mp_game_retry_point. In run cont366 Ann's
+// game went back to its landmark in the party's fight with Mio standing at 1 HP, and nothing in its log said why:
+// Bea's and Cal's games, whose characters were all down, then saw Ann out of range, not in their battle, and lost
+// it 8 s later (PARTY_DOWN_NS), while Ann's had no defeat. The request still goes through: a character in such an
+// area cannot be kept there. In a party it is said, with the fight it ends.
+void mp_game_over_request(Cpu *c) {
+    if (mp_on && combat.in_party_multi) {
+        static uint64_t said;
+        uint64_t now = plat_now_ns();
+        if (mp_elapsed_ns(now, said) >= 5 * SEC_NS) {
+            said = now;
+            rt_log("mp: a game over of kind %u starts here outside the battle's defeat check (main+%#llx): this "
+                   "player's characters standing %#x, last seen %.1f s ago; members' characters standing %#x, last "
+                   "seen %.1f s ago; the game-over jump goes back to the landmark", (unsigned)c->x[1],
+                   (unsigned long long)(c->x[30] - 4 - MOD_MAIN_BASE), combat.mine_up,
+                   combat.mine_up_ns ? mp_elapsed_ns(now, combat.mine_up_ns) / 1e9 : -1.0, combat.mates_up,
+                   combat.mates_up_ns ? mp_elapsed_ns(now, combat.mates_up_ns) / 1e9 : -1.0);
+        }
+    }
+    rt_call(c, MOD_MAIN_BASE + 0xd65ae8, 2, c->x[0], c->x[1]);
+}
+
 void mp_support_read(MpPose *me) {
     uint64_t now_ns = plat_now_ns();
     memcpy(me->healed, combat.healed, sizeof combat.healed);

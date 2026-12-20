@@ -285,6 +285,11 @@ site tick main 19d87c 94000053 @call:f28
 # is one. In a party the hook makes it none, so every member's game goes back to its landmark (mp_combat.c, mp_game_retry_point).
 site tick main d28138 7940b008 7940b008 @call:e28
 site tick main d28320 7940b008 7940b008 @call:e28
+# Two other calls start a game over: a field area the controlled character touches (kind 3) and a battle's script
+# flags (kinds 5 and 6). The jump reads the retry point only for kinds 1 and 6, so in a party the hook says the request
+# and what the party's fight was, then makes the call (mp_combat.c, mp_game_over_request).
+site tick main d4e2e8 94005e00 @call:da0
+site tick main 198ef0 942f32fe @call:da0
 # The field manager requests a hit on every actor standing in a field when the field ticks. The hook lets the game of
 # the member who plays the field's caster decide a healing tick on a party character (mp_combat.c, mp_game_field_hit).
 site tick main 227630 97ff87f2 @call:dc8
