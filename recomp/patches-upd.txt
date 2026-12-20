@@ -160,6 +160,9 @@ site tick main 1ae5a0 97ffed15 @call:e10
 site tick main 1ae800 97fffd43 @call:e48
 site tick main 1a4f10 bd403e60 bd403e60 @call:ea8
 site tick main 1a4f34 94001375 @call:eb0
+# The round start check (phases 50/150) too: a following game takes the starter's answer (mp_game_chain_check).
+site tick main 1a4dcc 940013cf @call:eb0
+site tick main 1a5f34 94000f75 @call:eb0
 site tick main 1a9ffc bd4086a0 bd4086a0 @call:eb8
 # Use the acting player's order cards before the native count check can end the attack.
 site tick main 1a650c 94000c19 @call:e90

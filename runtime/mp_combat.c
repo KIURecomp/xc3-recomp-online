@@ -954,9 +954,52 @@ static void publish_foe_hit(Cpu *c, uint64_t actor, uint32_t handle, const FoeHi
     mp_client_foe_hit(combat.map, index, &hit);
 }
 
+static uint8_t chain_fwd_mask;   // party slots whose holders' games do not play this Chain Attack's round
+
 // hit_hook post-callback: records exact post-mitigation HP/shield damage, heals, revives, cleanses, and reactions.
 static void capture_hit(Cpu *c, uint64_t target_actor, uint64_t hit, uint64_t result) {
-    if (!mp_on || !hit || !result || !combat.in_party_multi || in_chain_now()) return;
+    if (!mp_on || !hit || !result || !combat.in_party_multi) return;
+    if (in_chain_now()) {
+        // A Chain Attack's orders and Arts play on each game that plays the round, and each such game heals its own
+        // characters there: nothing is sent. A member's game that does not play it (it waits in an intro phase, or
+        // left the chain) heals nothing, and its HP, written onto every game's copy, takes back the heal the picker's
+        // game made. Run cont380: at phase 153 Ann's game healed all six fighters to full (source none), Bea's game
+        // stood in phase 150 for the whole Chain Attack, and Bea's Taion stayed at 2450/3322 on every game through three
+        // Chain Attacks. So the game of this round's picker sends its heals and revives of the characters whose
+        // holders do not play the round (chain_fwd_mask, set in mp_chain_share) as it does outside a chain.
+        uint64_t hf = 0;
+        memcpy(&hf, (const void *)(uintptr_t)(hit + 0x5a), 7);
+        uint32_t tgt = *(uint32_t *)(uintptr_t)(hit + 0x24), by = *(uint32_t *)(uintptr_t)(hit + 0x20);
+        if (!tgt && target_actor) tgt = *(uint32_t *)(uintptr_t)(target_actor + 0xd0);
+        int tgt_slot = tgt ? slot_of_handle(tgt) : -1;
+        if (tgt_slot < 0 || !(hf & (HF_HEAL | HF_REVIVE))) return;
+        uint32_t delta = *(uint32_t *)(uintptr_t)(result + 0x00);
+        int send = chain_result.controller > 0 && remote_fighter(tgt_slot) &&
+                   (__atomic_load_n(&chain_fwd_mask, __ATOMIC_RELAXED) & (1u << tgt_slot)) && ((hf & HF_REVIVE) || delta);
+        if (send) {
+            if (hf & HF_REVIVE) {
+                bump_seq(&combat.revive_seq[tgt_slot]);
+                combat.revive_hp[tgt_slot] = delta > 0 ? delta : 1;
+                combat.revive_buff[tgt_slot] = 0;
+            } else {
+                combat.healed[tgt_slot] += delta;
+            }
+            mp_client_support(combat.map, mp_support_read);
+        }
+        static uint64_t said_ns;
+        static int said_n;
+        uint64_t now = plat_now_ns();
+        if (mp_elapsed_ns(now, said_ns) > 20 * SEC_NS) said_n = 0;
+        if (said_n < 24) {
+            said_n++, said_ns = now;
+            uint8_t *state = (uint8_t *)(uintptr_t)world_rd64(world_rd64(MOD_MAIN_BASE + CHAIN));
+            rt_log("mp: chain: %s of %u on s%d (%s) by s%d, phase %u, HP before %u", (hf & HF_REVIVE) ? "revive" : "heal",
+                   delta, tgt_slot, !remote_fighter(tgt_slot) ? "held here" : send ? "sent to its holder, whose game does not play the round"
+                   : "another game holds it", by ? slot_of_handle(by) : -1, state ? state[CHAIN_PHASE] : 0,
+                   *(uint32_t *)(uintptr_t)(result + 0x10));
+        }
+        return;
+    }
     uint32_t by = *(uint32_t *)(uintptr_t)(hit + 0x20);
     uint32_t tgt = *(uint32_t *)(uintptr_t)(hit + 0x24);
     if (!tgt && target_actor) tgt = *(uint32_t *)(uintptr_t)(target_actor + 0xd0);
@@ -1751,12 +1794,18 @@ int mp_game_add_aggro_drop(uint64_t req_ptr) {
     return remote_fighter(s);
 }
 
+// An enemy's aggro entry for one actor holds four kinds at +0x04..+0x10 (main+0x205af0 adds to kind 0..3), and the
+// target choice compares their sum (main+0x206044). Kind 3 is the one main+0x205650 sets alone for the actors on a
+// battle-wide list, and main+0x205af0 adds it without testing bit 31 of the source actor's +0x120. Reading and
+// writing only kinds 0..2 left kind 3 out of every member's report and kept the runner's own kind 3 on another game's
+// characters: a likely part of run cont378, where the party's Z∞ targeted Taion in 44 % of the samples and Eve's solo
+// Z∞ the healers in about 1 %.
 static float aggro_read_slot(uint64_t st, int actor_idx) {
     if (!st || actor_idx < 0 || actor_idx >= 0xbe) return 0.0f;
     uint64_t ent = world_rd64(st + ST_AGGRO_TBL + (uint64_t)actor_idx * 8ull);
-    float b[3] = {0, 0, 0};
-    if (!ent || !plat_mem_read(ent + 0x04, b, 12)) return 0.0f;
-    float sum = b[0] + b[1] + b[2];
+    float b[4] = {0, 0, 0, 0};
+    if (!ent || !plat_mem_read(ent + 0x04, b, 16)) return 0.0f;
+    float sum = b[0] + b[1] + b[2] + b[3];
     return isfinite(sum) && sum > 0.0f ? sum : 0.0f;
 }
 
@@ -1764,8 +1813,8 @@ static void aggro_write_slot(Cpu *c, uint64_t st, int actor_idx, float want) {
     if (!st || actor_idx < 0 || actor_idx >= 0xbe || !isfinite(want) || want < 0.0f) return;
     uint64_t ent = world_rd64(st + ST_AGGRO_TBL + (uint64_t)actor_idx * 8ull);
     if (ent) {
-        float b[3] = {want, 0.0f, 0.0f};
-        memcpy((void *)(uintptr_t)(ent + 0x04), b, 12);
+        float b[4] = {want, 0.0f, 0.0f, 0.0f};
+        memcpy((void *)(uintptr_t)(ent + 0x04), b, 16);
     } else if (want > 1.0f) {
         uint64_t vt = world_rd64(st);
         uint64_t fn = vt ? world_rd64(vt + 0x398) : 0;
@@ -3576,6 +3625,98 @@ static const MpPick *chain_pick_for(const MpPose *chooser, int phase) {
     return chooser->chain_phase == phase && (pick->buttons == (1u << B_PLUS) || (order ? pick->buttons : pick->art)) ? pick : NULL;
 }
 
+// Every party character's HP over a Chain Attack on this game: all of it when the chain starts, when it reaches its end
+// phases (CHAIN_END..204) and CHAIN_END_AFTER_NS after it, and the characters whose HP changed at each phase change in
+// between. The HP is the battle actor's, the one the HP bar shows; a character with no battle actor reads its party
+// entity's.
+#define CHAIN_END_AFTER_NS (3 * SEC_NS)
+static struct {
+    uint32_t session;
+    uint32_t hp[MP_CHARS], max[MP_CHARS];   // as last logged
+    uint8_t phase, ended;
+    uint64_t left_ns;
+} chp;
+
+static int chain_hp_read(Cpu *c, uint64_t g, int s, uint32_t *hp, uint32_t *max) {
+    uint32_t h = mp_member_of(g, s);
+    if (!h) return 0;
+    uint64_t actor = mp_battle_actor(c, h);
+    uint64_t st = actor ? world_rd64(actor + 0x38) : 0;
+    uint64_t get_stats = st ? world_rd64(world_rd64(st) + 0x70) : 0;
+    uint64_t stats = get_stats ? rt_call(c, get_stats, 1, st) : 0;
+    if (!stats) stats = mp_stats(c, g, h);
+    return stats && plat_mem_read(stats + HP, hp, 4) && plat_mem_read(stats + HP_MAX, max, 4) && *max;
+}
+
+// all: every character, else only those whose HP changed since the last line.
+static void chain_hp_line(Cpu *c, uint64_t g, const MpView *v, const char *what, int all) {
+    char text[640];
+    size_t n = 0;
+    text[0] = 0;
+    for (int s = 0; s < MP_CHARS && n + 48 < sizeof text; s++) {
+        uint32_t hp = 0, max = 0;
+        if (!chain_hp_read(c, g, s, &hp, &max)) continue;
+        if (!all && hp == chp.hp[s] && max == chp.max[s]) continue;
+        chp.hp[s] = hp, chp.max[s] = max;
+        int o = v->party.owner[s];
+        n += (size_t)snprintf(text + n, sizeof text - n, "%ss%d %s %u/%u", n ? ", " : "", s,
+                              o >= 0 && o < v->party.n ? v->party.m[o].name : "-", hp, max);
+    }
+    if (all || n) rt_log("mp: chain HP: %s: %s", what, n ? text : "no party character");
+}
+
+// Once a frame from mp_chain_share. state is this game's chain state while it has one, else NULL.
+static void chain_hp_watch(Cpu *c, uint64_t g, const MpView *v, const uint8_t *state, uint64_t now) {
+    uint8_t phase = state ? state[CHAIN_PHASE] : 0;
+    char what[96];
+    if (state && ch.session && ch.session != chp.session && phase >= 1 && phase < CHAIN_END) {
+        memset(&chp, 0, sizeof chp);
+        chp.session = ch.session;
+        chp.phase = phase;
+        snprintf(what, sizeof what, "start (phase %u)", phase);
+        chain_hp_line(c, g, v, what, 1);
+        return;
+    }
+    if (!chp.session) return;
+    if (state && phase != chp.phase) {
+        int end = phase >= CHAIN_END && phase <= 204 && !chp.ended;
+        if (end) chp.ended = 1;
+        snprintf(what, sizeof what, "%s phase %u>%u", end ? "end," : "", chp.phase, phase);
+        chain_hp_line(c, g, v, what, end);
+        chp.phase = phase;
+    }
+    if (!state && !chp.left_ns) chp.left_ns = now;
+    if (chp.left_ns && mp_elapsed_ns(now, chp.left_ns) >= CHAIN_END_AFTER_NS) {
+        snprintf(what, sizeof what, "%us after the end", (unsigned)(CHAIN_END_AFTER_NS / SEC_NS));
+        chain_hp_line(c, g, v, what, 1);
+        chp.session = 0;
+    }
+}
+
+// chain_fwd_mask: the characters of members whose games are in this Chain Attack's session but do not play its rounds
+// (phases 0..52 and 150..152 are the intro and its waits, CHAIN_END and later its end), or are in no chain at all.
+static void chain_fwd_update(const MpView *v, const MpPose *me, int own) {
+    uint8_t mask = 0;
+    int idx = mp_me_in(&v->party);
+    for (int s = 0; own && idx >= 0 && s < MP_CHARS; s++) {
+        int o = v->party.owner[s];
+        if (o < 0 || o == idx || o >= v->party.n) continue;
+        const MpPose *p = NULL;
+        for (int k = 0; k < v->peers_n; k++)
+            if (mp_name_eq(v->peers[k].name, v->party.m[o].name)) p = &v->peers[k].pose;
+        if (!p || p->map != me->map) continue;
+        uint8_t ph = p->chain_session == me->chain_session ? p->chain_phase : 0;
+        int plays = (ph >= 53 && ph <= 55) || (ph >= 100 && ph < 150) || (ph >= 153 && ph < CHAIN_END);
+        if (!plays) mask |= (uint8_t)(1u << s);
+    }
+    static uint8_t said;
+    if (mask != said && own && chain_result.controller > 0)
+        rt_log("mp: chain: the games holding party slots %#x do not play this round: this game sends its heals and "
+               "revives of them", mask);
+    if (own && chain_result.controller > 0) said = mask;
+    __atomic_store_n(&chain_fwd_mask, mask, __ATOMIC_RELAXED);
+}
+
 // Phase 201 posts its damage total once. Wait for the last hit from the order's controller.
 void mp_game_chain_result(Cpu *c) {
     if (chain_result.controller < 0 && chain_result.wait_result && c->x[0] && *(uint8_t *)(uintptr_t)(c->x[0] + CHAIN_PHASE) == CHAIN_END) c->x[0] = 0;
@@ -3849,10 +3990,19 @@ void mp_game_chain_pair_close(Cpu *c) {
 }
 
 // XC3 closes the chooser HUD before this common exit, including a native early end at either picker.
+#define FN_ACTOR_DOWN 0x1b6a10ull   // (actor, 0): the actor is down or cannot act
+static void chain_check_line(Cpu *c, const uint8_t *state, char *out, size_t size);
+
 void mp_game_chain_pair_exit(Cpu *c) {
     uint8_t *state = (uint8_t *)(uintptr_t)c->x[19];
     uint32_t from = (uint32_t)c->x[23];
     c->x[23] = CHAIN_END;
+    if ((from == CHAIN_OFFER || from == CHAIN_OFFER_OURO) && ch.joined == CHAIN_ACTIVE && !ch.aborted) {
+        char line[320];
+        chain_check_line(c, state, line, sizeof line);
+        rt_log("mp: chain attack: the round start check (phase %u) ends the Chain Attack on this game while following %s's: %s",
+               from, ch.starter, line);
+    }
     if (ch.session && !ch.remote_flow && !ch.aborted && (from == CHAIN_WHO || from == CHAIN_ORDER || from == CHAIN_ORDER_OURO)) {
         MpPick *pick = &ch.made[ch.picks % MP_PICKS];
         *pick = (MpPick){.menu = (uint8_t)from, .cursor = {0xff, 0xff}, .buttons = 1u << B_PLUS};
@@ -3920,10 +4070,49 @@ void mp_game_chain_height(Cpu *c) {
     }
 }
 
+// The fighter (state row 0's actor) and the target a Chain Attack's start check (FN_CHAIN_DONE) reads, for the log:
+// flag bytes +0x185..+0x18a of each actor (the check needs the fighter's +0x187 bit 1 and the target's +0x18a bit 0,
+// main+0x1a9d08 and main+0x1a5f28) and whether main+0x1b6a10 calls each down, then each row's used bit (+0x172 bit 0;
+// the check ends the Chain Attack when every row has it).
+static void chain_check_line(Cpu *c, const uint8_t *state, char *out, size_t size) {
+    uint64_t actors = world_rd64(world_rd64(MOD_MAIN_BASE + ACTORS));
+    uint64_t fighter = actors ? rt_call(c, MOD_MAIN_BASE + FN_CHAIN_FIGHTER, 2, actors, (uint64_t)state[CHAIN_FIGHTER_ACTOR]) : 0;
+    uint32_t target_handle;
+    memcpy(&target_handle, state, sizeof target_handle);
+    uint64_t target = actors && target_handle ? rt_call(c, MOD_MAIN_BASE + 0x1f25ac, 2, actors, (uint64_t)target_handle) : 0;
+    uint8_t ff[6] = {0}, tf[6] = {0};
+    if (fighter) memcpy(ff, (const void *)(uintptr_t)(fighter + 0x185), 6);
+    if (target) memcpy(tf, (const void *)(uintptr_t)(target + 0x185), 6);
+    int fdown = fighter ? (int)(rt_call(c, MOD_MAIN_BASE + FN_ACTOR_DOWN, 2, fighter, (uint64_t)0) & 1) : -1;
+    int tdown = target ? (int)(rt_call(c, MOD_MAIN_BASE + FN_ACTOR_DOWN, 2, target, (uint64_t)0) & 1) : -1;
+    unsigned used = 0;
+    for (int i = 0; i < state[CHAIN_FIGHTER_N] && i < MP_CHARS; i++)
+        if (state[CHAIN_FLAGS + i * CHAIN_FIGHTER] & CHAIN_USED_BIT) used |= 1u << i;
+    snprintf(out, size, "fighter character %u actor %u (%s) flags %02x %02x %02x %02x %02x %02x down %d; target %#x (%s) flags "
+             "%02x %02x %02x %02x %02x %02x down %d; %u rows, used %#x", state[CHAIN_FIGHTER_CHR], state[CHAIN_FIGHTER_ACTOR],
+             fighter ? "found" : "none", ff[0], ff[1], ff[2], ff[3], ff[4], ff[5], fdown, target_handle, target ? "found" : "none",
+             tf[0], tf[1], tf[2], tf[3], tf[4], tf[5], tdown, state[CHAIN_FIGHTER_N], used);
+}
+
+// FN_CHAIN_DONE at a round's end (phases 111/112, main+0x1a4f34) and at a round's start (phases 50/150, main+0x1a4dcc
+// and main+0x1a5f34): a game that follows another's Chain Attack takes that game's answer. Its own copy of the target
+// and of the starter's fighters can fail the check while the starter's pass it: in run cont380 Bea's game went from
+// phase 150 straight to the end in all three one-round Chain Attacks Ann started on Z∞ (trace "150>201"), so it played
+// none of their Arts and orders and none of their heals reached Bea's characters, while Ann's game played the round.
 void mp_game_chain_check(Cpu *c) {
     int resolved = ch.remote_flow && !ch.aborted && ch.checked == ch.picks;
     uint64_t ended = rt_call(c, MOD_MAIN_BASE + FN_CHAIN_DONE, 3, c->x[0], c->x[1], c->x[2]);
     if (resolved) {
+        if ((ended & 1) && !ch.ended) {
+            static uint64_t said_ns;
+            if (mp_log_due(&said_ns, plat_now_ns(), 5000)) {
+                char line[320];
+                const uint8_t *state = (const uint8_t *)(uintptr_t)c->x[0];
+                chain_check_line(c, state, line, sizeof line);
+                rt_log("mp: chain attack: phase %u: this game's own check would end the Chain Attack, %s's goes on, so it "
+                       "goes on here: %s", state[CHAIN_PHASE], ch.picker[0] ? ch.picker : ch.starter, line);
+            }
+        }
         ended = ch.ended;
     } else {
         ch.checked = ch.picks;
@@ -3990,6 +4179,8 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
     if (starter) ch.session = starter->chain_session;
     else if (own && !ch.session) ch.session = (uint32_t)now | 1;
     if (starter && !mp_name_eq(ch.starter, best_starter_name)) snprintf(ch.starter, sizeof ch.starter, "%s", best_starter_name);
+    chain_hp_watch(c, g, v, own ? (const uint8_t *)(uintptr_t)chain : NULL, now);
+    if (!own) __atomic_store_n(&chain_fwd_mask, 0, __ATOMIC_RELAXED);
 
     int active = own || theirs;
     int fights = battle && (me->flags & MP_POSE_BATTLE);
@@ -4174,6 +4365,7 @@ void mp_chain_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         int shared = me->chain_session && ch.round && idx >= 0 && v->party.n > 1 && !ch.aborted;
         chain_result.controller = shared && who >= 0 ? (who == idx ? 1 : -1) : 0;
         chain_trace_step(*phase);
+        chain_fwd_update(v, me, own);
         if (chain_result.pair_waiting && (*phase == CHAIN_PAIR_END || *phase == CHAIN_PAIR_END - 1)) {
             chain_close_pair(c, state);
             me->chain_phase = *phase;
@@ -5864,6 +6056,46 @@ void mp_fight_together(Cpu *c, uint64_t g, const MpView *v, MpPose *me) {
             // The owner combines each party member's aggro and chooses the target.
             if (is_enemy_holder(st)) {
                 if (f->runs) {
+                    // Every 10 s per enemy, before the members' totals are written: this game's own characters' four
+                    // raw kinds (the runner's game adds them itself and never writes them), and for another member's
+                    // character the total here and the total its holder reports (want). A character that is down has
+                    // no entry, so it reads 0.
+                    static struct { uint32_t handle; uint64_t ns; } aggro_said[8];
+                    int said_at = -1;
+                    for (int k = 0; k < 8 && said_at < 0; k++)
+                        if (aggro_said[k].handle == x.handle) said_at = k;
+                    for (int k = 0; k < 8 && said_at < 0; k++)
+                        if (!aggro_said[k].handle || mp_elapsed_ns(now_ns, aggro_said[k].ns) > 60 * SEC_NS) said_at = k;
+                    if (combat.in_party_multi && said_at >= 0 && (aggro_said[said_at].handle != x.handle ||
+                        mp_elapsed_ns(now_ns, aggro_said[said_at].ns) >= 10 * SEC_NS)) {
+                        aggro_said[said_at].handle = x.handle;
+                        aggro_said[said_at].ns = now_ns;
+                        char text[600];
+                        size_t n = 0;
+                        text[0] = 0;
+                        for (int s = 0; s < MP_CHARS && n + 64 < sizeof text; s++) {
+                            int idx = combat.slot_actor_idx[s];
+                            if (idx < 0) continue;
+                            if (!remote_fighter(s)) {
+                                float kind[4] = {0, 0, 0, 0};
+                                uint64_t ent = world_rd64(st + ST_AGGRO_TBL + (uint64_t)idx * 8ull);
+                                if (ent) plat_mem_read(ent + 0x04, kind, 16);
+                                n += (size_t)snprintf(text + n, sizeof text - n, "%ss%d %.0f/%.0f/%.0f/%.0f%s", n ? ", " : "", s,
+                                                      kind[0], kind[1], kind[2], kind[3], ent ? "" : " (no entry)");
+                                continue;
+                            }
+                            uint32_t want = 0;
+                            int reported = 0;
+                            for (int p = 0; p < peer_n; p++)
+                                if (v->party.owner[s] == peer_member[p]) want = peer_foes[p]->aggro[s], reported = 1;
+                            n += (size_t)snprintf(text + n, sizeof text - n, "%ss%d* %.0f want %s%u", n ? ", " : "", s,
+                                                  aggro_read_slot(st, idx), reported ? "" : "none ", want);
+                        }
+                        uint32_t th = 0;
+                        plat_mem_read(actor + TARGET, &th, 4);
+                        rt_log("mp: enemy %u/%u: aggro before this frame's write (own: kinds 0/1/2/3; *: another game's "
+                               "character) %s; targets s%d", x.type, x.nth, n ? text : "none", th ? slot_of_handle(th) : -1);
+                    }
                     for (int p = 0; p < peer_n; p++) {
                         const MpFoe *t = peer_foes[p];
                         for (int s = 0; s < MP_CHARS; s++) {
