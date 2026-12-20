@@ -1231,6 +1231,214 @@ static int quests_progress(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *l
     return 0;
 }
 
+// A side quest a member's game began while in the party, which the leader's game never began, is begun on the leader's
+// game (the game's own start, as quests_start), and the members' games then take it from there (quests_start). The
+// party has one quest log in the single-player game; here the leader's game is that log, and a start on a member's
+// game reached nobody: a discussion at a rest spot (info_share) or a talk on Bea's game began its quest on Bea's game
+// alone. Only starts seen after the member's first report in the party count: the quests a game brought into the
+// party are its own and stay off the leader's game. The story's own quests (category 0) are the catch-up's. One quest
+// per call; returns 1 when one was begun.
+static int quests_adopt(Cpu *c, uint64_t qm, uint64_t data, const MpView *v) {
+    static struct { char name[MP_NAME]; uint8_t known[MP_QUESTS_MAX / 8 + 1], fresh[MP_QUESTS_MAX / 8 + 1]; } members[MP_PLAYERS];
+    static uint8_t refused[MP_QUESTS_MAX / 8 + 1];
+    static MpQuests them;
+    // A member who left the party starts over when they join again.
+    for (int k = 0; k < MP_PLAYERS; k++)
+        if (members[k].name[0] && mp_party_find(&v->party, members[k].name) < 0) memset(&members[k], 0, sizeof members[k]);
+    int busy = world_rd64(qm + 0x2d0) || world_rd64(qm + 0x1f8) || quest_u(qm + 0x374, 1) || (quest_u(qm + 0x488, 4) & 2);
+    for (int i = 1; i < v->party.n; i++) {
+        const char *name = v->party.m[i].name;
+        if (!mp_client_quests_of(name, &them)) continue;
+        int k = 0;
+        while (k < MP_PLAYERS && !mp_name_eq(members[k].name, name)) k++;
+        int first = k == MP_PLAYERS;
+        if (first) {
+            for (k = 0; k < MP_PLAYERS && members[k].name[0]; k++) {}
+            if (k == MP_PLAYERS) continue;
+            mp_copy_str(members[k].name, MP_NAME, name);
+        }
+        for (int a = 0; a < them.active_n; a++) {
+            uint32_t q = them.active[a].quest;
+            if (!q || q > MP_QUESTS_MAX) continue;
+            if (!(members[k].known[q / 8] >> (q % 8) & 1) && !first) members[k].fresh[q / 8] |= (uint8_t)(1u << (q % 8));
+            members[k].known[q / 8] |= (uint8_t)(1u << (q % 8));
+        }
+        for (uint32_t q = 1; q <= them.n && q <= MP_QUESTS_MAX; q++)
+            if (mp_quest_done(&them, q)) members[k].known[q / 8] |= (uint8_t)(1u << (q % 8));
+        if (busy) continue;
+        for (int a = 0; a < them.active_n; a++) {
+            uint32_t q = them.active[a].quest;
+            if (!q || q > MP_QUESTS_MAX || !(members[k].fresh[q / 8] >> (q % 8) & 1) || (refused[q / 8] >> (q % 8) & 1)) continue;
+            uint64_t row = quest_row(data, TAB_QST_LIST, q, NULL);
+            if (!row || quest_u(row + 6, 1) == 0 || quest_state(data, q) != 0) continue;
+            rt_call(c, MOD_MAIN_BASE + FN_QUEST_START, 2, qm, (uint64_t)q);
+            int now = quest_state(data, q);
+            if (now != 1) refused[q / 8] |= (uint8_t)(1u << (q % 8));
+            rt_log("mp: %s's game began quest %u (at purpose %u there) in the party and the leader's game had never begun it: %s",
+                   name, q, them.active[a].purpose, now == 1 ? "begun here, for the party" : "the game's start did not begin it");
+            return now == 1;
+        }
+    }
+    return 0;
+}
+
+// ---- the party's Info
+// Info items (ITM_Info, ids 14001..14539, item type 4) come to a game three ways, all through the item box's add
+// (main+0x2ec1b8; its type 4 branch at main+0x2ec390 refuses an Info that is owned, or whose discussion is already
+// complete, main+0x30c170 and info_topic; "owned" is the item's count at box +0x11f74 above 0, main+0x2ecac4, which the
+// add and the take keep with the entries), then sets the entry, bumps that count and, when the Info
+// completes a discussion, posts that, main+0x2eab2c): a conversation heard at an info spot (main+0x18f4d0, which gives
+// it only when it is new and grants it through main+0xbd8118 and the orb code's Info branch, main+0xbd7f7c, the call
+// at main+0xbd7f94 being world.c drop_info_hook), a person who tells it (sys.bdat 4da4962c, main+0x442e84, the same
+// way), and a script action that adds items without a pop-up (sys.bdat d880c44d, main+0x441d20: 14003 and 14011).
+// A discussion uses Info and keeps it: picking one at a rest spot (main+0x722ea8) sets the discussion's 2-bit state
+// (FLD_InfoList +0x32, main+0x30834c) to 2, the lists of discussions to offer (main+0x59d444, main+0x8f5a..) skip a
+// state 2 one, and neither the camp menu nor the action table takes an Info away (no call of the item box's take,
+// main+0x2ec968, is in that code, and d880c44d only adds Info). So the party owns the union of its games' Info: each
+// game tells the others what it owns and adds what another member's game owns and it lacks, through the same add
+// with the script action's notify mode 0 (no pop-up), and a discussion held on any party game counts as held on all
+// (its state 2 is set here too), so the party holds each one once, as the single-player game's one box and one state.
+// The conversation code also counts four Info in the 4-bit game flag 32 as it gives them new (main+0x18f4f0: 14016,
+// 14167, 14185, 14186, the count Chapter 3's "Gather up info in Colony 30." waits for at 4); an Info added here is new
+// to this game, so it counts here as the conversation would have: in run cont94, when every game got every Info by
+// another way, the leader's count stood at 1 after seven conversations.
+#define TAB_FLD_INFO_LIST 0x108     // FLD_InfoList: +0x32 the 2-bit flag of the discussion's state (main+0x308404)
+#define INFO_BOX          0x7188    // the item box's Info entries (main+0x2ead04): 16 bytes each, +0 id, +0xe bit 0 used
+#define FN_TOPIC_SET      0x30834cull   // set a discussion's state (world, FLD_InfoList row, &state)
+#define FN_FLAG_GET       0x3018b0ull   // a game flag (world, bits, index)
+#define FN_FLAG_SET       0x3019c0ull   // set a game flag (world, bits, index, value)
+#define INFO_COUNT_FLAG   32        // the 4-bit flag the conversations count Colony 30's Info in
+
+static int info_counted(uint32_t item) { return item == 14016 || item == 14167 || item == 14185 || item == 14186; }
+
+// The discussion (FLD_InfoList row) whose Info lists hold `item`, 0 for none. *need: how many of its Info it needs
+// (+0x17, main+0x30bde4), *of: how many it lists (+0x18, ten u16, main+0x2be9f8 and main+0x2bea38). A discussion is
+// complete, and the box takes no more of its Info (main+0x30c170), once the game owns `need` of them; every
+// discussion needs all it lists but tq001700s (row 9, quest 91), which needs any one of 14015, 14016 and 14017.
+static uint32_t info_topic(uint64_t data, uint32_t item, uint32_t *need, uint32_t *of) {
+    for (uint32_t row = 1; row < MP_INFO_TOPICS; row++) {
+        uint64_t r = quest_row(data, TAB_FLD_INFO_LIST, row, NULL);
+        if (!r) continue;
+        int hit = 0, n = 0;
+        for (int k = 0; k < 10; k++) {
+            uint32_t id = quest_u(r + 0x18 + 2u * (uint32_t)k, 2);
+            n += id != 0, hit |= id == item;
+        }
+        if (hit) {
+            *need = quest_u(r + 0x17, 1), *of = (uint32_t)n;
+            return row;
+        }
+    }
+    return 0;
+}
+
+// This game's Info and held discussions; 0 when the item box cannot be read.
+static int info_read(Cpu *c, uint64_t world, uint64_t data, MpInfo *out) {
+    static uint8_t raw[MP_INFO_ITEMS * 16];
+    memset(out->owned, 0, sizeof out->owned);
+    memset(out->held, 0, sizeof out->held);
+    out->n = out->m = 0;
+    uint64_t box = rt_call(c, MOD_MAIN_BASE + FN_ITEM_BOX, 1, world);
+    if (!box || !plat_mem_read(box + INFO_BOX, raw, sizeof raw)) return 0;
+    for (int i = 0; i < MP_INFO_ITEMS; i++) {
+        uint16_t id;
+        memcpy(&id, raw + 16 * i, 2);
+        uint32_t k = (uint32_t)id - MP_INFO_FIRST;
+        if ((raw[16 * i + 0xe] & 1) && id >= MP_INFO_FIRST && k < MP_INFO_ITEMS) out->owned[k / 8] |= (uint8_t)(1u << (k % 8));
+    }
+    out->n = MP_INFO_ITEMS;
+    for (uint32_t row = 1; row < MP_INFO_TOPICS; row++) {
+        uint64_t r = quest_row(data, TAB_FLD_INFO_LIST, row, NULL);
+        if (!r) continue;
+        uint32_t flag = quest_u(r + 0x32, 2);
+        if (flag && (quest_u(data + FLAGS_2BIT + (flag >> 4) * 4ull, 4) >> ((flag & 15) * 2) & 3) == 2)
+            out->held[row / 8] |= (uint8_t)(1u << (row % 8));
+        out->m = (uint16_t)(row + 1);
+    }
+    return 1;
+}
+
+// Tells the party this game's Info and takes the other members' (see above). `take`: this game may add now (no lesson
+// on screen). Eve's game, outside the party, hears none of it: only party members' reports are kept (mp_client.c).
+static void info_share(Cpu *c, uint64_t g, const MpView *v, uint64_t data, int take) {
+    static MpInfo own, them;
+    static uint8_t refused[MP_INFO_ITEMS / 8];   // Info this game's box would not take: said once
+    static uint8_t had[MP_INFO_ITEMS / 8];
+    static int had_read;
+    uint64_t world = g + 0x208;
+    if (!info_read(c, world, data, &own)) return;
+    // No discussion takes Info away (above); one that leaves the box all the same, outside a load, says the rule is wrong.
+    char gone[160];
+    int gone_n = 0, at = 0;
+    for (uint32_t k = 0; had_read && k < MP_INFO_ITEMS; k++)
+        if ((had[k / 8] >> (k % 8) & 1) && !mp_info_owns(&own, MP_INFO_FIRST + k)) {
+            gone_n++;
+            if (at < (int)sizeof gone - 8) at += snprintf(gone + at, sizeof gone - (size_t)at, " %u", MP_INFO_FIRST + k);
+        }
+    if (gone_n) rt_log("mp: %d Info left this game's box (a save loaded, or the game took them):%s", gone_n, gone);
+    memcpy(had, own.owned, sizeof had);
+    had_read = 1;
+    mp_client_info(&own);
+    if (!take) return;
+    uint64_t box = 0;
+    // How many of the four counted Info any party game owns: the most a refused one may raise the count to.
+    static const uint16_t counted[] = {14016, 14167, 14185, 14186};
+    uint32_t party_counted = 0;
+    for (int j = 0; j < 4; j++) {
+        int has = mp_info_owns(&own, counted[j]);
+        for (int i = 0; i < v->party.n && !has; i++)
+            if (!mp_name_eq(v->party.m[i].name, mp_client_name()) && mp_client_info_of(v->party.m[i].name, &them))
+                has = mp_info_owns(&them, counted[j]);
+        party_counted += (uint32_t)has;
+    }
+    for (int i = 0; i < v->party.n; i++) {
+        const char *name = v->party.m[i].name;
+        if (mp_name_eq(name, mp_client_name()) || !mp_client_info_of(name, &them)) continue;
+        for (uint32_t k = 0; k < them.n && k < MP_INFO_ITEMS; k++) {
+            uint32_t item = MP_INFO_FIRST + k;
+            if (!mp_info_owns(&them, item) || mp_info_owns(&own, item) || (refused[k / 8] >> (k % 8) & 1)) continue;
+            if (!box) box = rt_call(c, MOD_MAIN_BASE + FN_ITEM_BOX, 1, world);
+            if (!box) return;
+            uint64_t entry = rt_call(c, MOD_MAIN_BASE + FN_ADD_ITEM, 5, box, (uint64_t)item, (uint64_t)1, (uint64_t)0, (uint64_t)0);
+            if (!entry) {
+                refused[k / 8] |= (uint8_t)(1u << (k % 8));
+                uint32_t need = 0, of = 0, row = info_topic(data, item, &need, &of);
+                rt_log("mp: Info %u heard on %s's game: this game's box does not take it: its discussion %u needs %u of its "
+                       "%u Info, and this game has them", item, name, row, need, of);
+                // The conversation counts its Info before the box refuses it (main+0x18f4f0 tests only that Info), so a
+                // party game that heard it counts it here too, never past the counted Info the party has.
+                if (info_counted(item)) {
+                    uint32_t was = (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_FLAG_GET, 3, world, (uint64_t)4, (uint64_t)INFO_COUNT_FLAG) & 15;
+                    if (was < party_counted) {
+                        rt_call(c, MOD_MAIN_BASE + FN_FLAG_SET, 4, world, (uint64_t)4, (uint64_t)INFO_COUNT_FLAG, (uint64_t)(was + 1));
+                        rt_log("mp: Info %u is counted all the same, as its conversation counts it: Colony 30's Info count "
+                               "(4-bit flag %d) %u -> %u", item, INFO_COUNT_FLAG, was, was + 1);
+                    }
+                }
+                continue;
+            }
+            own.owned[k / 8] |= (uint8_t)(1u << (k % 8));
+            if (info_counted(item)) {
+                uint32_t was = (uint32_t)rt_call(c, MOD_MAIN_BASE + FN_FLAG_GET, 3, world, (uint64_t)4, (uint64_t)INFO_COUNT_FLAG);
+                uint32_t now = was < 15 ? was + 1 : 15;
+                rt_call(c, MOD_MAIN_BASE + FN_FLAG_SET, 4, world, (uint64_t)4, (uint64_t)INFO_COUNT_FLAG, (uint64_t)now);
+                rt_log("mp: Info %u heard on %s's game: added here; Colony 30's Info count (4-bit flag %d) %u -> %u", item,
+                       name, INFO_COUNT_FLAG, was & 15, now);
+            }
+            else rt_log("mp: Info %u heard on %s's game: added here", item, name);
+        }
+        for (uint32_t row = 1; row < them.m && row < MP_INFO_TOPICS; row++) {
+            if (!mp_info_held(&them, row) || mp_info_held(&own, row)) continue;
+            static uint32_t held_state = 2;
+            held_state = 2;
+            rt_call(c, MOD_MAIN_BASE + FN_TOPIC_SET, 3, world, (uint64_t)row, (uint64_t)(uintptr_t)&held_state);
+            own.held[row / 8] |= (uint8_t)(1u << (row % 8));
+            if (own.m <= row) own.m = (uint16_t)(row + 1);
+            rt_log("mp: discussion %u (FLD_InfoList) was held on %s's game: held here too, and not offered again", row, name);
+        }
+    }
+}
+
 static int quest_stop(const char *why, const char *event, int done) {
     if (why != quest_why) rt_log("mp: quest step for %s: %s (%d purposes completed)", event, why, done);
     quest_why = why;
@@ -2002,6 +2210,10 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         uint16_t lesson_id = 0, lesson_step = 0;
         int in_lesson = active_lesson(g, &lesson_id, &lesson_step) != 0;
         int left = 0;
+        // The party's Info is every game's (info_share); a lesson on screen goes first here too.
+        info_share(c, g, v, data, !in_lesson);
+        // A quest a member's game began goes to the leader's game, and from there to the other members' (quests_start).
+        if (!in_lesson && mine == 0 && quests_adopt(c, qm, data, v)) quests_read(qm, data, &own);
         if (!in_lesson && mine > 0 && mp_client_quests_of(v->party.m[0].name, &lead)) {
             lessons_follow(data, &own, &lead, v->party.m[0].name);
             if (quests_start(c, qm, data, &lead, v->party.m[0].name)) quests_read(qm, data, &own);

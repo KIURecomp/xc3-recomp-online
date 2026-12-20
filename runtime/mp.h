@@ -135,6 +135,8 @@ enum {
                         // relay: the sender's name and the same, for the other party members on any map
     MP_QUESTS,          // client: the quests its game has finished (mp_quests_put); relay: the sender's name and the
                         // same, for the other party members on any map
+    MP_INFO,            // client: the Info items its game owns and the discussions it held (mp_info_put); relay: the
+                        // sender's name and the same, for the other party members on any map
 };
 enum {
     MP_BUILDS = MP_CHARS, MP_BUILD_BYTES = 0x3100,
@@ -244,6 +246,30 @@ static inline int mp_quest_done(const MpQuests *quests, uint32_t quest) {
 // who joins later hears them then).
 void mp_client_quests(const MpQuests *mine);
 int mp_client_quests_of(const char *name, MpQuests *out);   // 1 with the last finished quests member `name` sent
+// The party's Info (mp_sync.c, info_share): the Info items a game owns, one bit per item from MP_INFO_FIRST (bit 0 of
+// owned[0] is Info 14001; the item box keeps MP_INFO_ITEMS of them), and the discussions at rest spots it has held,
+// one bit per FLD_InfoList row from row 0 (a held discussion's 2-bit state is 2). On the wire: u16 n, the bytes of the
+// first n bits of owned, u16 m, the bytes of the first m bits of held.
+enum { MP_INFO_FIRST = 14001, MP_INFO_ITEMS = 800, MP_INFO_TOPICS = 256 };
+typedef struct {
+    char from[MP_NAME];
+    uint16_t n, m;
+    uint8_t owned[MP_INFO_ITEMS / 8];
+    uint8_t held[MP_INFO_TOPICS / 8];
+} MpInfo;
+void mp_info_put(MpOut *out, const MpInfo *info);
+int mp_info_get(MpInfo *info, MpIn *in);
+static inline int mp_info_owns(const MpInfo *info, uint32_t item) {
+    uint32_t i = item - MP_INFO_FIRST;
+    return item >= MP_INFO_FIRST && i < info->n && (info->owned[i / 8] >> (i % 8) & 1);
+}
+static inline int mp_info_held(const MpInfo *info, uint32_t row) {
+    return row < info->m && (info->held[row / 8] >> (row % 8) & 1);
+}
+// Tells the party this game's Info: at once when it changed or the party's members changed (a member who joins hears
+// it then), else every 30 s while in a party.
+void mp_client_info(const MpInfo *mine);
+int mp_client_info_of(const char *name, MpInfo *out);   // 1 with the last Info member `name` sent
 void mp_party_put(MpOut *o, const MpParty *p);
 int mp_party_get(MpParty *p, MpIn *in);   // 1 when well formed (n = 0: not in a party)
 

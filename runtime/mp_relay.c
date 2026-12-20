@@ -718,17 +718,22 @@ static void handle(Client *c, int type, MpIn *in) {
             if (to && to != c) enqueue(to, MP_BUILD, in->p - MP_BUILD_HDR, MP_BUILD_HDR + MP_BUILD_DATA, 0, NULL);
         }
     } else if (type == MP_REMATCH || type == MP_DEFEAT || type == MP_TUTORIAL_ACTION || type == MP_TUTORIAL_STEP ||
-               type == MP_QUESTS) {
+               type == MP_QUESTS || type == MP_INFO) {
         if (c->party < 0) return;
         const MpParty *party = &parties[c->party];
         MpOut body = {0};
         mp_put_str(&body, c->me.name);
-        // Lesson reports and finished quests also go to members on other maps: they keep them for later.
-        int lesson = type == MP_TUTORIAL_ACTION || type == MP_TUTORIAL_STEP || type == MP_QUESTS;
+        // Lesson reports, finished quests and the party's Info also go to members on other maps: they keep them for later.
+        int lesson = type == MP_TUTORIAL_ACTION || type == MP_TUTORIAL_STEP || type == MP_QUESTS || type == MP_INFO;
         if (type == MP_QUESTS) {
             static MpQuests quests;
             if (!mp_quests_get(&quests, in)) return;
             mp_quests_put(&body, &quests);
+        }
+        else if (type == MP_INFO) {
+            static MpInfo info;
+            if (!mp_info_get(&info, in)) return;
+            mp_info_put(&body, &info);
         }
         else if (type == MP_TUTORIAL_STEP) {
             MpTutorialStep passed;

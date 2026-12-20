@@ -1454,6 +1454,46 @@ static void tutorial_actions(PlatSock peer, const MpParty *party) {
     mp_put_u8(&out, 0), mp_put_u8(&out, 0), mp_put_u8(&out, 0), mp_put_u8(&out, MP_LESSON_FLAG_BYTES + 1);   // more lesson bytes than kept
     in = (MpIn){out.b, out.b + out.n, 0};
     CHECK(!mp_quests_get(&got, &in));
+
+    // The party's Info: Dana's goes to the party with her name, at once and not again while nothing changed; Alice's
+    // is kept by name.
+    MpInfo info = {.n = MP_INFO_ITEMS, .m = 197};
+    info.owned[0] = 0x60, info.owned[1] = 0x80;   // Info 14006, 14007 and 14016
+    info.owned[99] = 0x80;                        // Info 14800, the box's last
+    info.held[3] = 0x02;                          // discussion 25
+    mp_client_info(&info);
+    CHECK(expect(peer, MP_INFO));
+    in = (MpIn){rbuf, rbuf + rn, 0};
+    MpInfo heard_info = {0};
+    mp_get_str(&in, heard_info.from);
+    CHECK(mp_info_get(&heard_info, &in) && !strcmp(heard_info.from, "Dana") && heard_info.n == MP_INFO_ITEMS && heard_info.m == 197);
+    CHECK(mp_info_owns(&heard_info, 14006) && mp_info_owns(&heard_info, 14007) && mp_info_owns(&heard_info, 14016) &&
+          mp_info_owns(&heard_info, 14800) && !mp_info_owns(&heard_info, 14008) && !mp_info_owns(&heard_info, 14000) &&
+          !mp_info_owns(&heard_info, 14801));
+    CHECK(mp_info_held(&heard_info, 25) && !mp_info_held(&heard_info, 24) && !mp_info_held(&heard_info, 197));
+    mp_client_info(&info);   // unchanged: nothing goes out
+    info.owned[2] = 0x01;    // Info 14017 heard
+    mp_client_info(&info);
+    CHECK(expect(peer, MP_INFO));
+    in = (MpIn){rbuf, rbuf + rn, 0};
+    mp_get_str(&in, heard_info.from);
+    CHECK(mp_info_get(&heard_info, &in) && mp_info_owns(&heard_info, 14017) && mp_info_owns(&heard_info, 14016));
+    MpInfo alices_info = {.n = 20, .m = 9};
+    alices_info.owned[1] = 0x41, alices_info.owned[2] = 0xff;   // 14009, 14015 and 14017..14020; the bits past n are not hers
+    alices_info.held[1] = 0x03;                                 // discussion 8; 9 is past m
+    out.n = 0;
+    mp_info_put(&out, &alices_info);
+    CHECK(send_out(peer, MP_INFO, &out));
+    MpInfo got_info = {0};
+    have = 0;
+    for (int wait = 0; !have && wait < 500; wait++, plat_sleep_ms(2)) have = mp_client_info_of("Alice", &got_info);
+    CHECK(have && mp_info_owns(&got_info, 14009) && mp_info_owns(&got_info, 14015) && mp_info_owns(&got_info, 14020) &&
+          !mp_info_owns(&got_info, 14021) && !mp_info_owns(&got_info, 14016) && mp_info_held(&got_info, 8) &&
+          !mp_info_held(&got_info, 9) && !mp_client_info_of("Dana", &got_info));
+    out.n = 0;
+    mp_put_u8(&out, (MP_INFO_ITEMS + 1) & 0xff), mp_put_u8(&out, (MP_INFO_ITEMS + 1) >> 8);   // more Info than a box holds
+    in = (MpIn){out.b, out.b + out.n, 0};
+    CHECK(!mp_info_get(&got_info, &in));
 }
 
 static void client(uint16_t port, PlatSock a) {

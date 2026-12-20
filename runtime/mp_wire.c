@@ -269,6 +269,29 @@ int mp_quests_get(MpQuests *quests, MpIn *in) {
     return mp_get_done(in);
 }
 
+void mp_info_put(MpOut *out, const MpInfo *info) {
+    uint16_t n = info->n > MP_INFO_ITEMS ? MP_INFO_ITEMS : info->n, m = info->m > MP_INFO_TOPICS ? MP_INFO_TOPICS : info->m;
+    put_u16(out, n);
+    for (int i = 0; i < (n + 7) / 8; i++) mp_put_u8(out, info->owned[i]);
+    put_u16(out, m);
+    for (int i = 0; i < (m + 7) / 8; i++) mp_put_u8(out, info->held[i]);
+}
+
+int mp_info_get(MpInfo *info, MpIn *in) {
+    memset(info->owned, 0, sizeof info->owned);
+    memset(info->held, 0, sizeof info->held);
+    info->n = get_u16(in);
+    if (info->n > MP_INFO_ITEMS) return 0;
+    for (int i = 0; i < (info->n + 7) / 8; i++) info->owned[i] = (uint8_t)mp_get_u8(in);
+    info->m = get_u16(in);
+    if (info->m > MP_INFO_TOPICS) return 0;
+    for (int i = 0; i < (info->m + 7) / 8; i++) info->held[i] = (uint8_t)mp_get_u8(in);
+    // Bits past n and m in the last byte are not the sender's: they stay clear.
+    if (info->n % 8) info->owned[info->n / 8] &= (uint8_t)((1u << (info->n % 8)) - 1);
+    if (info->m % 8) info->held[info->m / 8] &= (uint8_t)((1u << (info->m % 8)) - 1);
+    return mp_get_done(in);
+}
+
 static void status_put(MpOut *o, const MpEffect *s) {
     uint8_t app = s->applier < MP_CHARS ? s->applier : 0x0fu;
     uint8_t meta = app | (s->param1 ? 0x10u : 0u) | (s->param2 ? 0x20u : 0u);

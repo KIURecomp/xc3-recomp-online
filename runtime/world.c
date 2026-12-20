@@ -376,11 +376,12 @@ static void item_hook(Cpu *c, int shared, uint64_t object, int tell) {
 
 static void drop_item_hook(Cpu *c) { item_hook(c, 1, c->x[19], 1); }
 // An Info item the game grants directly (the item grant at main+0xbd7e5c, its Info branch: a conversation heard, a
-// person who tells it) stays this game's own. The game counts some of them in a game flag as it grants them (the 4-bit
-// flag 32 that Chapter 3's "Gather up info in Colony 30." waits for at 4), and only when the Info is new to it: in
-// run cont94 each of the party's four games owned every Info any of them had heard, and the leader's count stood at 1
-// after seven conversations, while the solo player's game, hearing the same ones alone, reached 4. An Info orb of the
-// party's loot still goes through the relay.
+// person who tells it) is not sent as a pickup. The game counts some of them in a game flag as it grants them (the
+// 4-bit flag 32 that Chapter 3's "Gather up info in Colony 30." waits for at 4), and only when the Info is new to it:
+// in run cont94 each of the party's four games got every Info any of them had heard as a pickup, and the leader's
+// count stood at 1 after seven conversations, while the solo player's game, hearing the same ones alone, reached 4.
+// The party's Info goes from item box to item box instead, with that count (mp_sync.c, info_share). An Info orb of
+// the party's loot still goes through the relay.
 static void drop_info_hook(Cpu *c) { item_hook(c, 1, 0, 0); }
 static void ether_base_hook(Cpu *c) { item_hook(c, 0, 0, 1); }
 

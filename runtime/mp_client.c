@@ -48,6 +48,11 @@ static int passed_n, passed_next, tutorial_passed;
 static MpQuests quests_of[MP_PLAYERS], quests_sent;
 static int quests_of_n;
 static uint64_t quests_sent_ns;
+// The Info each party member last sent (MP_INFO), and this game's own as last sent, with the party's members then.
+static MpInfo info_of[MP_PLAYERS], info_sent;
+static int info_of_n;
+static uint64_t info_sent_ns;
+static char info_sent_to[MP_PLAYERS][MP_NAME];
 static uint32_t action_version;
 static int dead, rejected, link_atomic;
 static int want_online, hosting_local, thread_started, req_gen;
@@ -412,6 +417,23 @@ static void take(int type, MpIn *in, uint64_t received_ns) {
                 i = quests_of_n < MP_PLAYERS ? quests_of_n++ : MP_PLAYERS - 1;
             }
             quests_of[i] = got;
+        }
+    } else if (type == MP_INFO) {
+        static MpInfo got;
+        memset(got.from, 0, sizeof got.from);
+        mp_get_str(in, got.from);
+        if (mp_party_find(&view.party, got.from) >= 0 && mp_info_get(&got, in)) {
+            int i = 0;
+            while (i < info_of_n && !mp_name_eq(info_of[i].from, got.from)) i++;
+            if (i == info_of_n) {
+                // As for the quests: a member who left gives way first.
+                int kept = 0;
+                for (int k = 0; k < info_of_n; k++)
+                    if (mp_party_find(&view.party, info_of[k].from) >= 0) info_of[kept++] = info_of[k];
+                info_of_n = kept;
+                i = info_of_n < MP_PLAYERS ? info_of_n++ : MP_PLAYERS - 1;
+            }
+            info_of[i] = got;
         }
     } else if (type == MP_LOOT_SPAWN || type == MP_LOOT_TAKE || type == MP_LOOT_GONE) {
         while (in->p < in->end) {
@@ -1103,6 +1125,39 @@ void mp_client_quests(const MpQuests *mine) {
         quests_sent_ns = now ? now : 1;
     }
     plat_mutex_unlock(&lock);
+}
+
+void mp_client_info(const MpInfo *mine) {
+    uint64_t now = plat_now_ns();
+    plat_mutex_lock(&lock);
+    int changed = mine->n != info_sent.n || mine->m != info_sent.m || memcmp(mine->owned, info_sent.owned, sizeof mine->owned) ||
+                  memcmp(mine->held, info_sent.held, sizeof mine->held);
+    // A member who joined has heard nothing of this game's Info yet.
+    for (int i = 0; i < MP_PLAYERS; i++) {
+        const char *now_in = i < view.party.n ? view.party.m[i].name : "";
+        if (!mp_name_eq(now_in, info_sent_to[i]) && (now_in[0] || info_sent_to[i][0])) changed = 1;
+    }
+    if (view.link == MP_LINK_UP && view.party.n > 1 && !dead && mine->n &&
+        (changed || !info_sent_ns || now - info_sent_ns >= 30 * 1000000000ull)) {
+        MpOut out = {0};
+        mp_info_put(&out, mine);
+        push(&outgoing, MP_INFO, out.b, out.n);
+        plat_cond_signal(&wake);
+        info_sent = *mine;
+        info_sent_ns = now ? now : 1;
+        for (int i = 0; i < MP_PLAYERS; i++)
+            mp_copy_str(info_sent_to[i], MP_NAME, i < view.party.n ? view.party.m[i].name : "");
+    }
+    plat_mutex_unlock(&lock);
+}
+
+int mp_client_info_of(const char *name, MpInfo *out) {
+    int found = 0;
+    plat_mutex_lock(&lock);
+    for (int i = 0; i < info_of_n && !found; i++)
+        if (mp_name_eq(info_of[i].from, name) && mp_party_find(&view.party, name) >= 0) *out = info_of[i], found = 1;
+    plat_mutex_unlock(&lock);
+    return found;
 }
 
 int mp_client_quests_of(const char *name, MpQuests *out) {
