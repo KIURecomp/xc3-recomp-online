@@ -298,7 +298,12 @@ own money.
   behind by such scenes does not get them back: in run cont66 the catch-up took the game of cont64's spectator from
   quest 133's crate to the leader's purpose, while its story point stayed six scenes behind. Each save then keeps
   its own state: a member's has quest 122 done with its rewards, and the meal and the gem only if that player made
-  them. Side quests follow the party leader too. Every two seconds in the field, each game sends the party the
+  them. Side quests follow the party game furthest along them, the leader's game included: a member whose game took a
+  quest further in the party (a scene, a battle won, tasks done) moves every other party game up to there, one scene
+  at a time, while what a member brought into the party moves nobody. Only forward along each game's own purpose
+  order; of two games that moved at once the one behind follows (`mp_quest_pace` in `runtime/mp_party.c`). In run
+  cont415 Bea's game took quest 74 through a battle with Keves soldiers that Ann's, the leader's, then fought again
+  from the start. Every two seconds in the field, each game sends the party the
   quests it has finished, as the game's conditions read them (two bits per quest from its `QST_List` flag: 0 not
   begun, 1 active, 2 done). A member's game that still has active a quest the leader's game finished completes its
   remaining steps, up to the next scene, and plays that scene. The next attempt goes on after it, until the quest

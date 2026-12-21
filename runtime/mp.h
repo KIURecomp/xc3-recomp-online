@@ -242,6 +242,34 @@ int mp_quests_get(MpQuests *quests, MpIn *in);
 static inline int mp_quest_done(const MpQuests *quests, uint32_t quest) {
     return quest && quest <= quests->n && (quests->done[(quest - 1) / 8] >> ((quest - 1) % 8) & 1);
 }
+// The party's quest pace (mp_party.c, pure; used by mp_sync.c quests_progress). The single-player game has one quest
+// log; a party has one per game, and the game furthest along a quest sets the pace for all of them, the leader's
+// included. `chain` is this game's way through the quest: its current purpose first, then each NextPurposeA (QST_Purpose
+// +8), `n` of them; `looped` when that way came back to a purpose already on it (ahead and behind cannot be told apart
+// there: nothing is followed). `ready_here`: every task of this game's current purpose is finished. Each seat is one
+// other party game's place in the quest; `counts` says whether it may set the pace (mp_quest_moved). Returns the seat
+// to follow, -1 for none: the one whose purpose lies furthest ahead on `chain`, at the same purpose one whose tasks are
+// finished (`ready`) before one whose are not, and of equals the first in the list (the caller lists the party in its
+// roster order, leader first). A seat at this game's purpose is followed only when it is ready and this game is not; a
+// seat behind, or off this game's way, never. So a game only ever moves forward, and of two games that moved at once
+// the one behind follows the one ahead and never the reverse.
+typedef struct { uint16_t purpose; uint8_t ready, counts; } MpQuestSeat;
+int mp_quest_pace(const uint16_t *chain, int n, int looped, int ready_here, const MpQuestSeat *seats, int seats_n);
+// Which of a member's quests that member's game moved while in the party, so that its place may set the pace. The
+// quests in the member's first report heard in the party (active or done) are the ones it brought; one of those counts
+// once its purpose, its tasks' state or its being done differ from that report. A quest the member's game begins later
+// counts at once. The leader's game is not tracked: its places always count (the leader's quest log was the party's
+// before any member could set the pace). A member who leaves the party starts over (mp_quest_moves_reset).
+typedef struct {
+    char name[MP_NAME];
+    uint8_t known;                              // the first report is in
+    uint8_t brought[MP_QUESTS_MAX / 8 + 1];     // brought into the party and not moved since
+    uint8_t first_ready[MP_QUESTS_MAX / 8 + 1];
+    uint16_t first[MP_QUESTS_MAX + 1];          // the purpose in the first report; 0: done there
+} MpQuestMoves;
+void mp_quest_moves_reset(MpQuestMoves *m, const char *name);
+void mp_quest_moves_see(MpQuestMoves *m, const MpQuests *q);
+int mp_quest_moved(const MpQuestMoves *m, uint32_t quest);
 // Tells the party this game's finished quests: at once when they changed, else every 30 s while in a party (a member
 // who joins later hears them then).
 void mp_client_quests(const MpQuests *mine);

@@ -2923,8 +2923,71 @@ static void roster(void) {
     CHECK(mp_settling(&s, t0 + 18900 * ms) && !mp_settling(&s, t0 + 19100 * ms));
 }
 
+// The party's quest pace (mp_quest_pace, mp_quest_moves_see): the party game furthest along a quest sets the pace, the
+// leader's game following a member's too. Run cont415: quest 74 goes 448 (scene tq002604f), 449 (a battle), 450 (scene
+// tq002605f); Bea's game took it to 450 while Ann's, the leader's, stayed at 448 and fought the battle again later.
+static void quest_pace(void) {
+    const uint16_t chain[] = {448, 449, 450, 451};
+    MpQuestSeat seats[3] = {{449, 0, 1}, {450, 0, 1}, {448, 0, 1}};
+    // Ann at 448: Bea (450) is ahead of Cal (449) and is followed.
+    CHECK(mp_quest_pace(chain, 4, 0, 0, seats, 3) == 1);
+    // A seat that does not count yet (a member's place brought into the party) is passed over.
+    seats[1].counts = 0;
+    CHECK(mp_quest_pace(chain, 4, 0, 0, seats, 3) == 0);
+    seats[1].counts = 1;
+    // At the same purpose, finished tasks are ahead of unfinished ones; of equals, the first listed (roster order).
+    MpQuestSeat same[3] = {{449, 0, 1}, {449, 1, 1}, {449, 1, 1}};
+    CHECK(mp_quest_pace(chain, 4, 0, 0, same, 3) == 1);
+    MpQuestSeat tie[2] = {{450, 1, 1}, {450, 1, 1}};
+    CHECK(mp_quest_pace(chain, 4, 0, 0, tie, 2) == 0);
+    // At this game's purpose: followed only when its tasks are done there and not here.
+    MpQuestSeat here[1] = {{448, 1, 1}};
+    CHECK(mp_quest_pace(chain, 4, 0, 0, here, 1) == 0);
+    CHECK(mp_quest_pace(chain, 4, 0, 1, here, 1) == -1);
+    here[0].ready = 0;
+    CHECK(mp_quest_pace(chain, 4, 0, 0, here, 1) == -1);
+    // Only forward: games behind this one, or off its way, are never followed. So of two games that moved at once,
+    // only the one behind follows: Ann at 449 does not follow Bea at 448, Bea follows Ann.
+    MpQuestSeat behind[2] = {{447, 1, 1}, {900, 1, 1}};
+    CHECK(mp_quest_pace(chain + 1, 3, 0, 0, behind, 2) == -1);
+    MpQuestSeat ann[1] = {{449, 0, 1}}, bea[1] = {{448, 1, 1}};
+    CHECK(mp_quest_pace(chain, 4, 0, 0, ann, 1) == 0 && mp_quest_pace(chain + 1, 3, 0, 0, bea, 1) == -1);
+    // A way that comes back on itself cannot tell ahead from behind: nothing is followed. Nor with no way, or no seat.
+    CHECK(mp_quest_pace(chain, 4, 1, 0, seats, 3) == -1 && mp_quest_pace(chain, 0, 0, 0, seats, 3) == -1);
+    MpQuestSeat none[1] = {{0, 1, 1}};
+    CHECK(mp_quest_pace(chain, 4, 0, 0, none, 1) == -1 && mp_quest_pace(chain, 4, 0, 0, seats, 0) == -1);
+
+    // What a member brought into the party does not count until the member's game moves it there.
+    static MpQuestMoves m;
+    static MpQuests q;
+    mp_quest_moves_reset(&m, "Bea");
+    CHECK(!strcmp(m.name, "Bea") && !mp_quest_moved(&m, 74));   // no report yet: nothing counts
+    q = (MpQuests){.n = 100, .active_n = 2, .active = {{74, 448, 0}, {80, 500, 0}}};
+    q.done[(10 - 1) / 8] |= 1u << ((10 - 1) % 8);                // quest 10 done before the party
+    mp_quest_moves_see(&m, &q);
+    CHECK(!mp_quest_moved(&m, 74) && !mp_quest_moved(&m, 80) && !mp_quest_moved(&m, 10));
+    CHECK(mp_quest_moved(&m, 90));                                // not brought: counts once begun in the party
+    mp_quest_moves_see(&m, &q);                                   // the same report: still not moved
+    CHECK(!mp_quest_moved(&m, 74));
+    q.active[0].ready = 1;                                        // quest 74's tasks done at 448: moved
+    mp_quest_moves_see(&m, &q);
+    CHECK(mp_quest_moved(&m, 74) && !mp_quest_moved(&m, 80));
+    q.active[0].ready = 0;                                        // and it stays counted
+    mp_quest_moves_see(&m, &q);
+    CHECK(mp_quest_moved(&m, 74));
+    q.active_n = 1;                                               // quest 80 off the report: read as unchanged
+    mp_quest_moves_see(&m, &q);
+    CHECK(!mp_quest_moved(&m, 80));
+    q.done[(80 - 1) / 8] |= 1u << ((80 - 1) % 8);                 // quest 80 finished in the party: moved
+    mp_quest_moves_see(&m, &q);
+    CHECK(mp_quest_moved(&m, 80) && !mp_quest_moved(&m, 10) && !mp_quest_moved(&m, 0) && !mp_quest_moved(&m, 5000));
+    mp_quest_moves_reset(&m, NULL);                               // left the party: starts over
+    CHECK(!m.name[0] && !mp_quest_moved(&m, 74));
+}
+
 int main(void) {
     party();
+    quest_pace();
     builds();
     roster();
     standing();

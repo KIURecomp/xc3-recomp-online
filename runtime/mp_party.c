@@ -780,6 +780,58 @@ int mp_foe_runs_here(const char *me, int me_plays, int ran, const char *runner, 
     return ran || (me_plays && !runner_plays);
 }
 
+// ---- the party's quest pace (mp.h)
+
+int mp_quest_pace(const uint16_t *chain, int n, int looped, int ready_here, const MpQuestSeat *seats, int seats_n) {
+    if (looped || n <= 0) return -1;
+    int best = -1, best_rank = 0;
+    for (int i = 0; i < seats_n; i++) {
+        if (!seats[i].counts || !seats[i].purpose) continue;
+        int d = 0;
+        while (d < n && chain[d] != seats[i].purpose) d++;
+        if (d == n || (d == 0 && (!seats[i].ready || ready_here))) continue;
+        int rank = 2 * d + (seats[i].ready != 0);   // > 0 here: a step on, or this purpose's tasks done
+        if (rank > best_rank) best = i, best_rank = rank;
+    }
+    return best;
+}
+
+static int quest_bit(const uint8_t *bits, uint32_t q) { return bits[q / 8] >> (q % 8) & 1; }
+
+void mp_quest_moves_reset(MpQuestMoves *m, const char *name) {
+    memset(m, 0, sizeof *m);
+    if (name) strncpy(m->name, name, MP_NAME - 1);
+}
+
+void mp_quest_moves_see(MpQuestMoves *m, const MpQuests *q) {
+    if (!m->known) {
+        for (uint32_t k = 1; k <= q->n && k <= MP_QUESTS_MAX; k++)
+            if (mp_quest_done(q, k)) m->brought[k / 8] |= (uint8_t)(1u << (k % 8)), m->first[k] = 0;
+        for (int a = 0; a < q->active_n && a < MP_QUESTS_ACTIVE; a++) {
+            uint32_t k = q->active[a].quest;
+            if (!k || k > MP_QUESTS_MAX) continue;
+            m->brought[k / 8] |= (uint8_t)(1u << (k % 8));
+            m->first[k] = q->active[a].purpose;
+            if (q->active[a].ready) m->first_ready[k / 8] |= (uint8_t)(1u << (k % 8));
+        }
+        m->known = 1;
+        return;
+    }
+    for (int a = 0; a < q->active_n && a < MP_QUESTS_ACTIVE; a++) {
+        uint32_t k = q->active[a].quest;
+        if (!k || k > MP_QUESTS_MAX || !quest_bit(m->brought, k)) continue;
+        if (m->first[k] != q->active[a].purpose || quest_bit(m->first_ready, k) != !!q->active[a].ready)
+            m->brought[k / 8] &= (uint8_t)~(1u << (k % 8));
+    }
+    for (uint32_t k = 1; k <= q->n && k <= MP_QUESTS_MAX; k++)
+        if (quest_bit(m->brought, k) && m->first[k] && mp_quest_done(q, k)) m->brought[k / 8] &= (uint8_t)~(1u << (k % 8));
+    // A quest out of both lists (past the MP_QUESTS_ACTIVE kept on the wire) is read as unchanged.
+}
+
+int mp_quest_moved(const MpQuestMoves *m, uint32_t quest) {
+    return m->known && quest && quest <= MP_QUESTS_MAX && !quest_bit(m->brought, quest);
+}
+
 // ---- character builds while a party forms (mp.h)
 
 int mp_build_gate(MpBuildGate *gate, const MpParty *p, int me, int slot, uint64_t now_ns) {

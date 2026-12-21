@@ -1086,7 +1086,20 @@ static void lessons_follow(uint64_t data, const MpQuests *own, const MpQuests *l
 // catch-up had finished the main-story steps that waited for them, and the leader's game had played their last
 // scenes alone. One quest per call; returns the purposes completed, -1 when a quest is left whose purposes could not
 // be completed now (the quest manager busy with its scene), 0 when none is left.
-static int quests_follow(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *own, const MpQuests *lead, const char *leader) {
+// The party's most advanced game sets the pace (mp.h mp_quest_pace): a quest another party game finished, the leader's
+// or a member's whose game finished it in the party (quest_counts), is finished here too, on the leader's game as on a
+// member's. `src` lists the other party games in roster order; the first one that finished the quest is named.
+typedef struct {
+    const char *name;
+    const MpQuests *quests;
+    const MpQuestMoves *moves;   // NULL for the leader's game, whose places always count
+} QuestSource;
+
+static char quests_paced_by[MP_NAME];   // the party game whose quest place this game last followed, for the log
+
+static int quest_counts(const QuestSource *s, uint32_t quest) { return !s->moves || mp_quest_moved(s->moves, quest); }
+
+static int quests_follow(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *own, const QuestSource *src, int src_n) {
     uint64_t main_row = quest_row(data, TAB_QST_PURPOSE, story.purpose[1], NULL);
     uint32_t main_via = main_row ? quest_u(main_row + 4, 2) : 0;   // QST_Purpose +4 QuestID
     for (uint64_t node = world_rd64(qm + 0x70), guard = 0; node && guard < 1024; node = world_rd64(node), guard++) {
@@ -1094,7 +1107,11 @@ static int quests_follow(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *own
         uint32_t quest = quest_u(entry, 4), at = quest_u(entry + 8, 4);
         uint64_t row = quest_row(data, TAB_QST_LIST, quest, NULL);
         if (!row || quest_u(row + 6, 1) == 0 || quest == main_via) continue;
-        if (!mp_quest_done(lead, quest) || mp_quest_done(own, quest) || quest_state(data, quest) != 1) continue;
+        if (mp_quest_done(own, quest) || quest_state(data, quest) != 1) continue;
+        const char *leader = NULL;
+        for (int s = 0; s < src_n && !leader; s++)
+            if (mp_quest_done(src[s].quests, quest) && quest_counts(&src[s], quest)) leader = src[s].name;
+        if (!leader) continue;
         uint32_t path[QUEST_STEPS_MAX];
         int steps = 0;
         uint64_t strings = 0;
@@ -1121,9 +1138,11 @@ static int quests_follow(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *own
         char what[64];
         snprintf(what, sizeof what, "quest %u, which %s finished", quest, leader);
         int whole = 0, done = quest_path_finish(c, qm, data, entry, path, steps, QUEST_PARTY, what, &whole);
-        if (done)
+        if (done) {
             rt_log("mp: %s finished quest %u and this game still had it at purpose %u: %d of its purposes are finished here%s%s",
                    leader, quest, at, done, *scene ? ", up to its scene " : "", scene);
+            snprintf(quests_paced_by, sizeof quests_paced_by, "%s", leader);
+        }
         return done ? done : -1;
     }
     return 0;
@@ -1162,39 +1181,66 @@ static int quests_start(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *lead
     return 0;
 }
 
-// A side quest active on this game and the leader's, which the leader's game took past this game's purpose, or whose
+// A side quest active on this game and another party game, which that game took past this game's purpose, or whose
 // tasks it finished at the same purpose: this game's purposes up to there are finished too (one scene at a time, as
 // quests_follow does), through every task type (QUEST_PARTY). The party plays its quests together, and what the
-// leader's game counts is the party's: in run cont139 Ann's game counted quest 125's mushrooms, a field trigger played
+// party's games count is the party's: in run cont139 Ann's game counted quest 125's mushrooms, a field trigger played
 // its hand-in talk sq000601f on every game, and on the members' games, whose own count was short, the talk finished
-// nothing. The leader's state must read the same twice in a row (QUESTS_NS apart) before this game follows it: its own
-// play gets that long to get there. One quest per call; returns the purposes completed.
-static int quests_progress(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *lead, const char *leader) {
-    static struct { uint16_t quest, purpose, at; uint8_t ready; } held, told;
+// nothing. The party game furthest along sets the pace, the leader's game following a member's too (mp.h
+// mp_quest_pace, with the places of the games in `src`, roster order): in run cont415 Bea's game, 300 m ahead of the
+// party, took quest 74 from purpose 448 (scene tq002604f) through 449 (a battle with Keves soldiers, which Bea and
+// Cal fought) to 450 (scene tq002605f); Ann's game, the leader's, stayed at 448, the enemies of that battle died there
+// as shared defeats that its quest did not count, and Ann fought the battle again once her game reached 449. A
+// member's place counts only once that member's game moved the quest in the party (mp_quest_moved). Only forward along
+// this game's own NextPurposeA chain: a game behind follows the one ahead and never the reverse, and a purpose this
+// game has finished is never finished again. The followed state must read the same twice in a row (QUESTS_NS apart)
+// before this game follows it, so its own play gets that long to get there; once one scene of a catch-up is played,
+// the rest of the way to the same place follows without that wait, so a battle the other game won is not met here
+// between its scenes. One quest per call; returns the purposes completed.
+#define QUEST_CHAIN_MAX 64   // purposes looked ahead along NextPurposeA, as purpose_leads does
+
+static int quests_progress(Cpu *c, uint64_t qm, uint64_t data, const QuestSource *src, int src_n) {
+    static struct { uint16_t quest, purpose, at; uint8_t ready; } held, told, going;
     uint64_t main_row = quest_row(data, TAB_QST_PURPOSE, story.purpose[1], NULL);
     uint32_t main_via = main_row ? quest_u(main_row + 4, 2) : 0;   // QST_Purpose +4 QuestID
+    if (src_n > MP_PLAYERS) src_n = MP_PLAYERS;
     for (uint64_t node = world_rd64(qm + 0x70), guard = 0; node && guard < 1024; node = world_rd64(node), guard++) {
         uint64_t entry = node + 0x18;
         uint32_t quest = quest_u(entry, 4), at = quest_u(entry + 8, 4);
         uint64_t row = quest_row(data, TAB_QST_LIST, quest, NULL);
         if (!row || quest_u(row + 6, 1) == 0 || quest == main_via || quest_state(data, quest) != 1) continue;
-        if (mp_quest_done(lead, quest)) continue;   // quests_follow's
-        int li = -1;
-        for (int i = 0; i < lead->active_n && li < 0; i++)
-            if (lead->active[i].quest == quest) li = i;
-        if (li < 0) continue;
-        uint32_t to = lead->active[li].purpose;
-        int ready = lead->active[li].ready;
-        if (to == at && (!ready || quest_entry_ready(data, entry))) continue;
-        // `to` must lie ahead on this game's way through the quest (QST_Purpose +8, the next purpose).
-        int ahead = 0;
-        for (uint32_t p = at, n = 0; p && p < 0x7530 && n < QUEST_STEPS_MAX && !ahead; n++) {
+        int finished = 0;   // quests_follow's
+        for (int s = 0; s < src_n && !finished; s++) finished = mp_quest_done(src[s].quests, quest) && quest_counts(&src[s], quest);
+        if (finished) continue;
+        // This game's way through the quest (QST_Purpose +8, the next purpose), and each party game's place on it.
+        uint16_t chain[QUEST_CHAIN_MAX];
+        int n = 0, looped = 0;
+        for (uint32_t p = at; p && p < 0x7530 && n < QUEST_CHAIN_MAX && !looped;) {
+            for (int k = 0; k < n && !looped; k++) looped = chain[k] == p;
+            if (looped) break;
+            chain[n++] = (uint16_t)p;
             uint64_t prow = quest_row(data, TAB_QST_PURPOSE, p, NULL);
-            ahead = p == to;
             p = prow ? quest_u(prow + 8, 2) : 0;
         }
-        if (!ahead) continue;
-        if (held.quest != quest || held.purpose != to || held.at != at || held.ready != ready) {
+        MpQuestSeat seats[MP_PLAYERS];
+        int any = 0;
+        for (int s = 0; s < src_n; s++) {
+            seats[s] = (MpQuestSeat){0};
+            for (int i = 0; i < src[s].quests->active_n && i < MP_QUESTS_ACTIVE; i++)
+                if (src[s].quests->active[i].quest == quest) {
+                    seats[s].purpose = src[s].quests->active[i].purpose;
+                    seats[s].ready = src[s].quests->active[i].ready;
+                    seats[s].counts = (uint8_t)quest_counts(&src[s], quest);
+                    any |= seats[s].counts;
+                }
+        }
+        int pick = any ? mp_quest_pace(chain, n, looped, quest_entry_ready(data, entry), seats, src_n) : -1;
+        if (pick < 0) continue;
+        uint32_t to = seats[pick].purpose;
+        int ready = seats[pick].ready;
+        const char *leader = src[pick].name;
+        int going_on = going.quest == quest && going.purpose == to && going.ready == ready;
+        if (!going_on && (held.quest != quest || held.purpose != to || held.at != at || held.ready != ready)) {
             held.quest = (uint16_t)quest, held.purpose = (uint16_t)to, held.at = (uint16_t)at, held.ready = (uint8_t)ready;
             return 0;
         }
@@ -1217,18 +1263,56 @@ static int quests_progress(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *l
         char what[64];
         snprintf(what, sizeof what, "quest %u, which %s went on in", quest, leader);
         int whole = 0, done = steps ? quest_path_finish(c, qm, data, entry, path, steps, QUEST_PARTY, what, &whole) : 0;
-        if (done)
+        if (done) {
             rt_log("mp: %s's game has quest %u at purpose %u%s and this game had it at %u: %d of its purposes are finished "
                    "here%s%s", leader, quest, to, ready ? " with its tasks done" : "", at, done, *scene ? ", up to its scene " : "", scene);
-        else if (told.quest != quest || told.purpose != to || told.at != at) {
-            told = held;
-            rt_log("mp: %s's game has quest %u at purpose %u%s and this game at %u, whose purposes could not be finished "
-                   "here now", leader, quest, to, ready ? " with its tasks done" : "", at);
+            snprintf(quests_paced_by, sizeof quests_paced_by, "%s", leader);
+            going.quest = (uint16_t)quest, going.purpose = (uint16_t)to, going.ready = (uint8_t)ready;
+        } else {
+            going.quest = 0;
+            if (told.quest != quest || told.purpose != to || told.at != at) {
+                told.quest = (uint16_t)quest, told.purpose = (uint16_t)to, told.at = (uint16_t)at, told.ready = (uint8_t)ready;
+                rt_log("mp: %s's game has quest %u at purpose %u%s and this game at %u, whose purposes could not be finished "
+                       "here now", leader, quest, to, ready ? " with its tasks done" : "", at);
+            }
         }
         held.quest = 0;
         return done;
     }
     return 0;
+}
+
+// The other party games' quest places for quests_follow and quests_progress, in roster order (the leader's first when
+// this game is a member's), into quest_src; returns how many. Each member's report is also shown to that member's
+// mp_quest_moves_see here, so that the quests it brought into the party count only once it moves them. Eve's game,
+// outside the party, is never a source: only party members' reports are kept (mp_client.c), and only the roster's
+// names are asked for.
+static QuestSource quest_src[MP_PLAYERS];
+
+static int quest_sources(const MpView *v, int mine) {
+    static MpQuests quests[MP_PLAYERS];
+    static MpQuestMoves moves[MP_PLAYERS];
+    for (int k = 0; k < MP_PLAYERS; k++)   // a member who left the party, or who leads it now, starts over
+        if (moves[k].name[0] && (mp_party_find(&v->party, moves[k].name) <= 0)) mp_quest_moves_reset(&moves[k], NULL);
+    int n = 0;
+    for (int i = 0; i < v->party.n && i < MP_PLAYERS; i++) {
+        const char *name = v->party.m[i].name;
+        if (i == mine || !mp_client_quests_of(name, &quests[n])) continue;
+        MpQuestMoves *m = NULL;
+        if (i > 0) {
+            for (int k = 0; k < MP_PLAYERS && !m; k++)
+                if (moves[k].name[0] && mp_name_eq(moves[k].name, name)) m = &moves[k];
+            for (int k = 0; k < MP_PLAYERS && !m; k++)
+                if (!moves[k].name[0]) mp_quest_moves_reset(m = &moves[k], name);
+            if (!m) continue;
+            mp_quest_moves_see(m, &quests[n]);
+        }
+        quest_src[n].name = name;
+        quest_src[n].quests = &quests[n];
+        quest_src[n].moves = m;
+        n++;
+    }
+    return n;
 }
 
 // A side quest a member's game began while in the party, which the leader's game never began, is begun on the leader's
@@ -2217,8 +2301,14 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         if (!in_lesson && mine > 0 && mp_client_quests_of(v->party.m[0].name, &lead)) {
             lessons_follow(data, &own, &lead, v->party.m[0].name);
             if (quests_start(c, qm, data, &lead, v->party.m[0].name)) quests_read(qm, data, &own);
-            left = quests_follow(c, qm, data, &own, &lead, v->party.m[0].name);
-            if (!left) left = quests_progress(c, qm, data, &lead, v->party.m[0].name);
+        }
+        // The party's quest pace (quests_follow, quests_progress): every party game, the leader's included, follows
+        // the one furthest along a quest both have active. The members' places are told from what they brought into
+        // the party (mp_quest_moves_see), every pass, lesson or not.
+        int src_n = quest_sources(v, mine);
+        if (!in_lesson && src_n) {
+            left = quests_follow(c, qm, data, &own, quest_src, src_n);
+            if (!left) left = quests_progress(c, qm, data, quest_src, src_n);
         }
         // A quest's scene plays where the quest has it, often on another map: Quests 120 and 121 took the members'
         // games from the party on map 19 to map 18 in run cont71. Once no quest is left to follow, a game a scene
@@ -2247,7 +2337,8 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                 char where[80];
                 if (me->map != story.back_map) snprintf(where, sizeof where, "on map %u, and it was on map %u", me->map, story.back_map);
                 else snprintf(where, sizeof where, "%.0f m from where it was", d);
-                rt_log("mp: the quests %s finished are finished here too; their scenes left this game %s: %s%s", v->party.m[0].name,
+                rt_log("mp: the quests %s finished are finished here too; their scenes left this game %s: %s%s",
+                       quests_paced_by[0] ? quests_paced_by : v->party.m[0].name,
                        where, went ? "back by Skip Travel to the landmark nearest " : "no landmark to go back to",
                        went ? (to_leader ? "the leader" : "that place") : "");
             }
