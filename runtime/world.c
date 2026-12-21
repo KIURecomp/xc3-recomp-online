@@ -357,8 +357,18 @@ static void reward_end_hook(Cpu *c) {
     mp_game_reward(0);
 }
 
+// IsHeroSwapLocked (main+0x310c00) right after it read the story's lock bit: 1 on a game where another member holds
+// the Hero slot. The game's Hero availability check main+0x639374 calls it (returning to main+0x6393d8) with the Hero
+// it asks about in x22, after it found that Hero unlocked; for the Hero in this game's party the lock stands only as
+// mp_game_hero_locked_for says (mp.h, mp_hero_lock_holds). The hook's own frame pointer is IsHeroSwapLocked's, whose
+// saved return address names its caller.
+#define HERO_AVAILABLE_RET 0x6393d8ull
 static void hero_lock_hook(Cpu *c) {
-    if (mp_game_hero_locked()) c->x[0] = 1;
+    if (!mp_game_hero_locked()) return;
+    uint64_t ret = 0;
+    if (c->x[29] && !(c->x[29] & 7)) plat_mem_read(c->x[29] + 8, &ret, 8);
+    if (ret == MOD_MAIN_BASE + HERO_AVAILABLE_RET && !mp_game_hero_locked_for((int)(uint32_t)c->x[22])) return;
+    c->x[0] = 1;
 }
 
 // The game's own item grant at a hooked call, told to the party when `tell`. shared: the item may come from a party

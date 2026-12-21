@@ -3069,6 +3069,28 @@ static void hero_entity_swap(Cpu *c, uint64_t g, uint64_t data, int target_chr) 
 
 int mp_game_hero_locked(void) { return __atomic_load_n(&hero_locked_flag, __ATOMIC_RELAXED); }
 
+static int party_hero_locked(int target);
+
+// The Hero lock as the game's Hero availability check (main+0x639374) asks it about Hero `chr` (mp.h,
+// mp_hero_lock_holds): the Hero in this game's party, the holder's, is available here as in the single-player game.
+// The check can run while this thread holds build_lock (a game call made from mp_builds_share), so the lock is only
+// tried; when it is busy the Hero lock stands, as it did for every Hero before.
+int mp_game_hero_locked_for(int chr) {
+    if (!mp_game_hero_locked()) return 0;
+    if (!plat_mutex_trylock(&build_lock)) return 1;
+    int party = build_data ? party_hero_locked(-1) : -1;
+    int holders = (swapped & (1 << 6)) ? own_chr[6] : 0;
+    plat_mutex_unlock(&build_lock);
+    int holds = mp_hero_lock_holds(chr, party, holders);
+    static int said;
+    if (!holds && said != chr) {
+        said = chr;
+        rt_log("mp: the game asks whether Hero chr %d is available: it is the party's Hero, in this game's party, so the "
+               "Hero lock (another member holds the Hero) does not make it unavailable here", chr);
+    }
+    return holds;
+}
+
 static void builds_swap_locked(void) {
     if (!build_data || !swapped) return;
     for (int s = 0; s < MP_BUILDS; s++) {

@@ -638,6 +638,17 @@ int mp_build_gate(MpBuildGate *gate, const MpParty *p, int me, int slot, uint64_
 // One tick: `none` is 1 while the roster leaves this member no character to play. 1 once that has lasted
 // MP_BUILD_SETTLE_MS: the member is a watcher. *since_ns is the caller's, 0 at the start.
 int mp_watch_settled(uint64_t *since_ns, int none, uint64_t now_ns);
+// The Hero lock. On a base-game party game whose Hero slot another member holds, the runtime answers the game's
+// IsHeroSwapLocked (main+0x310c00) with 1 (world.c hero_lock_hook), so this player cannot put another Hero in the
+// party: the holder chooses it. The game's check of whether a Hero is available (main+0x639374) asks the same lock,
+// and with the lock on it calls every Hero this game has unlocked unavailable, also the one already in the party. A
+// discussion that needs the party's Hero (FLD_InfoList's Hero column) then shows "The specified Hero is not available
+// for this discussion." (menu.bdat camp messages, row 52; main+0x8f6cbc), as at Colony Gamma's "Request from Teach"
+// (row 37, quest 253) on Ann's game in run cont416 with Dee's Teach in the party. Returns 1 when the lock stands for
+// Hero `asked` in that check: 0 only for the Hero in this game's party (`party_hero`, chr id, 0 for none) that is also
+// the holder's (`holders_hero`, the chr of the holder's build applied here, 0 while none has been applied), which the
+// single-player game counts as available with no lock to say otherwise.
+int mp_hero_lock_holds(int asked, int party_hero, int holders_hero);
 // The Arts the game puts on a character's palette from its PcRecord (main+0x1fd8a0 reads them at the character's
 // battle start): of the class in use (u8 at +8, entry of 0xc0 bytes), the Talent Art (u16 at entry +0x28, palette
 // slot 15) and six Arts (u16 at entry +0x2c, 4 apart, palette slots 0..5). Writes the ids that are set (not 0 or

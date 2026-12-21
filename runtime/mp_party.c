@@ -855,6 +855,10 @@ int mp_watch_settled(uint64_t *since_ns, int none, uint64_t now_ns) {
     return now_ns > *since_ns && now_ns - *since_ns >= MP_BUILD_SETTLE_MS * 1000000ull;
 }
 
+int mp_hero_lock_holds(int asked, int party_hero, int holders_hero) {
+    return !(asked > 6 && asked == party_hero && (!holders_hero || holders_hero == asked));
+}
+
 int mp_build_arts(const uint8_t *rec, uint16_t arts[MP_BUILD_ARTS]) {
     int cls = rec[8], n = 0;
     if (cls < 1 || cls > 64) return 0;

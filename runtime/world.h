@@ -61,6 +61,7 @@ const float *mp_game_lead(uint64_t body);              // mp_combat.c: zero push
 void mp_game_save(int begin);                          // mp_sync.c: 1 before saving from game data, 0 after
 void mp_game_reward(int begin);                        // mp_sync.c: 1 before EXP/CP/Bonus EXP grant, 0 after
 int mp_game_hero_locked(void);                         // mp_sync.c: 1 when another member owns Hero slot 6
+int mp_game_hero_locked_for(int chr);                  // mp_sync.c: the same, asked about one Hero (mp_hero_lock_holds)
 void mp_game_item_picked(uint8_t kind, uint16_t item_id, uint32_t count);   // mp_sync.c: broadcast world pickup
 int mp_game_in_party_battle(void);                     // mp_game.c: 1 when currently in a shared party battle
 int mp_game_decide_action(Cpu *c, uint64_t actor);     // mp_combat.c: 1 when remote mate's battle action was driven

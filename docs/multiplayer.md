@@ -34,6 +34,12 @@ Leaving returns your roster to you. Disconnecting releases your characters to th
 
 Each campaign has six directly playable characters. In the base game the holder of the seventh slot chooses the
 AI-controlled Hero. If all your characters are unavailable, you spectate and can change whom you watch from **Online**.
+The other members' games lock the Heroes screen, so only that holder puts another Hero in the party. To the game's
+check of whether a Hero is available, the lock spares the party's own Hero (`mp_hero_lock_holds` in
+`runtime/mp_party.c`): a discussion at a rest spot that needs a Hero is held with the party's Hero on every game whose
+save has unlocked it, as in the single-player game, and needing another Hero it says "The specified Hero is not
+available for this discussion." In run cont416 the lock made the party's Teach, Dee's, unavailable on Ann's game, and
+Colony Gamma's "Request from Teach" (quest 253) could not be held there.
 
 Each character stays claimed by the player who received it when they joined, or through a trade or gift. When the
 story removes and later returns characters, each one goes back to its claimant, even if another player is controlling

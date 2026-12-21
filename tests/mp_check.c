@@ -2574,6 +2574,15 @@ static void builds(void) {
     CHECK(!mp_watch_settled(&dee_watch, 1, t) && !mp_watch_settled(&dee_watch, 1, t + settle - ms) && mp_watch_settled(&dee_watch, 1, t + settle + ms));
     CHECK(!mp_watch_settled(&dee_watch, 0, t + settle + ms) && !dee_watch && !mp_watch_settled(&dee_watch, 1, t + settle + 2 * ms));
 
+    // The Hero lock on Ann's game, Dee holding the Hero slot with Teach (chr 19), as in run cont416: a discussion
+    // that needs Teach finds him available; any other Hero stays locked, so Ann cannot swap one in.
+    CHECK(!mp_hero_lock_holds(19, 19, 19));                      // Teach is Dee's Hero and in Ann's party
+    CHECK(!mp_hero_lock_holds(19, 19, 0));                       // Dee's build not applied yet: Teach is in the party
+    CHECK(mp_hero_lock_holds(22, 19, 19));                       // Ashera, not in the party: the holder chooses
+    CHECK(mp_hero_lock_holds(19, 22, 19));                       // Ann's own Ashera until Dee's Teach is put in
+    CHECK(mp_hero_lock_holds(19, 19, 22));                       // Dee picked Ashera: Teach is on his way out
+    CHECK(mp_hero_lock_holds(19, 0, 0) && mp_hero_lock_holds(19, -1, 0) && mp_hero_lock_holds(1, 1, 0));
+
     // The Arts of a record: Lanz as Heavy Guard (class 5) with three Arts and the Talent Art, as at the start of
     // the story; the entries of the classes he does not use do not count.
     static uint8_t rec[MP_BUILD_BYTES];
