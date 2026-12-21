@@ -2994,9 +2994,48 @@ static void quest_pace(void) {
     CHECK(!m.name[0] && !mp_quest_moved(&m, 74));
 }
 
+// The scene of a quest's talk task (mp_talk_owned, mp_talk_scene_due, mp_talk_seen). Run cont418, quest 85 "A Twist of
+// Fate": purpose 509 is a talk with the Armory Pilot, whose talk entry for "purpose 509 in state 1" is tq001102t, which
+// links to the scene tq001103. Ann's game played it; the members' games played nothing, and their catch-up finished
+// purpose 509 without the scene.
+static void talk_scene(void) {
+    // The Armory Pilot's entry (FLD_ConditionList row 9975: a quest condition on purpose 509, state 1) is purpose 509's.
+    MpTalkCond pilot = {3, 0, 1, 1, 509};
+    CHECK(mp_talk_owned(&pilot, 509) && !mp_talk_owned(&pilot, 510) && !mp_talk_owned(&pilot, 0));
+    // Travis's entries: tq001114t for purpose 510 is not purpose 513's; one on quest 85 done (a quest, states 2..3) is
+    // nobody's talk step; nor is one on a story range or a game flag (condition types 2 and 5).
+    MpTalkCond other = {3, 0, 1, 1, 510}, done = {3, 1, 2, 3, 85}, story_range = {2, 0, 0, 0, 0}, flag = {5, 0, 0, 0, 0};
+    CHECK(!mp_talk_owned(&other, 513) && !mp_talk_owned(&done, 85) && !mp_talk_owned(&story_range, 513) &&
+          !mp_talk_owned(&flag, 513));
+    // A purpose in a state range that leaves out "active" is not the talk of that purpose now.
+    MpTalkCond after = {3, 0, 2, 2, 745};
+    CHECK(!mp_talk_owned(&after, 745));
+
+    // The catch-up: a talk with a scene not seen here asks for it once the event system is free, and waits before;
+    // a talk with no scene (a dialogue box) or one whose scene this game played is finished as any other task.
+    CHECK(mp_talk_scene_due(1, 0, 1) == MP_TALK_ASK && mp_talk_scene_due(1, 0, 0) == MP_TALK_WAIT);
+    CHECK(mp_talk_scene_due(0, 0, 0) == MP_TALK_NONE && mp_talk_scene_due(0, 0, 1) == MP_TALK_NONE);
+    CHECK(mp_talk_scene_due(1, 1, 0) == MP_TALK_NONE && mp_talk_scene_due(1, 1, 1) == MP_TALK_NONE);
+
+    // Bea's game joins Ann's tq001103 and notes purpose 509; its catch-up then plays the scene no second time.
+    static MpTalkSeen seen;
+    CHECK(!mp_talk_seen(&seen, 509) && !mp_talk_seen(&seen, 0));
+    mp_talk_seen_note(&seen, 509);
+    mp_talk_seen_note(&seen, 509);   // once only: noted twice, it takes one place
+    CHECK(mp_talk_seen(&seen, 509) && !mp_talk_seen(&seen, 513) && seen.next == 1);
+    CHECK(mp_talk_scene_due(1, mp_talk_seen(&seen, 509), 1) == MP_TALK_NONE);
+    CHECK(mp_talk_scene_due(1, mp_talk_seen(&seen, 513), 1) == MP_TALK_ASK);
+    mp_talk_seen_note(&seen, 0);     // no purpose: nothing noted
+    CHECK(seen.next == 1);
+    // The oldest is let go once MP_TALK_SEEN more were noted.
+    for (uint32_t p = 1000; p < 1000 + MP_TALK_SEEN; p++) mp_talk_seen_note(&seen, p);
+    CHECK(!mp_talk_seen(&seen, 509) && mp_talk_seen(&seen, 1000) && mp_talk_seen(&seen, 1000 + MP_TALK_SEEN - 1));
+}
+
 int main(void) {
     party();
     quest_pace();
+    talk_scene();
     builds();
     roster();
     standing();

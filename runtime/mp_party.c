@@ -832,6 +832,29 @@ int mp_quest_moved(const MpQuestMoves *m, uint32_t quest) {
     return m->known && quest && quest <= MP_QUESTS_MAX && !quest_bit(m->brought, quest);
 }
 
+// ---- the scene of a quest's talk task (mp.h)
+
+int mp_talk_owned(const MpTalkCond *cond, uint32_t purpose) {
+    // FLD_ConditionList type 3 is a quest condition; the game's quest states are 0 not begun, 1 active, 2 and 3 done.
+    return cond->type == 3 && !cond->is_quest && purpose && cond->flag == purpose && cond->min <= 1 && cond->max >= 1;
+}
+
+int mp_talk_scene_due(int has_scene, int seen, int events_free) {
+    if (!has_scene || seen) return MP_TALK_NONE;
+    return events_free ? MP_TALK_ASK : MP_TALK_WAIT;
+}
+
+void mp_talk_seen_note(MpTalkSeen *s, uint32_t purpose) {
+    if (!purpose || purpose > 0xffff || mp_talk_seen(s, purpose)) return;
+    s->purpose[s->next++ % MP_TALK_SEEN] = (uint16_t)purpose;
+}
+
+int mp_talk_seen(const MpTalkSeen *s, uint32_t purpose) {
+    for (int k = 0; purpose && k < MP_TALK_SEEN; k++)
+        if (s->purpose[k] == purpose) return 1;
+    return 0;
+}
+
 // ---- character builds while a party forms (mp.h)
 
 int mp_build_gate(MpBuildGate *gate, const MpParty *p, int me, int slot, uint64_t now_ns) {

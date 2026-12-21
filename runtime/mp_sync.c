@@ -83,6 +83,8 @@ typedef struct {
     uint32_t join_map, join_body, last_id, set;
     uint32_t join_event;           // the member's event this game was brought to them for
     uint8_t join_kind;             // its kind under the party rule (MP_EV_*)
+    uint32_t join_talk;            // the talk purpose of this game's quest whose scene it is (talk_step), 0 none
+    MpTalkSeen talk_seen;          // the talk purposes whose scene this game played with a member or by the catch-up
     uint64_t wait_at, join_at, entered_at, previous_exit;
     struct { uint32_t id; uint64_t ns; } finished[MP_STORY_RING];
     uint8_t finishes;
@@ -921,8 +923,9 @@ static int quest_calls(uint64_t data, const char *event) {
 
 static const char *quest_why;   // why quest_step_complete last stopped, NULL before any stop
 
-static int quest_path_finish(Cpu *c, uint64_t qm, uint64_t data, uint64_t entry, const uint32_t *path, int steps,
-                             uint32_t types, const char *event, int *whole);
+static int quest_path_finish(Cpu *c, uint64_t g, uint64_t events, uint64_t qm, uint64_t data, uint64_t entry,
+                             const uint32_t *path, int steps, uint32_t types, const char *event, const char *talk_scene,
+                             int *whole);
 
 // A quest's state as the game's conditions read it (main+0x301e90): 0 not begun, 1 active, 2 done; -1 without a row.
 static int quest_state(uint64_t data, uint32_t quest) {
@@ -1099,7 +1102,8 @@ static char quests_paced_by[MP_NAME];   // the party game whose quest place this
 
 static int quest_counts(const QuestSource *s, uint32_t quest) { return !s->moves || mp_quest_moved(s->moves, quest); }
 
-static int quests_follow(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *own, const QuestSource *src, int src_n) {
+static int quests_follow(Cpu *c, uint64_t g, uint64_t events, uint64_t qm, uint64_t data, const MpQuests *own,
+                         const QuestSource *src, int src_n) {
     uint64_t main_row = quest_row(data, TAB_QST_PURPOSE, story.purpose[1], NULL);
     uint32_t main_via = main_row ? quest_u(main_row + 4, 2) : 0;   // QST_Purpose +4 QuestID
     for (uint64_t node = world_rd64(qm + 0x70), guard = 0; node && guard < 1024; node = world_rd64(node), guard++) {
@@ -1137,7 +1141,7 @@ static int quests_follow(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *own
         }
         char what[64];
         snprintf(what, sizeof what, "quest %u, which %s finished", quest, leader);
-        int whole = 0, done = quest_path_finish(c, qm, data, entry, path, steps, QUEST_PARTY, what, &whole);
+        int whole = 0, done = quest_path_finish(c, g, events, qm, data, entry, path, steps, QUEST_PARTY, what, NULL, &whole);
         if (done) {
             rt_log("mp: %s finished quest %u and this game still had it at purpose %u: %d of its purposes are finished here%s%s",
                    leader, quest, at, done, *scene ? ", up to its scene " : "", scene);
@@ -1196,10 +1200,11 @@ static int quests_start(Cpu *c, uint64_t qm, uint64_t data, const MpQuests *lead
 // game has finished is never finished again. The followed state must read the same twice in a row (QUESTS_NS apart)
 // before this game follows it, so its own play gets that long to get there; once one scene of a catch-up is played,
 // the rest of the way to the same place follows without that wait, so a battle the other game won is not met here
-// between its scenes. One quest per call; returns the purposes completed.
+// between its scenes. A talk on the way that plays a scene ends a step as an event column does, and its scene is
+// played here once (quest_path_finish, talk_scenes). One quest per call; returns the purposes completed.
 #define QUEST_CHAIN_MAX 64   // purposes looked ahead along NextPurposeA, as purpose_leads does
 
-static int quests_progress(Cpu *c, uint64_t qm, uint64_t data, const QuestSource *src, int src_n) {
+static int quests_progress(Cpu *c, uint64_t g, uint64_t events, uint64_t qm, uint64_t data, const QuestSource *src, int src_n) {
     static struct { uint16_t quest, purpose, at; uint8_t ready; } held, told, going;
     uint64_t main_row = quest_row(data, TAB_QST_PURPOSE, story.purpose[1], NULL);
     uint32_t main_via = main_row ? quest_u(main_row + 4, 2) : 0;   // QST_Purpose +4 QuestID
@@ -1262,7 +1267,7 @@ static int quests_progress(Cpu *c, uint64_t qm, uint64_t data, const QuestSource
         }
         char what[64];
         snprintf(what, sizeof what, "quest %u, which %s went on in", quest, leader);
-        int whole = 0, done = steps ? quest_path_finish(c, qm, data, entry, path, steps, QUEST_PARTY, what, &whole) : 0;
+        int whole = 0, done = steps ? quest_path_finish(c, g, events, qm, data, entry, path, steps, QUEST_PARTY, what, NULL, &whole) : 0;
         if (done) {
             rt_log("mp: %s's game has quest %u at purpose %u%s and this game had it at %u: %d of its purposes are finished "
                    "here%s%s", leader, quest, to, ready ? " with its tasks done" : "", at, done, *scene ? ", up to its scene " : "", scene);
@@ -1551,7 +1556,8 @@ static int quest_stop(const char *why, const char *event, int done) {
 // as the member has not played it yet. In run cont39 Bea's game, at point 1076, completed four purposes (resting at
 // the Hillside Ferronis Hulk, Noah's class change, the Bodom Grebels battle) and played ev02078100 (point 1082) while
 // Ann's game was in the scenes of points 1077 to 1081 and had the class lesson and that battle still ahead.
-static int quest_step_complete(Cpu *c, uint64_t g, const char *event, uint32_t upto, const uint32_t *member, int watcher) {
+static int quest_step_complete(Cpu *c, uint64_t g, uint64_t events, const char *event, uint32_t upto, const uint32_t *member,
+                               int watcher) {
     uint64_t qm = mp_game_system(g, SYS_QUEST), data = mp_game_system(g, SYS_DATA);
     const char *wanted = event;
     if (!event) event = "the next scene";
@@ -1571,10 +1577,184 @@ static int quest_step_complete(Cpu *c, uint64_t g, const char *event, uint32_t u
         uint32_t sets = upto ? mp_event_story_set(g, event) : 0;
         if (sets > upto) return quest_stop("its scene sets a later story point than the member's: they have not played it yet", event, 0);
     }
-    int whole = 0, done = quest_path_finish(c, qm, data, entry, path, steps, watcher ? QUEST_ALL : QUEST_SAFE, event, &whole);
+    int whole = 0, done = quest_path_finish(c, g, events, qm, data, entry, path, steps, watcher ? QUEST_ALL : QUEST_SAFE, event,
+                                            NULL, &whole);
     if (whole)
         rt_log("mp: completed %d purposes of quest %u (the main story's way) so this game's quest starts %s", done, quest_u(entry, 4), event);
     return done;
+}
+
+// ---- the scenes of a quest's talk task (mp.h, mp_talk_owned)
+//
+// A purpose whose task is a talk plays its scene from the talk, not from the purpose's event column (CallEventA): the
+// person the talk task names (QST_TaskTalk TargetID, an FLD_NpcList id hash) has a list of talks (FLD_NpcList +6, a
+// row of fld.bdat table af0efb79, whose u16 cells are rows of table 7e160e76), each row a talk held with no condition
+// and ten (condition, event) entries. The entry whose condition is "this purpose active" is the purpose's talk, and
+// the talk links to its scene (evt.bdat linkID). Quest 85 "A Twist of Fate" purpose 509 is a talk with the Armory Pilot
+// (npc 177, gimmick 43d8a080 at Colony Omega): row 289 of af0efb79 names row 710 of 7e160e76, whose entry for
+// "purpose 509 in state 1" is the talk tq001102t; it links to the scene tq001103, then tq001104 and tq001105f. A talk
+// task's own EventID (an evt.bdat id hash) names its scene directly: purpose 513's talk with Travis plays tq001110f.
+// In run cont418 Ann's game played tq001103 after her talk, and every member's game took it for a scene nothing starts
+// that sets no story point (scene_ask) and played nothing; their catch-up then finished purpose 509 with no scene.
+#define TAB_EVT_LIST_EV   0xc6   // EVT_listEv: +0 the event's id hash; the lists' row ids are the game's event ids
+#define TAB_EVT_LIST_FEV  0xc8   // EVT_listFev
+#define TAB_EVT_LIST_QST  0xc9   // EVT_listQst
+#define TAB_QST_TASK_TALK 0xe0   // QST_TaskTalk: +5 TargetID (FLD_NpcList id hash), +0xd EventID (evt.bdat id hash)
+#define TAB_FLD_NPC_LIST  0x100  // FLD_NpcList: +6 the id hash of the person's row of TAB_NPC_TALKS
+#define TAB_NPC_TALKS     0x102  // fld.bdat af0efb79: NPC_TALK_SETS u16 rows of TAB_TALK_SETS from +4 (0: none)
+#define TAB_TALK_SETS     0x103  // fld.bdat 7e160e76: TALK_ENTRIES entries of 9 bytes from +8: +0 a
+                                 // FLD_ConditionList id hash, +5 the talk's event (a string)
+#define NPC_TALK_SETS 19
+#define TALK_ENTRIES 10
+#define TALK_SCENES 4            // scenes kept for one talk purpose
+#define TALK_CHAIN 6             // events followed along linkID from the talk
+#define TALK_CACHE 256           // purposes whose talk scenes are kept (the tables do not change while the game runs)
+
+static int story_talk(const char *event, uint32_t id);
+static void scene_request(Cpu *c, uint64_t g, uint64_t events, const char *event);
+
+typedef struct { uint16_t purpose; uint8_t n; char scene[TALK_SCENES][32]; } TalkScenes;
+
+// The id of the row of table `table` whose id column (+0) holds `hash`, 0 for none. The rows are read in one piece:
+// FLD_ConditionList has 14332 of them.
+static uint32_t table_hash_id(uint64_t data, uint32_t table, uint32_t hash) {
+    uint64_t obj = world_rd64(data + 0x23a000 + 0x1480 + 8ull * table), t = obj ? world_rd64(obj + 0x18) : 0;
+    uint32_t h[8], id = 0;   // as quest_row reads them
+    if (!hash || !t || !plat_mem_read(t + 0xc, h, sizeof h) || !h[0] || h[0] > 0x10000 || h[6] < 4) return 0;
+    size_t size = (size_t)h[0] * h[6];
+    uint8_t *rows = malloc(size);
+    if (rows && plat_mem_read(t + h[5], rows, size))
+        for (uint32_t k = 0; k < h[0] && !id; k++) {
+            uint32_t v;
+            memcpy(&v, rows + (size_t)k * h[6], 4);
+            if (v == hash) id = h[1] + k;
+        }
+    free(rows);
+    return id;
+}
+
+// The string in the cell at `cell` of a row of a table whose rows `blob` holds (quest_row's blob), "" for none.
+static void table_str(uint64_t blob, uint64_t cell, char *out, size_t size) {
+    uint32_t at = quest_u(cell, 4);
+    out[0] = 0;
+    if (at && size > 1 && plat_mem_read(blob + quest_u(blob + 0x28, 4) + at, out, size - 1)) out[size - 1] = 0;
+    else out[0] = 0;
+}
+
+// The quest clause of FLD_ConditionList row `hash` (mp.h MpTalkCond): +4 ConditionType, +5 its row in the type's table;
+// FLD_ConditionQuest +4 QuestFlag1, +6 1 when that is a quest and 0 when a purpose, +7 and +8 its state range.
+static void talk_cond(uint64_t data, uint32_t hash, MpTalkCond *out) {
+    memset(out, 0, sizeof *out);
+    uint32_t id = table_hash_id(data, TAB_FLD_COND_LIST, hash);
+    uint64_t row = id ? quest_row(data, TAB_FLD_COND_LIST, id, NULL) : 0;
+    if (!row) return;
+    out->type = (uint8_t)quest_u(row + 4, 1);
+    uint64_t q = out->type == 3 ? quest_row(data, TAB_FLD_COND_QUEST, quest_u(row + 5, 2), NULL) : 0;
+    if (!q) return;
+    out->flag = (uint16_t)quest_u(q + 4, 2);
+    out->is_quest = (uint8_t)quest_u(q + 6, 1);
+    out->min = (uint8_t)quest_u(q + 7, 1);
+    out->max = (uint8_t)quest_u(q + 8, 1);
+}
+
+// `first` and the events linked after it, added to ts->scene where they are scenes that set no story point: a talk is
+// each player's own (story_talk), and a scene that sets a point is shared as the story's (scene_ask, scene_catch_up).
+static void talk_chain(uint64_t g, const char *first, TalkScenes *ts) {
+    char name[64], next[64];
+    snprintf(name, sizeof name, "%s", first);
+    for (int k = 0; k < TALK_CHAIN && *name; k++) {
+        int had = 0;
+        for (int j = 0; j < ts->n; j++) had |= quest_same_event(ts->scene[j], name);
+        if (!had && ts->n < TALK_SCENES && !story_talk(name, 0) && !mp_event_story_set(g, name))
+            snprintf(ts->scene[ts->n++], sizeof ts->scene[0], "%s", name);
+        uint32_t self = 0;
+        if (!mp_event_link(g, name, &self, next, sizeof next)) break;
+        snprintf(name, sizeof name, "%s", next);
+    }
+}
+
+// The scenes the talk task of `purpose` plays, in the order they play (none for a purpose with no talk task, a talk
+// that only shows lines, or a purpose with an event column of its own, which plays the purpose's scene). Looked up
+// once per purpose: the lookup reads several whole tables.
+static const TalkScenes *talk_scenes(uint64_t g, uint64_t data, uint32_t purpose) {
+    static TalkScenes cache[TALK_CACHE];
+    static uint64_t cache_data;
+    static unsigned next;
+    if (data != cache_data) {
+        memset(cache, 0, sizeof cache);
+        cache_data = data;
+        next = 0;
+    }
+    for (int k = 0; k < TALK_CACHE; k++)
+        if (cache[k].purpose && cache[k].purpose == purpose) return &cache[k];
+    TalkScenes *ts = &cache[next++ % TALK_CACHE];
+    memset(ts, 0, sizeof *ts);
+    ts->purpose = (uint16_t)purpose;
+    uint64_t pblob = 0, prow = quest_row(data, TAB_QST_PURPOSE, purpose, &pblob);
+    uint64_t task = prow ? quest_row(data, TAB_QST_TASK, quest_u(prow + 6, 2), NULL) : 0;
+    char name[64];
+    table_str(pblob, prow + 0xa, name, sizeof name);   // CallEventA ("" in most rows, which still have a string)
+    if (!task || *name) return ts;
+    for (int k = 0; k < 4; k++) {
+        uint64_t slot = task + 5 + 11ull * k;   // as quest_path_finish reads them
+        if (quest_u(slot, 1) != 1 || !quest_u(slot + 5, 1)) continue;   // a counted Talk task
+        uint64_t talk = quest_row(data, TAB_QST_TASK_TALK, quest_u(slot + 1, 2), NULL);
+        if (!talk) continue;
+        static const uint32_t lists[] = {TAB_EVT_LIST_EV, TAB_EVT_LIST_FEV, TAB_EVT_LIST_QST};
+        uint32_t own = quest_u(talk + 0xd, 4);
+        for (int l = 0; own && l < 3; l++) {
+            uint32_t id = table_hash_id(data, lists[l], own);
+            if (id && mp_event_name(g, id, name, sizeof name)) {
+                talk_chain(g, name, ts);
+                break;
+            }
+        }
+        uint32_t npc = table_hash_id(data, TAB_FLD_NPC_LIST, quest_u(talk + 5, 4));
+        uint64_t nrow = npc ? quest_row(data, TAB_FLD_NPC_LIST, npc, NULL) : 0;
+        uint32_t talks = nrow ? table_hash_id(data, TAB_NPC_TALKS, quest_u(nrow + 6, 4)) : 0;
+        uint64_t trow = talks ? quest_row(data, TAB_NPC_TALKS, talks, NULL) : 0;
+        for (int s = 0; trow && s < NPC_TALK_SETS; s++) {
+            uint32_t set = quest_u(trow + 4 + 2ull * s, 2);
+            uint64_t blob = 0, srow = set ? quest_row(data, TAB_TALK_SETS, set, &blob) : 0;
+            for (int e = 0; srow && e < TALK_ENTRIES; e++) {
+                uint64_t entry = srow + 8 + 9ull * e;
+                uint32_t cond_hash = quest_u(entry, 4);
+                if (!cond_hash) continue;
+                table_str(blob, entry + 5, name, sizeof name);
+                if (!*name) continue;
+                MpTalkCond cond;
+                talk_cond(data, cond_hash, &cond);
+                if (mp_talk_owned(&cond, purpose)) talk_chain(g, name, ts);
+            }
+        }
+    }
+    if (ts->n) rt_log("mp: quest purpose %u is a talk that plays the scene %s%s", purpose, ts->scene[0],
+                      ts->n > 1 ? " and the scenes linked after it" : "");
+    return ts;
+}
+
+static int step_scene(Cpu *c, uint64_t g, uint64_t data, uint32_t purpose, char *out, size_t size);
+
+// The purpose of an active quest of this game whose talk plays `event` (talk_scenes), while that purpose is the quest's
+// current one here and its talk is not yet had (the talk task's flag is not 0xff); 0 for none. *entry_out (may be
+// NULL) gets the quest's entry. A member at another purpose, or whose game does not have the quest, has no such step.
+static uint32_t talk_step(uint64_t g, uint64_t qm, uint64_t data, const char *event, uint64_t *entry_out) {
+    for (uint64_t node = world_rd64(qm + 0x70), guard = 0; node && guard < 1024; node = world_rd64(node), guard++) {
+        uint64_t e = node + 0x18;
+        uint32_t p = quest_u(e + 8, 4);
+        if (!p || p > 0xffff || quest_state(data, quest_u(e, 4)) != 1) continue;
+        const TalkScenes *ts = talk_scenes(g, data, p);
+        int plays = 0, open = 0;
+        for (int j = 0; j < ts->n; j++) plays |= quest_same_event(ts->scene[j], event);
+        for (int k = 0; plays && k < 4; k++) {   // the task objects: +0x30 type, +0x3c branch, +0x40 flag index
+            uint64_t t = world_rd64(e + 0x10 + 8ull * k);
+            open |= t && quest_u(t + 0x30, 4) == 1 && quest_u(t + 0x3c, 4) && quest_u(data + 0x8700 + quest_u(t + 0x40, 4), 1) != 0xff;
+        }
+        if (!open) continue;
+        if (entry_out) *entry_out = e;
+        return p;
+    }
+    return 0;
 }
 
 // Completes the purposes `path` (`steps` of them) of the active quest `entry`, from its current one: every task of a
@@ -1582,8 +1762,14 @@ static int quest_step_complete(Cpu *c, uint64_t g, const char *event, uint32_t u
 // the player's own play (the last purpose's CallEventA, when it has one, is queued for the game to play). Only the
 // task types in `types` (QUEST_SAFE, QUEST_ALL, QUEST_PARTY) are finished. `*whole` is set when every purpose
 // was completed; the return is how many were.
-static int quest_path_finish(Cpu *c, uint64_t qm, uint64_t data, uint64_t entry, const uint32_t *path, int steps,
-                             uint32_t types, const char *event, int *whole) {
+// A talk on the way that plays a scene this game has not seen (talk_scenes, mp_talk_seen), or a Reach or Gimmick task
+// whose event gimmick plays one (step_scene), ends the way there, as an event column does: its purpose is finished and
+// the scene asked for by name (scene_request, which also has the events linked after it asked for in turn),
+// `talk_scene` when given (the scene a member plays now), else the step's own. While the event system is not free for
+// it, nothing is finished. A talk that plays no scene is finished as any other task.
+static int quest_path_finish(Cpu *c, uint64_t g, uint64_t events, uint64_t qm, uint64_t data, uint64_t entry,
+                             const uint32_t *path, int steps, uint32_t types, const char *event, const char *talk_scene,
+                             int *whole) {
     static uint8_t list[0x28];      // main+0xce519c: u16 quest ids[16], u64 count at +0x20
     static uint32_t done_value;     // main+0xcef23c reads a u32 through its second argument
     static const uint8_t again[6] = {0, 0, 1, 2, 1, 2};   // main+0x14e0554, the action for a re-checked purpose
@@ -1592,6 +1778,28 @@ static int quest_path_finish(Cpu *c, uint64_t qm, uint64_t data, uint64_t entry,
     // waits for is playing" (+0x374), and bit 1 of the word at +0x488, set while messages are being delivered.
     if (world_rd64(qm + 0x2d0) || world_rd64(qm + 0x1f8) || quest_u(qm + 0x374, 1) || (quest_u(qm + 0x488, 4) & 2))
         return quest_stop("the quest manager is busy", event, 0);
+
+    // The event system takes the request when its queue is empty and no scene this game asked for still has its link
+    // to ask (story_link): a talk's scenes play as a chain, and tq001104 takes the player to map 28 before purpose
+    // 510's scene there.
+    int talk_at = -1, cut = 0;
+    char step[64] = "";
+    int events_free = events && world_rd64(events + 0xb48 + 0x58) == world_rd64(events + 0xb48 + 0x60) &&
+                      !story.link_due && mp_elapsed_ns(plat_now_ns(), story.link_req_at) >= LINK_HOLD_NS;
+    for (int i = 0; i < steps && talk_at < 0; i++) {
+        const TalkScenes *ts = talk_scenes(g, data, path[i]);
+        char here[64] = "";
+        if (ts->n) snprintf(here, sizeof here, "%s", ts->scene[0]);
+        else step_scene(c, g, data, path[i], here, sizeof here);
+        int due = mp_talk_scene_due(*here != 0, mp_talk_seen(&story.talk_seen, path[i]), events_free);
+        if (due == MP_TALK_WAIT) return quest_stop("a step on the way plays a scene, and the event system is not free for it", event, 0);
+        if (due == MP_TALK_ASK) talk_at = i, snprintf(step, sizeof step, "%s", here);
+    }
+    if (talk_at >= 0) {
+        cut = talk_at + 1 < steps;
+        steps = talk_at + 1;
+    }
+    uint32_t quest_id = quest_u(entry, 4);   // read now: the entry is gone once the quest's last purpose is finished
 
     // Before touching anything: every purpose on the way must be finishable through branch A by task types that
     // are safe to force. QST_Task +4: 1 = every slot is needed, 2 = any one; slots of 11 bytes from +5:
@@ -1663,9 +1871,16 @@ static int quest_path_finish(Cpu *c, uint64_t qm, uint64_t data, uint64_t entry,
             if (next >= 1 && next <= 6)
                 rt_call(c, MOD_MAIN_BASE + FN_PURPOSE_END, 4, qm, (uint64_t)(uintptr_t)list, e, (uint64_t)again[next - 1]);
         }
+        if (i == talk_at) {
+            const char *scene = talk_scene && *talk_scene ? talk_scene : step;
+            scene_request(c, g, events, scene);
+            mp_talk_seen_note(&story.talk_seen, path[i]);
+            rt_log("mp: purpose %u of quest %u plays the scene %s (its talk's, or its gimmick's), which this game has not "
+                   "played: the purpose is finished and this game asks for the scene (%s)", path[i], quest_id, scene, event);
+        }
         if (code > 2 && i + 1 < steps) return quest_stop("the purpose waits for its event", event, done);
     }
-    *whole = 1;
+    *whole = !cut;
     return done;
 }
 
@@ -1768,6 +1983,40 @@ static int gimmick_find(Cpu *c, uint64_t g, const char *event, GimmickFound *f) 
     return gimmick_find_rows(c, g, event, f, NULL, NULL);
 }
 
+// The field event a Reach or Gimmick task of `purpose` has its gimmick play (GMK_Event EventID), copied to out: the
+// scene of a step whose purpose has no event column. Quest 85 purpose 510 "Module Warehouse" is a Reach task on the
+// event gimmick defba544 at the Module Warehouse (map 28), which plays tq001106f as the player walks in. In run cont418
+// Ann's game played it there; the members' games, left on map 18, had the purpose finished by the catch-up with no
+// scene. Only the GMK_Event rows of the map this game is on are loaded (table 0x10 holds that map's), so the scene is
+// known once the game is there: a game elsewhere has the step finished without it, as before. Left out: a talk, a
+// scene that sets a story point (the story's: scene_catch_up), and a gimmick that no longer waits for its event here
+// (this game played it). Returns whether there is such a scene.
+#define TAB_QST_TASK_REACH 0xe4   // QST_TaskReach: +4 TargetID, a gimmick id (QST_Task slot type 4)
+static int step_scene(Cpu *c, uint64_t g, uint64_t data, uint32_t purpose, char *out, size_t size) {
+    uint64_t pblob = 0, prow = quest_row(data, TAB_QST_PURPOSE, purpose, &pblob);
+    uint64_t task = prow ? quest_row(data, TAB_QST_TASK, quest_u(prow + 6, 2), NULL) : 0;
+    char name[64];
+    out[0] = 0;
+    table_str(pblob, prow + 0xa, name, sizeof name);
+    if (!task || *name) return 0;
+    for (int k = 0; k < 4; k++) {
+        uint64_t slot = task + 5 + 11ull * k;
+        uint32_t type = quest_u(slot, 1);
+        if ((type != 4 && type != 9) || !quest_u(slot + 5, 1)) continue;   // a counted Reach or Gimmick task
+        uint64_t trow = quest_row(data, type == 4 ? TAB_QST_TASK_REACH : TAB_QST_TASK_GMK, quest_u(slot + 1, 2), NULL);
+        uint32_t row = trow ? table_hash_id(data, TAB_GMK_EVENT, quest_u(trow + 4, 4)) : 0;
+        uint64_t blob = 0, grow = row ? quest_row(data, TAB_GMK_EVENT, row, &blob) : 0;
+        if (!grow) continue;
+        table_str(blob, grow + 0xa, name, sizeof name);
+        if (!*name || story_talk(name, 0) || mp_event_story_set(g, name)) continue;
+        GimmickFound f;
+        if (gimmick_load(c, g, row, &f) && !f.waits) continue;
+        snprintf(out, size, "%s", name);
+        return 1;
+    }
+    return 0;
+}
+
 // Whether a purpose's task row has a counted Gimmick task (slot type 9) on gimmick `id` (QST_TaskGimmick +4).
 static int purpose_names_gimmick(uint64_t data, uint64_t purpose_row, uint32_t id) {
     uint64_t task = quest_row(data, TAB_QST_TASK, quest_u(purpose_row + 6, 2), NULL);
@@ -1810,8 +2059,14 @@ static int gimmick_task_later(uint64_t qm, uint64_t data, uint32_t id) {
 // side of a scene. A gimmick event is ahead while this game's gimmick for it still waits (its condition holds; the
 // event's own commands end that, as flag 1818 ends gev_gmk_coop_ma01a_0170's). Ahead too while the data cannot be
 // read; an event the pose has no name for yet waits for its name.
-static MpFieldEvent field_event(Cpu *c, uint64_t g, const char *event, uint32_t id, int same_point) {
+// A scene that a talk plays is a quest step too when the talk is the task of a purpose this game's quest is at, its
+// talk not yet had here (talk_step): `*talk_purpose` gets that purpose, and this game, brought to the member,
+// finishes it and plays the scene (talk_join). A talk scene of a purpose this game is not at stays a scene
+// (scene_ask), so a game that had the talk already, or never had the quest, plays nothing for it.
+static MpFieldEvent field_event(Cpu *c, uint64_t g, const char *event, uint32_t id, int same_point,
+                                uint32_t *talk_purpose) {
     MpFieldEvent e = {.same_point = (uint8_t)same_point, .ahead = 1};
+    *talk_purpose = 0;
     int talk = story_talk(event, id);
     e.kind = talk > 0 ? MP_EV_TALK : talk < 0 ? MP_EV_UNNAMED : MP_EV_SCENE;
     uint64_t qm = mp_game_system(g, SYS_QUEST), data = mp_game_system(g, SYS_DATA);
@@ -1837,7 +2092,29 @@ static MpFieldEvent field_event(Cpu *c, uint64_t g, const char *event, uint32_t 
         }
         if (e.later) e.ahead = 0;
     }
+    if (e.kind == MP_EV_SCENE && qm && (*talk_purpose = talk_step(g, qm, data, event, NULL)) != 0) e.kind = MP_EV_QUEST_STEP;
     return e;
+}
+
+// A member plays the scene of a talk whose purpose this game's quest is at (field_event, talk_step), and this game was
+// brought to them: it finishes the purpose and asks for that scene, as its own talk would have had it play
+// (quest_path_finish). Returns whether the scene was asked for.
+static int talk_join(Cpu *c, uint64_t g, uint64_t events, const char *event, const char *member) {
+    uint64_t qm = mp_game_system(g, SYS_QUEST), data = mp_game_system(g, SYS_DATA), entry = 0;
+    uint32_t p = qm && data ? talk_step(g, qm, data, event, &entry) : 0;
+    if (!p || p != story.join_talk) {
+        rt_log("mp: %s plays %s, the scene of the talk of purpose %u; this game's quest is no longer at that talk", member,
+               event, story.join_talk);
+        return 0;
+    }
+    char what[96];
+    uint32_t quest = quest_u(entry, 4);
+    snprintf(what, sizeof what, "%s's talk scene %s", member, event);
+    int whole = 0, done = quest_path_finish(c, g, events, qm, data, entry, &p, 1, QUEST_PARTY, what, event, &whole);
+    if (done)
+        rt_log("mp: %s plays %s, the scene of the talk of quest %u purpose %u, which this game's quest is at: the purpose is "
+               "finished here and this game plays the scene with them", member, event, quest, p);
+    return done && mp_talk_seen(&story.talk_seen, p);
 }
 
 // The gimmick event manager a gimmick asks (main+0x4a9580, then +0x688): +0xa00 the request's event name,
@@ -2307,8 +2584,8 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
         // the party (mp_quest_moves_see), every pass, lesson or not.
         int src_n = quest_sources(v, mine);
         if (!in_lesson && src_n) {
-            left = quests_follow(c, qm, data, &own, quest_src, src_n);
-            if (!left) left = quests_progress(c, qm, data, quest_src, src_n);
+            left = quests_follow(c, g, events, qm, data, &own, quest_src, src_n);
+            if (!left) left = quests_progress(c, g, events, qm, data, quest_src, src_n);
         }
         // A quest's scene plays where the quest has it, often on another map: Quests 120 and 121 took the members'
         // games from the party on map 19 to map 18 in run cont71. Once no quest is left to follow, a game a scene
@@ -2520,7 +2797,8 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             starts = 0;
         }
         MpFieldEvent kind = {0};
-        if (starts) kind = field_event(c, g, event, p->event_id, p->story == story.point);
+        uint32_t talk = 0;
+        if (starts) kind = field_event(c, g, event, p->event_id, p->story == story.point, &talk);
         int rule = starts ? mp_field_event(&kind) : MP_EV_OWN;
         if (rule == MP_EV_STAY_POINT) {
             rt_log("mp: %s plays the %s %s from point %u of the story; this game is at %u and does not", name,
@@ -2547,6 +2825,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             story.scene_asked = 0;
             story.join_event = p->event_id;
             story.join_kind = kind.kind;
+            story.join_talk = talk;
             mp_entity_place(c, g, story.join_body, p->pos, p->yaw, 1, 1);
             story.replay_buttons = 0;
             story.with_joined = 0;
@@ -2554,6 +2833,9 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
             if (kind.kind == MP_EV_GIMMICK)
                 rt_log("mp: event gimmick %s started by %s: this game's gimmick still waits for it; you are moved to %s, "
                        "where this game's gimmick starts it", event, name, name);
+            else if (talk)
+                rt_log("mp: %s plays %s, the scene of the talk of quest purpose %u, which this game's quest is at; you are moved "
+                       "there, where this game has the talk's step finished and plays the scene", name, event, talk);
             else
                 rt_log("mp: %s plays the story event %s from this point of the story; you are moved there, where this game's story starts it",
                        name, event);
@@ -2589,7 +2871,7 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                  mp_elapsed_ns(now_ns, story.catch_at) >= CATCH_UP_NS) {
             story.catch_at = now_ns;
             const uint32_t *member = (watcher || steps_on) && leader && p->purpose[1] ? p->purpose : NULL;
-            int done = quest_step_complete(c, g, NULL, p->story, member, (watcher && member) || every);
+            int done = quest_step_complete(c, g, events, NULL, p->story, member, (watcher && member) || every);
             if (done && member)
                 rt_log("mp: %s leads the party at purpose %u (quest purpose %u) and this game's quest was at %u (%u); this player "
                        "%s, so %d of its purposes are finished here", name, p->purpose[1], p->purpose[0], me->purpose[1],
@@ -2650,14 +2932,17 @@ void mp_story_share(Cpu *c, uint64_t g, const MpView *v, MpPose *me, int *take_o
                 // The scene belongs to a step of the main story, and this game starts it only when its own copy of the
                 // step is finished: it was brought here, so it never walked into its own area or ended its own fight.
                 // The game's quest code finishes the step, and then starts the scene itself. A gimmick event is
-                // started by this game's gimmick instead (gimmick_share).
+                // started by this game's gimmick instead (gimmick_share). A talk's scene has no event column to start
+                // it: this game has its talk step finished and asks for the scene (talk_join).
                 if (!story.join_asked && story.join_kind == MP_EV_SCENE && mp_elapsed_ns(now_ns, story.join_at) >= SCENE_ASK_NS) {
                     story.join_asked = 1;
                     if (scene_ask(c, g, events, event, name, 0)) story.scene_asked = now_ns;
                 } else if (!story.join_asked && story.join_kind != MP_EV_GIMMICK && story.join_kind != MP_EV_SCENE &&
                            mp_elapsed_ns(now_ns, story.join_at) >= JOIN_ASK_NS) {
                     story.join_asked = 1;
-                    quest_step_complete(c, g, event, 0, NULL, 0);
+                    if (story.join_talk) {
+                        if (talk_join(c, g, events, event, name)) story.scene_asked = now_ns;
+                    } else quest_step_complete(c, g, events, event, 0, NULL, 0);
                 }
             } else if (!*event && !playing) {
                 with_here = 0;

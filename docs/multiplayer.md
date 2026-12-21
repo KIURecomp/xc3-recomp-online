@@ -339,8 +339,29 @@ event's name:
 |---|---|---|---|
 | Talk | the talk list (`tlk`, `ask`), or a quest-list name ending in `t` | each player, with the Talk prompt | does nothing: the talk, its shop and its choices belong to its player |
 | Quest step | a QST_Purpose names it as its CallEventA | the game's quest | joins while its own quest leads to that step, else stays |
+| Quest step (talk) | the talk of a quest's talk task plays it (see below) | the player's talk with the task's person | joins while its own quest is at that purpose with the talk not had, else as a scene |
 | Gimmick event | a GMK_Event row names it (cooperation spots and others) | any member at the gimmick's spot | joins while its own gimmick still waits for the event, else stays |
 | Scene | any other story event | the game's story | joins |
+
+A talk task plays its scene from the talk, not from the purpose's event column. The person the task names
+(QST_TaskTalk TargetID, an FLD_NpcList row) has a list of talks (fld.bdat tables `af0efb79` and `7e160e76`), each an
+event with the condition under which the person holds it; the entry whose condition is "this purpose active" is the
+purpose's talk, and the talk links to its scene (evt.bdat `linkID`). A talk task's own EventID names its scene too.
+Quest 85 "A Twist of Fate", purpose 509: the Armory Pilot's entry for "purpose 509 in state 1" is the talk
+`tq001102t`, which links to `tq001103`, then `tq001104` and `tq001105f`. In run cont418 Ann's game played `tq001103`
+after her talk and the members' games, finding a scene nothing starts that sets no story point, played nothing. A game
+whose quest is at that talk purpose now joins: it finishes the purpose and asks for the scene by name, and the scenes
+linked after it follow (`talk_join`, `quest_path_finish` in `runtime/mp_sync.c`). The quest catch-up
+(`quests_progress`, `quests_follow`, `quest_step_complete`) treats such a talk as an event column: the way stops
+there, the purpose is finished and its scene played, once per game (`mp_talk_seen`). A talk that plays no scene, only
+lines, is finished as any other task, and a scene that sets a story point stays the story's (`scene_ask`).
+The catch-up plays a Reach or Gimmick step's scene the same way: purpose 510 is a Reach task on the event gimmick
+`defba544` at the Module Warehouse, which plays `tq001106f` as the player walks in (`step_scene`). Only the event
+gimmicks of the map a game is on are loaded, so that scene is known once the game is on map 28. The talk's chain is
+what takes the player there: `tq001104` plays on map 28 and leaves the game there, and map 28 is reached only through
+it. Follow does not help here: it travels only to a map the member's game has visited (`been_to` in
+`runtime/mp_game.c`). In run cont418 the members' games never played the chain and stayed on map 18 by the Armory
+Pilot.
 
 A game at another story point never joins. To join, the game moves its leader to where the member started the
 event and plays its own copy of the event there, with the starter's presses and skip. For a quest step, the game's

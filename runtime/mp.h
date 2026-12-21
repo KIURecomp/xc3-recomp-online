@@ -270,6 +270,28 @@ typedef struct {
 void mp_quest_moves_reset(MpQuestMoves *m, const char *name);
 void mp_quest_moves_see(MpQuestMoves *m, const MpQuests *q);
 int mp_quest_moved(const MpQuestMoves *m, uint32_t quest);
+// The scene a quest's talk task plays (mp_party.c, pure; used by mp_sync.c talk_scenes and quest_path_finish). A talk
+// task names a person (QST_TaskTalk TargetID); the person's talks are entries of the game's talk tables (fld.bdat
+// FLD_NpcList, then tables af0efb79 and 7e160e76), each an event with the condition under which it is the person's
+// talk. The entry whose condition is a quest condition on the purpose itself, active (FLD_ConditionQuest: the first
+// clause names a QST_Purpose row, `is_quest` 0, its state range holding 1), is that purpose's talk; the scenes it and
+// the events linked after it play are the talk's scenes. Quest 85 purpose 509: the Armory Pilot's entry for "purpose
+// 509 in state 1" is the talk tq001102t, which links to the scene tq001103.
+// The condition: its FLD_ConditionList type, then the first clause of its FLD_ConditionQuest row.
+typedef struct { uint8_t type, is_quest, min, max; uint16_t flag; } MpTalkCond;
+int mp_talk_owned(const MpTalkCond *cond, uint32_t purpose);
+// Whether a catch-up that finishes a talk purpose plays the talk's scene: MP_TALK_NONE when the talk plays no scene (a
+// dialogue box only) or this game has seen it already (mp_talk_seen), and the purpose is finished as any other;
+// MP_TALK_WAIT while the event system cannot take a request, and the purpose is left for a later attempt;
+// MP_TALK_ASK to finish the purpose and ask for the scene.
+enum { MP_TALK_NONE, MP_TALK_WAIT, MP_TALK_ASK };
+int mp_talk_scene_due(int has_scene, int seen, int events_free);
+// The talk purposes whose scene this game has played with a party member or been given by the catch-up, so that no
+// scene is played twice: the last MP_TALK_SEEN of them.
+#define MP_TALK_SEEN 32
+typedef struct { uint16_t purpose[MP_TALK_SEEN]; uint8_t next; } MpTalkSeen;
+void mp_talk_seen_note(MpTalkSeen *s, uint32_t purpose);
+int mp_talk_seen(const MpTalkSeen *s, uint32_t purpose);
 // Tells the party this game's finished quests: at once when they changed, else every 30 s while in a party (a member
 // who joins later hears them then).
 void mp_client_quests(const MpQuests *mine);
